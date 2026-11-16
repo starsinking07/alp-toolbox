@@ -1,118 +1,66 @@
 # Alp 工具箱
 
-黑鲨风神 Pro(BRB02)压风式散热器(纯风冷,无制冷片)的**第三方开源控制工具**,替代官方"黑鲨装备箱"。
+Alp 是黑鲨风神 Pro（BRB02）和黑鲨风神（BRB03）的第三方 Windows 散热器工具箱。可通过 USB 或蓝牙 BLE 连接，查看温度和转速，并按机型控制风扇和灯效。
 
-Python + PySide6,支持 **USB / 蓝牙 BLE 双通道**(自动切换),通信协议全部实机逆向验证。
-界面设计语言复刻 [FanControlPortable](https://github.com/Doongjohn/FanControlPortable)(MIT)。
+**作者** 苏晓沉（StarSinking）
 
-**作者:苏晓沉(StarSinking)**
+## 下载与机型支持
 
-## 0.2.1 正式版（2026-11-06）
+| 机型 | 当前版本 | 主要功能 |
+| --- | --- | --- |
+| **黑鲨风神 Pro（BRB02）** | **v0.2.1 正式版**，2026-11-06 发布。[下载安装包](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.1/Alp-toolbox-setup-v0.2.1-release.exe) | 固定转速、智能变频、物理按键跟随、RGB 灯效、USB 屏幕图传 |
+| **黑鲨风神（BRB03）** | **0.2.2 Beta 系列测试中**，安装包由测试渠道分发 | 低噪、平衡、强效固定档，智享四点曲线，机身灯带、标志灯和档位灯。设备无屏幕 |
 
-正式版安装包：[Alp-toolbox-setup-v0.2.1-release.exe](https://github.com/starsinking07/alp-toolbox/releases/tag/v0.2.1)。
-
-修复 USB/BLE 断线重连、情景与温度墙优先级、关闭情景后的状态恢复、退出等待、
-配置并发保存、切页旧快照及源码自启动路径问题；系统设置和托盘的动效开关同步保存。
-修正 QtCore 打包时混入错误 ICU DLL 的启动兼容问题。
-
-正式版与 Beta 使用独立标签及附件；后续正式版统一命名为 `Alp-toolbox-setup-vX.Y.Z-release.exe`。
-详见 [正式版发布说明](RELEASE-NOTES-v0.2.1.md)。实际设备及游戏兼容性仍欢迎反馈。
-
-## 关于开发方式
-
-本项目由作者与 AI 结对完成:作者负责需求定义、硬件实验(抓包/真机验证/功耗实测)与产品
-决策,AI 负责代码实现与文档整理——这一点不藏着。协议逆向的全部结论都有 USBPcap 抓包
-与真机实测背书(见 [PROTOCOL.md](PROTOCOL.md)),完整开发时间线见
-[开发历程 DEVLOG](docs/DEVLOG.md)。源码仓库起步较晚(此前在本地开发),自 v0.1.7 起
-采用常规 git 流程与 Conventional Commits 提交规范。
+正式版适用于 Windows 10 / 11。下载安装包后双击运行，可在「关于」页检查更新。公开发布和安装包校验值见 [GitHub Releases](https://github.com/starsinking07/alp-toolbox/releases) · [v0.2.1 发布说明](RELEASE-NOTES-v0.2.1.md) · [v0.2.1 SHA256](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.1/SHA256SUMS-v0.2.1.txt)。
 
 ## 界面预览
 
-| 浅色主题 | 深色主题 |
-|---|---|
-| ![浅色主题](docs/screenshot-light.png) | ![深色主题](docs/screenshot-dark.png) |
+以下为 **0.2.2 Beta v5 Design Preview** 的模拟界面。
 
-## 功能
+| BRB02 状态页 · 浅色实色 | BRB03 智享曲线 · 深色柔透 |
+| --- | --- |
+| ![BRB02 模拟状态页，显示 CPU、GPU 温度及风扇转速](docs/readme/preview-brb02.png) | ![BRB03 模拟智享曲线，显示四个温控点、CPU 温源和实际转速](docs/readme/preview-brb03.png) |
 
-- **双通道连接**:USB(libusb 中断传输)/ 蓝牙 BLE,拔线自动切蓝牙、插线自动切回
-- **状态页**:CPU/GPU 半圆仪表、实时转速、温度/功耗统计
-- **智能变频**:19 锚点可视化曲线编辑器,PC 端按温度实时下发转速
-- **4 挡位 + 12 点滑条**手动控制,挡位灯联动(切挡自动换灯色)
-- **智能启停** / **自适应学习** / **温升预判**
-- **灯效面板**:彩色流动 / 彩色循环 / 呼吸 / 常亮 / 闪烁 / 响应 / 刷新,
-  单色/彩色、色调、亮度、速度,与官方装备箱同款参数
-- **灯光开关**、灯效配置设备侧持久化
-- **屏幕图片上传**:选图 / 拖入任意 PNG·JPG → 预览(428×142) → 一键上传到散热器屏幕
-  (USB 通道;拉伸铺满 / 等比裁边二选一;整程约 16 秒)
-- **屏幕信息卡(默认开启)**:连接后自动上屏 CPU/GPU 型号 + 当日日期,每天自动更新,
-  「恢复信息卡」随时切回;**情境卡片(可选)**:全屏游戏自动切游戏卡(前台进程名),
-  CPU/GPU ≥85°C 自动推红色警报卡
-- **工具箱优先**:散热器物理按钮换档会被工具箱按当前模式接管
-  (智能变频=曲线目标, 手动=固定转速);手动转速渐进映射官方四档(低噪 → 平衡 → 强效 → 超频)
-- **托盘常驻**:点 ✕ 最小化到托盘,后台温控不停;重复启动自动唤醒已开窗口;开机自启动可静默驻留(不弹窗)
-- 温度 EMA 平滑 + 尖峰过滤、温度历史(30 分钟趋势)、托盘实时数据
-- 全局快捷键(Ctrl+Alt+F1 循环挡位 · Ctrl+Alt+F2 智能变频)、亮/暗主题
+## BRB02 正式版功能
 
-## 下载 / 安装
+- USB 和蓝牙 BLE 双通道连接，有线连接优先。状态页显示 CPU / GPU 温度、功耗和实际风扇转速。
+- 支持 5 档手动预设、15 点滑条、智能变频与温度墙。开启「跟随物理按键」后，可为机身每档设置固定转速或独立曲线。
+- 支持 RGB 灯效、档位灯和场景设置。使用 USB 可上传图片到 428 × 142 屏幕，也可手动恢复信息卡或开启自动上屏。
+- 支持性能浮窗、浅色／深色主题、托盘驻留和开机自启。
 
-### 安装版(推荐)
+## 0.2.2 测试进展
 
-从 Release 页下载 `Alp-toolbox-setup-vX.Y.Z-release.exe`,双击安装:
+- **BRB02** 的按键跟随模式统一仪表和卡片的目标转速，实际转速单独显示。
+- **BRB03** 可通过 USB 或蓝牙 BLE 连接。支持按设备回读编辑固定档或智享曲线，并分别设置灯带、标志灯和三颗档位灯。
+- **外观** 增加实色、柔透、液态玻璃。柔透与液态玻璃可设置壁纸、模糊和材质不透明度。
+- **开发者预览** 可在独立窗口模拟 BRB02 或 BRB03，包括 USB／蓝牙、在线状态、机身换档和读数变化，无需实物。
 
-- 安装器已集成 [PawnIO](https://github.com/hirschmann/pawnio) 驱动,装完 CPU 温度即可用
-- 内置「检查更新」,关于页可一键下载新版本安装包
-- 支持开机自启动
+2026-11-16 的 Preview 测试构建可为 BRB03 智享选择 CPU 或 GPU 温源。应用后核对温源与四点曲线回读，再分别显示估算和实际转速。温源切换已通过模拟验证，真机升速效果待复测。[BRB03 实测协议记录](https://github.com/starsinking07/alp-toolbox/tree/main/docs/protocol/brb03-20261109)
 
-### 免安装版
+## 连接与故障排查
 
-从 Release 页下载 `Alp工具箱.exe`,双击运行(UAC 提权后可读取 CPU 温度)。
+- **USB 识别不到设备**：换用支持数据传输的 USB 线，完全退出黑鲨装备箱后再连接。
+- **蓝牙扫描不到设备**：先确认设备在广播。BRB03 测试版可在散热器刚通电或重启时启动扫描。旧配对导致连接失败时，可在 Windows 蓝牙设置中移除设备后重试。
+- **CPU 温度显示 `-- °C`**：查看工具箱的提示。读取 CPU 温度通常需要以管理员权限运行，并正确安装随正式版安装包提供的 PawnIO 驱动。
+- **反馈问题**：提供机型、工具箱版本或构建号、连接方式和复现步骤。可从「关于 → 导出诊断包」获取日志。[提交 Issue](https://github.com/starsinking07/alp-toolbox/issues)
 
-### 源码运行
+## 源码运行
 
-```bash
-git clone <本仓库>
+在 Windows PowerShell 中检出正式版源码，安装依赖后启动。
+
+```powershell
+git clone --branch v0.2.1 --single-branch https://github.com/starsinking07/alp-toolbox.git
 cd alp-toolbox
-pip install PySide6 pyusb libusb-package pythonnet bleak
+python -m pip install PySide6 pyusb libusb-package pythonnet bleak
 python main.py
 ```
 
-- 温度/功耗读取使用 `LHM/LibreHardwareMonitorLib.dll`(MPL-2.0,已随仓库附带),
-  程序会自动在打包资源、`LHM/` 目录下定位。**该目录下所有 dll 必须一起分发**
-  (System.Memory / DiskInfoToolkit / BlackSharp.Core 等是 LHM 0.9.6 的托管依赖,
-  缺一个就会在 `Computer.Open()` 抛异常, 表现为 CPU 温度恒为 0)。
-- **CPU 温度需要管理员权限 + [PawnIO](https://github.com/hirschmann/pawnio) 驱动**(必装)。
-  LHM 0.9.5 起弃用 WinRing0(已被微软列入易受攻击驱动黑名单, Win11 24H2+ 会拦截),
-  改用 PawnIO 读 AMD SMU。安装包会自动静默安装 PawnIO; 便携版可在应用内横幅一键安装。
-  未提权或未装驱动时 CPU 温度显示 `--°C`, 并在页面顶部给出具体原因。
-- 打包:`pip install pyinstaller && pyinstaller --clean -y Alp.spec`
+温度与功耗采集使用 `LHM/` 中的 LibreHardwareMonitor 和配套 DLL。[BRB02 通信协议](PROTOCOL.md) · [灯效协议](LIGHTING.md) · [开发历程](docs/DEVLOG.md)
 
-## 硬件协议
+## 关于项目
 
-通信协议已完整逆向并整理成文档,**欢迎集成到其他项目**:
+作者负责需求、设备实验和产品决策，AI 参与代码与文档。感谢 [FanControlPortable](https://github.com/Doongjohn/FanControlPortable) 提供界面参考，[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) 提供传感器读取，以及测试者提供设备与协议反馈。
 
-- [PROTOCOL.md](PROTOCOL.md) — 完整通信协议(传输层 / 帧格式 / 命令总表 / 档位与曲线控制 / 心跳)
-- [LIGHTING.md](LIGHTING.md) — RGB 灯效协议独立文档(8 种模式 / 参数字段 / 官方实帧 / 参考实现)
+本项目为非官方工具，与黑鲨及小米无关。请在确认协议字段含义后发送手动调试命令。作者不对因使用本软件造成的任何损失负责。
 
-> ⚠️ **危险警告**:向设备发送 LEN 与实际不符、或含非法曲线锚点的帧,会被固件写入
-> flash 导致开机循环崩溃。请勿在未确认字段含义时发送写命令。
-
-## 系统要求
-
-- Windows 10 / 11
-- 黑鲨风神 Pro(BRB02)散热器(USB 连接,或长按按键 3–5 秒进入蓝牙配对)
-- CPU 温度显示:管理员权限 + PawnIO 驱动(安装包自动安装; 便携版可在应用内一键安装)
-
-## 免责声明
-
-本项目为非官方工具,与黑鲨 / 小米无关。涉及固件通信,存在理论上的设备风险,
-请自行评估并谨慎使用。作者不对因使用本软件造成的任何损失负责。
-
-## 致谢
-
-- [FanControlPortable](https://github.com/Doongjohn/FanControlPortable)(MIT)— 界面设计语言与 Manrope 字体
-- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)(MPL-2.0)— CPU/GPU 温度与功耗读取
-- 黑鲨官方"装备箱"— 协议逆向参考来源
-
-## License
-
-[MIT](LICENSE) © 2026 苏晓沉 (StarSinking)
+[MIT 许可证](LICENSE) © 2026 苏晓沉（StarSinking）
