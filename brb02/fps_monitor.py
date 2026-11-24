@@ -561,6 +561,15 @@ class FpsMonitor:
             self._row_count = 0
             self._last_err = ''
             self._stderr_lines.clear()
+            # Diagnose one capture session consistently, including restarts.
+            self._seen_apps.clear()
+            self._filtered.clear()
+            self._chunk_count = self._chunk_fail = 0
+            self._last_feed_ts = 0.0
+            self._batch_ts.clear()
+            self._last_cmd = []
+            self._csv_path = ''
+            self._bak_tried = self._bak_ok = False
         self._thread = threading.Thread(
             target=self._run_loop, name='PresentMon-Reader', daemon=True
         )
@@ -1270,13 +1279,8 @@ class FpsMonitor:
                     LOGBUF.write(f'[FPS] 已清理遗留 ETW 会话 {swept} 个 (此前会挤掉新会话的事件)')
                 LOGBUF.write(f'[FPS] ETW 活动会话 {len(others)} 个: '
                              f'{", ".join(others[:40])}{"…" if len(others) > 40 else ""}')
-                if len(others) > 20:
-                    # 2026-10-28 真机: 用户机器上常年 52~57 个 ETW 会话, PresentMon 每块
-                    # 丢 3000+ 事件 → 0 帧。正常 Windows 一般 10~20 个, 超出多半是某些软件
-                    # 开了实时跟踪却没停 (我们自己的旧版本就犯过这个错)。
-                    LOGBUF.write(f'[FPS] ⚠️ 会话数异常 ({len(others)} > 20): '
-                                 f'PresentMon 很可能因缓冲不足而丢事件; '
-                                 f'请在管理员 CMD 跑 logman query -ets 找出占用者')
+                # Session count alone cannot establish buffer pressure or
+                # event loss. Retain the inventory; rely on actual capture errors.
         except Exception:
             pass
         self._bak_tried = True

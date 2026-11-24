@@ -6,8 +6,7 @@
 设计哲学 (手册 §0): **快 (120–320ms)、轻 (位移 ≤18px + 透明度)、只在一个签名缓动上统一**。
 
 本模块只做动效, 不碰业务。Qt 移植要点 (交接文档 §7 实测结论):
-  - 页面在 QStackedWidget 里由布局托管, `move()` 会被拉回 ⇒ **出场**用旧页快照叠加层,
-    **入场**不能盖快照 (会挡住真实页面) ⇒ 新页先压成全透明, 出场结束后整页淡入;
+  - 页面由 QStackedWidget 布局托管。侧栏即时切换，选用动效时只淡入当前页。
   - QSS 不支持 transition ⇒ hover 走「动画阴影 + QSS :hover 态」组合;
   - QGraphicsOpacityEffect 用完**必须移除** (常驻会让子树离屏合成掉帧);
   - 一切时长过 `duration()` —— 系统开了"减少动态效果"全部退化为瞬时, ALP_NO_ANIM=1 可强制。
@@ -18,7 +17,7 @@ import os
 import time as _time
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject,
-                            QPoint, QPointF, QPropertyAnimation, QRectF, Qt,
+                            QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt,
                             QTimer, QVariantAnimation, Property)
 from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath
 from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QGraphicsDropShadowEffect,
@@ -32,17 +31,17 @@ EASE_BACK = (0.18, 0.9, 0.26, 1.14)          # 主题层过冲回弹 (y>1)
 EASE_DEFAULT = (0.4, 0.0, 0.2, 1.0)          # Tailwind 默认 150ms
 
 MS_INSTANT = 0
-MS_MICRO = 150       # hover / 颜色过渡
-MS_PAGE_OUT = 190    # 出场 (140→190: 用户"可以慢但必须顺" —— 帧更便宜后拉长时间=更多帧, 更顺)
+MS_MICRO = 150       # hover / 颜色 / 开关微过渡
+MS_PAGE_OUT = 190    # 出场 (140→190: 帧更便宜后补足平滑度, 仍 < 200ms)
 MS_PAGE_IN = 180
 MS_DIALOG = 150
 MS_PANEL = 200       # 浮动面板
-MS_DOCK = 420        # 侧栏宽度；与参考的 expo-out 节奏一致
-MS_STAGGER = 55      # 卡片交错步进 (同上, 拉长换顺)
-MS_STAGGER_DUR = 260
+MS_DOCK = 220        # 侧栏宽度: <300ms 上限, 与签名 ease-out 节奏一致
+MS_STAGGER = 35      # 卡片交错步进 (3*35 + 180 = 285ms < 300ms)
+MS_STAGGER_DUR = 180
 MS_STAGGER_MAX = 4
-MS_GAUGE = 600       # 仪表环追赶 (§9)
-MS_POP = 220         # 侧栏选中过冲 pop (§12)
+MS_GAUGE = 420       # 仪表环追赶 (§9)
+MS_POP = 160         # 侧栏选中轻触收束 pop (§12)
 
 # 卡片 hover 阴影档位 (blur, yOffset, alpha) —— 搭配 theme.py 的 QSS :hover 边框色
 # 流畅度: 基准档与 make_card 同步为 blur 22 (卡内常驻动画经 effect 有 4× 合成乘数,
@@ -419,19 +418,71 @@ def page_transition(stack, old: QWidget | None, new: QWidget, direction: int = 1
     st['anims'].append(a1)
 
 
-# ─────────────────────────── 实验切页预览 ───────────────────────────
+class _PageTint(QWidget):
+    """A brief tint over the live destination page. It never holds page content."""
+
+    def __init__(self, stack, color, milliseconds, finish):
+        super().__init__(stack)
+        self.color = QColor(color)
+        self.color.setAlpha(38)
+        self.finish = finish
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setGeometry(stack.rect())
+        stack.installEventFilter(self)
+        self.animation = QVariantAnimation(self)
+        self.animation.setStartValue(38)
+        self.animation.setEndValue(0)
+        self.animation.setDuration(milliseconds)
+        self.animation.setEasingCurve(ease())
+        self.animation.valueChanged.connect(self._set_alpha)
+        self.animation.finished.connect(finish)
+
+    def _set_alpha(self, alpha):
+        self.color.setAlpha(alpha)
+        self.update()
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Resize, QEvent.Hide):
+            self.finish()
+        return False
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), self.color)
+
+
+def tint_page_entry(stack):
+    milliseconds = duration(110)
+    if not milliseconds or not stack.isVisible():
+        return
+    from .theme import DARK, LIGHT
+
+    gen = stack._alp_gen
+
+    def finish():
+        if stack._alp_gen == gen:
+            _cancel_transition(stack)
+
+    dark = bool(getattr(getattr(stack.window(), 'cfg', None), 'dark', False))
+    layer = _PageTint(stack, (DARK if dark else LIGHT)['bg'], milliseconds, finish)
+    stack._alp_pt = {'overlay': layer, 'anims': [layer.animation]}
+    layer.show()
+    layer.raise_()
+    layer.animation.start()
+
+
+# ─────────────────────────── 历史快照预览与性能对照 ───────────────────────────
 PREVIEW_CAPTURE_BUDGET_MS = 80   # 一次性截图；不当成连续动画的帧耗时
 PREVIEW_FRAME_BUDGET_MS = 40     # 连续两帧超时才判定帧节奏持续不稳
 
 
 class _PreviewLayer(QWidget):
-    """Experimental content-only compositor: one pixmap per frame, no effect."""
-    def __init__(self, stack, old_pm, new_pm, direction, background, stats):
+    """Crossfade two composited page snapshots over a stationary backdrop."""
+    def __init__(self, stack, old_pm, new_pm, background, stats):
         super().__init__(stack)
         self.old_pm, self.new_pm = old_pm, new_pm
-        self.direction, self.background = direction, QColor(background)
+        self.background = QColor(background)
         self.stats = stats
-        self.entering = False
         self._progress = 0.0
         self._curve = ease()
         self._last_paint = None
@@ -453,7 +504,6 @@ class _PreviewLayer(QWidget):
 
     def set_progress(self, value):
         self._progress = value
-        self.entering = value * 330 >= 150
         self.update()
 
     progress = Property(float, get_progress, set_progress)
@@ -468,14 +518,9 @@ class _PreviewLayer(QWidget):
         self._last_paint = started
         p = QPainter(self)
         p.fillRect(self.rect(), self.background)
-        elapsed_ms = self._progress * 330
-        phase = (elapsed_ms - 150) / 180 if self.entering else elapsed_ms / 150
-        k = self._curve.valueForProgress(max(0.0, min(1.0, phase)))
-        opacity = k if self.entering else 1.0 - k
-        dy = (18 * (1-k) if self.entering else -14*k) * self.direction
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        p.setOpacity(opacity)
-        p.drawPixmap(QPointF(0, dy), self.new_pm if self.entering else self.old_pm)
+        p.drawPixmap(0, 0, self.old_pm)
+        p.setOpacity(self._curve.valueForProgress(self._progress))
+        p.drawPixmap(0, 0, self.new_pm)
         p.end()
         elapsed = (_time.perf_counter() - started) * 1000
         self.stats['paint_ms'].append(round(elapsed, 3))
@@ -486,8 +531,8 @@ class _PreviewLayer(QWidget):
             QTimer.singleShot(0, self.abort)
 
 
-def page_preview(stack, old, new, direction=1, on_done=None):
-    """Opt-in 150ms exit + 180ms enter; expensive runs fall back to page_swap.
+def page_preview(stack, old, new, on_done=None):
+    """Crossfade pages; expensive runs fall back to page_swap.
 
     Real pages stay layout-managed. Snapshot capture and blits are measured,
     not claimed to guarantee desktop FPS. Reduced motion always wins.
@@ -504,17 +549,33 @@ def page_preview(stack, old, new, direction=1, on_done=None):
         page_swap(stack, old, new, on_done=on_done)
         return
     started = _time.perf_counter()
-    old_pm = _cached_snapshot(old)
+    window = stack.window()
+    central = getattr(window, 'centralWidget', None)
+    layered = central is not None and getattr(central(), 'has_layered_backdrop', False)
+    # A page-only grab loses the shell's background. For both snapshots,
+    # capture the same region of the actual window when it has a backdrop.
+    region = QRect(stack.mapTo(window, QPoint()), stack.size()) if layered else None
+
+    def capture(page):
+        return window.grab(region) if region is not None else page.grab()
+
+    old_pm = None if layered else _cached_snapshot(old)
     if (old_pm is not None and
             (old_pm.deviceIndependentSize().toSize() != old.size() or
              abs(old_pm.devicePixelRatioF() - old.devicePixelRatioF()) > 0.01)):
         old_pm = None
     stats['old_capture_cached'] = old_pm is not None
     if old_pm is None:
-        old_pm = old.grab()
+        old_pm = capture(old)
     stack.setCurrentWidget(new)
-    new_pm = new.grab()
-    _remember_snapshot(new, new_pm)
+    new_pm = capture(new)
+    if old_pm.isNull() or new_pm.isNull():
+        stats['fallback'] = 'empty_capture'
+        if on_done:
+            on_done()
+        return
+    if not layered:
+        _remember_snapshot(new, new_pm)
     stats['capture_ms'] = round((_time.perf_counter()-started)*1000, 3)
     if stats['capture_ms'] > PREVIEW_CAPTURE_BUDGET_MS:
         stats['fallback'] = 'slow_capture'
@@ -524,7 +585,7 @@ def page_preview(stack, old, new, direction=1, on_done=None):
         return
     from .theme import DARK, LIGHT
     dark = bool(getattr(getattr(stack.window(), 'cfg', None), 'dark', False))
-    layer = _PreviewLayer(stack, old_pm, new_pm, direction,
+    layer = _PreviewLayer(stack, old_pm, new_pm,
                           (DARK if dark else LIGHT)['bg'], stats)
     st = {'overlay': layer, 'target': new, 'anims': [], 'gen': gen}
     stack._alp_pt = st
@@ -539,12 +600,10 @@ def page_preview(stack, old, new, direction=1, on_done=None):
     layer.abort = finish
     layer.show()
     layer.raise_()
-    # One timeline avoids an extra timer boundary between the two phases;
-    # each phase applies the reference bezier independently in paintEvent.
     anim = QPropertyAnimation(layer, b'progress', layer)
     anim.setStartValue(0.0)
     anim.setEndValue(1.0)
-    anim.setDuration(330)
+    anim.setDuration(MS_PAGE_IN)
     anim.setEasingCurve(QEasingCurve.Type.Linear)
     anim.finished.connect(finish)
     st['anims'].append(anim)
@@ -761,17 +820,20 @@ def attach_card_hover(frame: QWidget) -> None:
 
 
 # ─────────────────────────── 侧栏选中 pop (手册 §12) ───────────────────────────
+def cancel_icon_pop(btn) -> None:
+    anim = getattr(btn, '_alp_pop_anim', None)
+    if anim is not None:
+        btn._alp_pop_anim = None
+        anim.stop()
+
+
 def pop_icon(btn, src_pm, base: int = 21, ms: int = MS_POP) -> None:
-    """选中图标过冲回弹: 在固定 base×base 逻辑画布 (按 DPR 1:1 物理像素标注) 内中心缩放,
+    """选中图标轻触收束: 在固定 base×base 逻辑画布内从 0.90 顺滑归位 1.00 (无过冲弹跳),
     杜绝高 DPI 二次缩放发虚, 且不改变图标外框尺寸 (展开态文字零抖动)。"""
-    if duration(ms) == 0:
+    cancel_icon_pop(btn)
+    ms = duration(ms)
+    if ms == 0:
         return
-    old = getattr(btn, '_alp_pop_anim', None)
-    if old is not None:
-        try:
-            old.stop()
-        except RuntimeError:
-            pass
 
     meta = getattr(src_pm, '_icon_meta', None)
     try:
@@ -804,10 +866,7 @@ def pop_icon(btn, src_pm, base: int = 21, ms: int = MS_POP) -> None:
         return QIcon(canvas)
 
     def _scale(v):
-        if v < 0.55:
-            k = 0.88 + (1.08 - 0.88) * (v / 0.55)
-        else:
-            k = 1.08 - 0.08 * ((v - 0.55) / 0.45)
+        k = 0.90 + 0.10 * v
         q = round(k, 2)
         if q == last_q[0] and v < 1.0:
             return
@@ -815,6 +874,7 @@ def pop_icon(btn, src_pm, base: int = 21, ms: int = MS_POP) -> None:
         btn.setIcon(_render_scale(q))
 
     def _fin():
+        btn._alp_pop_anim = None
         btn.setIcon(_render_scale(1.0))
 
     anim = QVariantAnimation(btn)
@@ -824,13 +884,13 @@ def pop_icon(btn, src_pm, base: int = 21, ms: int = MS_POP) -> None:
     anim.setEasingCurve(ease(EASE_SIGNATURE))
     anim.valueChanged.connect(_scale)
     anim.finished.connect(_fin)
-    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
     btn._alp_pop_anim = anim
+    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
 
 # ─────────────────────────── 对话框淡入淡出 (手册 §4) ───────────────────────────
 class DialogFader(QObject):
-    """QDialog: 开 150ms ease-out / 关 150ms ease-in (纯 windowOpacity, 不缩放窗口)。
+    """QDialog: 开 150ms / 关 110ms 非对称 ease-out (纯 windowOpacity, 支持中途打断)。
 
     拦截 Close/Esc 也走淡出; Ok/Cancel 按钮由调用方接 `fader.close(code)`
     (直接连 dlg.accept 会在淡出开始前就 done+hide, 看不到动画)。"""
@@ -839,6 +899,7 @@ class DialogFader(QObject):
         super().__init__(dlg)
         self.dlg = dlg
         self.ms = duration(ms)
+        self._exit_ms = max(90, int(round(self.ms * 0.73))) if self.ms else 0
         self._closing = False
         self._anim = None
         dlg.installEventFilter(self)
@@ -850,7 +911,11 @@ class DialogFader(QObject):
             return False
         t = ev.type()
         if t == QEvent.Show:
-            self._run(0.0, 1.0, QEasingCurve.Type.OutQuad)
+            self._closing = False
+            cur = max(0.0, min(1.0, float(self.dlg.windowOpacity())))
+            if cur >= 0.99:
+                cur = 0.0
+            self._run(cur, 1.0, ease(EASE_SIGNATURE), ms=self.ms)
         elif t == QEvent.Close and not self._closing:
             ev.ignore()
             self.close(QDialog.DialogCode.Rejected)
@@ -860,14 +925,14 @@ class DialogFader(QObject):
             return True
         return False
 
-    def _run(self, a: float, b: float, curve, on_done=None):
+    def _run(self, a: float, b: float, curve, on_done=None, ms: int | None = None):
         if self._anim is not None:
             try:
                 self._anim.stop()
             except RuntimeError:
                 pass
         anim = QPropertyAnimation(self.dlg, b'windowOpacity', self.dlg)
-        anim.setDuration(self.ms)
+        anim.setDuration(self.ms if ms is None else ms)
         anim.setStartValue(a)
         anim.setEndValue(b)
         anim.setEasingCurve(curve)
@@ -884,8 +949,13 @@ class DialogFader(QObject):
         if not self.ms:
             self.dlg.done(code)
             return
-        self._run(1.0, 0.0, QEasingCurve.Type.InQuad,
-                  on_done=lambda: self.dlg.done(code))
+        cur = max(0.0, min(1.0, float(self.dlg.windowOpacity())))
+        if cur <= 0.02:
+            self.dlg.done(code)
+            return
+        exit_ms = max(45, int(round(self._exit_ms * cur)))
+        self._run(cur, 0.0, ease(EASE_SIGNATURE),
+                  on_done=lambda: self.dlg.done(code), ms=exit_ms)
 
 
 def dialog_fade(dlg: QDialog, ms: int = MS_DIALOG) -> DialogFader:
@@ -897,12 +967,10 @@ _MAX_H = 16777215      # QWIDGETSIZE_MAX
 
 
 def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
-    """条件性内容块的展开/收起: 高度 0↔内容高 + 透明度, 200ms 签名缓动。
+    """条件性内容块的展开/收起: 高度 0↔内容高 + 透明度, 展开 200ms / 收起 150ms 签名缓动。
 
-    对应手册 §6 折叠区 (motion.div height:0↔auto + opacity) 与 §7 浮动面板
-    (200ms) 的 Qt 合并映射 —— 本应用没有独立悬浮层, 条件横幅/信息行走这条。
-    用 maximumHeight 动画 (布局托管下唯一不破坏布局的高度做法), 收起时
-    高度与透明度由**同一个** QVariantAnimation 驱动, 不存在两动画竞态。"""
+    对应手册 §6 折叠区与 §7 浮动面板的 Qt 合并映射。由同一 QVariantAnimation 驱动
+    高度与透明度, 支持中途反向打断自当前高度与透明度平滑续接。"""
     # 幂等: 状态没变且没有进行中的动画就直接返回 —— 控制/曲线页的周期 tick
     # 会反复调 reveal_block(True), 不挡的话信息行每 3s 重放一次开场动画
     if getattr(w, '_alp_shown', None) == show and getattr(w, '_alp_reveal_anim', None) is None:
@@ -914,7 +982,9 @@ def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
             old.stop()
         except RuntimeError:
             pass
-    if duration(ms) == 0:
+        w._alp_reveal_anim = None
+    d = duration(ms)
+    if d == 0:
         w.setVisible(show)
         w.setMaximumHeight(_MAX_H)
         _drop_opacity(w)
@@ -923,21 +993,23 @@ def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
         return
 
     if show:
+        was_visible = w.isVisible()
+        cur_h = (w.maximumHeight() if w.maximumHeight() < _MAX_H else w.height()) if was_visible else 0
+        existing_eff = w.graphicsEffect()
+        cur_op = float(existing_eff.opacity()) if isinstance(existing_eff, QGraphicsOpacityEffect) else (1.0 if was_visible else 0.0)
         w.setMaximumHeight(_MAX_H)           # 先复位, sizeHint 才是完整内容高
         w.setVisible(True)
         h = max(1, w.sizeHint().height())
-        w.setMaximumHeight(0)
+        start_h = max(0, min(h, cur_h))
+        start_op = max(0.0, min(1.0, cur_op))
+        w.setMaximumHeight(start_h)
         eff = _ensure_opacity(w)
-        eff.setOpacity(0.0)
-
-        skip = [True]
+        eff.setOpacity(start_op)
+        run_ms = d
 
         def _tick(v):
-            skip[0] = not skip[0]
-            if skip[0] and v < 1.0:
-                return                   # 30fps: maximumHeight 每帧重排所在布局
-            w.setMaximumHeight(max(0, int(h * v)))
-            eff.setOpacity(v)
+            w.setMaximumHeight(max(0, int(round(start_h + (h - start_h) * v))))
+            eff.setOpacity(start_op + (1.0 - start_op) * v)
 
         def _fin():
             w.setMaximumHeight(_MAX_H)       # 复位, 后续改文案能自然重排
@@ -946,17 +1018,15 @@ def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
             if on_done:
                 on_done()
     else:
-        h = max(w.height(), 1)
+        start_h = max(1, w.maximumHeight() if w.maximumHeight() < _MAX_H else w.height())
+        existing_eff = w.graphicsEffect()
+        start_op = float(existing_eff.opacity()) if isinstance(existing_eff, QGraphicsOpacityEffect) else 1.0
         eff = _ensure_opacity(w)
-
-        skip = [True]
+        run_ms = max(90, int(round(d * 0.75)))
 
         def _tick(v):
-            skip[0] = not skip[0]
-            if skip[0] and v < 1.0:
-                return                   # 30fps: 同上
-            w.setMaximumHeight(max(0, int(h * (1.0 - v))))
-            eff.setOpacity(1.0 - v)
+            w.setMaximumHeight(max(0, int(round(start_h * (1.0 - v)))))
+            eff.setOpacity(max(0.0, start_op * (1.0 - v)))
 
         def _fin():
             w.setVisible(False)
@@ -969,7 +1039,7 @@ def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
     anim = QVariantAnimation(w)
     anim.setStartValue(0.0)
     anim.setEndValue(1.0)
-    anim.setDuration(ms)
+    anim.setDuration(run_ms)
     anim.setEasingCurve(ease(EASE_SIGNATURE))
     anim.valueChanged.connect(_tick)
     anim.finished.connect(_fin)
@@ -977,7 +1047,35 @@ def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
     w._alp_reveal_anim = anim
 
 
-# ─────────────────────────── 宽度动画 (侧栏展开/收起) ───────────────────────────
+# ─────────────────────────── 宽度 / 导航滑块动画 ───────────────────────────
+def cancel_nav_indicator(indicator: QWidget) -> None:
+    """取消导航滑块位移动画 (窗口/侧栏尺寸调整时调用)。"""
+    anim = getattr(indicator, '_alp_rect_anim', None)
+    if anim is not None:
+        try:
+            anim.stop()
+        except RuntimeError:
+            pass
+        indicator._alp_rect_anim = None
+
+
+def animate_nav_indicator(indicator: QWidget, target: QRect, ms: int = MS_POP) -> None:
+    """侧栏选中滑块位移动画 (geometry 过渡, 支持连点中断)。"""
+    cancel_nav_indicator(indicator)
+    d = duration(ms)
+    if d == 0 or not indicator.isVisible() or indicator.geometry() == target:
+        indicator.setGeometry(target)
+        return
+    anim = QPropertyAnimation(indicator, b'geometry', indicator)
+    anim.setStartValue(indicator.geometry())
+    anim.setEndValue(target)
+    anim.setDuration(d)
+    anim.setEasingCurve(ease(EASE_SIGNATURE))
+    anim.finished.connect(lambda: setattr(indicator, '_alp_rect_anim', None))
+    indicator._alp_rect_anim = anim
+    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+
+
 def animate_width(w: QWidget, target: int, ms: int = MS_DOCK, on_done=None) -> None:
     """64↔192 side dock; follow every Qt tick, skip only identical pixels."""
     old = getattr(w, '_alp_width_anim', None)
@@ -986,7 +1084,9 @@ def animate_width(w: QWidget, target: int, ms: int = MS_DOCK, on_done=None) -> N
             old.stop()
         except RuntimeError:
             pass
-    if duration(ms) == 0 or w.width() == target:
+        w._alp_width_anim = None
+    d = duration(ms)
+    if d == 0 or w.width() == target:
         w.setFixedWidth(target)
         if on_done:
             on_done()
@@ -994,17 +1094,21 @@ def animate_width(w: QWidget, target: int, ms: int = MS_DOCK, on_done=None) -> N
     anim = QVariantAnimation(w)
     anim.setStartValue(float(w.width()))
     anim.setEndValue(float(target))
-    anim.setDuration(ms)
-    anim.setEasingCurve(ease(EASE_EXPO))
+    anim.setDuration(d)
+    anim.setEasingCurve(ease(EASE_SIGNATURE))
 
     def _tick(v):
         width = int(round(v))
         if width != w.width():
             w.setFixedWidth(width)
 
+    def _fin():
+        w._alp_width_anim = None
+        if on_done:
+            on_done()
+
     anim.valueChanged.connect(_tick)
-    if on_done:
-        anim.finished.connect(on_done)
+    anim.finished.connect(_fin)
     anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
     w._alp_width_anim = anim
 

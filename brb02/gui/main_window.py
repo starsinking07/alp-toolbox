@@ -6,20 +6,23 @@ import os
 import sys
 import threading
 import time
-from PySide6.QtCore import (QAbstractAnimation, QPoint, QPropertyAnimation,
-                            QRect, QSize, Qt, QTimer, QVariantAnimation, Signal)
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QPainterPath, QPixmap, QRegion
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QMainWindow, QMenu, QPushButton,
+    QApplication, QButtonGroup, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QPushButton,
     QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from brb02.hotkeys import (HK_CYCLE_GEAR, HK_PROBE_FULLSCREEN, HK_TOGGLE_OVERLAY,
                            HK_TOGGLE_SMART, HotkeyManager)
 from brb02.logbuf import LOGBUF
+from brb02.device_models import model_info
 from brb02.overlay import PerformanceOverlay
 
-from .theme import build_palette, build_qss, temp_color
+from .theme import appearance_colors, build_palette, build_qss, temp_color, theme_colors
+from .appearance import AppearanceShell
+from .glass import paint_glass
+from .device_integration import LIGHTS_KEY
 from . import motion
 from .widgets import Badge, FanIcon, Toggle, nav_icon, style_combo_popup
 from .pages import (AboutPage, ButtonPage, ControlPage, CurvePage, DevicePage,
@@ -84,9 +87,9 @@ class TitleBar(QWidget):
         self._apply_win_btn_style()
 
     def _apply_win_btn_style(self):
-        from .theme import DARK, LIGHT
         from .widgets import draw_caption_glyph
-        t = DARK if self.win.cfg.dark else LIGHT
+        t = appearance_colors(self.win.cfg.dark, self.win.appearance_accent(),
+                              liquid=self.win.cfg.appearance_card_style == 'liquid')
         normal = self._btn_mode == 'normal'
         size = 17 if normal else 13
         pen_w = 2.6 if normal else 1.5
@@ -119,8 +122,14 @@ class TitleBar(QWidget):
                                   'usb' if ok else 'wifi_off', self.win.cfg.dark)
 
     def on_mode(self, smart: bool):
-        self.badge_mode.set_state('智能变频' if smart else '手动模式', smart,
-                                  'sparkles', self.win.cfg.dark)
+        if getattr(self.win.worker.device, 'model_id', '') == 'BRB03':
+            from brb02.brb03_cooling import mode_text
+            self.badge_mode.set_state(mode_text(getattr(self.win.worker.device, 'last_cooling', None)), False, 'sparkles', self.win.cfg.dark)
+            return
+        follow = (getattr(self.win.worker.device, 'model_id', '') == 'BRB02'
+                  and self.win.cfg.button_follow_enabled)
+        mode = '物理按键跟随' if follow else '智能变频' if smart else '手动模式'
+        self.badge_mode.set_state(mode, smart or follow, 'sparkles', self.win.cfg.dark)
 
     def on_temps(self, cpu, gpu, dark: bool):
         t = max(cpu or 0, gpu or 0)
@@ -142,10 +151,10 @@ class TitleBar(QWidget):
 class Sidebar(QWidget):
     """悬浮圆角面板: 图标导航, 激活项药丸高亮。"""
 
-    ICON_KIND = {'status': 'status', 'curve': 'curve', 'control': 'control',
+    ICON_KIND = {LIGHTS_KEY: 'light', 'status': 'status', 'curve': 'curve', 'control': 'control',
                  'buttons': 'buttons',
                  'screen': 'screen', 'devices': 'devices', ABOUT_KEY: 'about'}
-    LABEL = {'status': '状态', 'curve': '曲线', 'control': '设置',
+    LABEL = {LIGHTS_KEY: '灯效', 'status': '状态', 'curve': '曲线', 'control': '设置',
              'buttons': '按键',
              'screen': '屏幕', 'devices': '设备', ABOUT_KEY: '关于'}
 
@@ -167,18 +176,25 @@ class Sidebar(QWidget):
         v.addWidget(self.brand)
         v.addSpacing(18)
 
-        # §2 滑块指示器: 独立绝对定位 pill, 置于按钮底层 (lower), mark() 时签名缓动滑到选中项
+        # Keep the highlight directly beneath the currently selected button.
         self.indicator = QWidget(self)
         self.indicator.setObjectName('NavIndicator')
         self.indicator.setAttribute(Qt.WA_StyledBackground, True)
         self.indicator.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.indicator.hide()
 
+        self.nav_group = QButtonGroup(self)
         self.nav_btns = []
         for name, key, kind in NAV:
             b = self._make_btn(name, key, kind)
             v.addWidget(b)
             self.nav_btns.append(b)
+            if key == 'curve':
+                lights = self._make_btn('灯效', LIGHTS_KEY, 'light')
+                lights.hide()
+                lights.setEnabled(False)
+                v.addWidget(lights)
+                self.nav_btns.append(lights)
         v.addStretch(1)
         self.nav_btns.append(self._make_btn('关于', ABOUT_KEY, 'about'))
         v.addWidget(self.nav_btns[-1])
@@ -194,6 +210,7 @@ class Sidebar(QWidget):
         b = QPushButton(name)
         b.setObjectName('DockBtn')
         b.setCheckable(True)
+        self.nav_group.addButton(b)
         b.setCursor(Qt.PointingHandCursor)
         b.setIcon(nav_icon(kind, '#98a2b3', 21))   # 画布=显示尺寸, 杜绝 18→21 升采样糊
         b.setIconSize(QSize(21, 21))
@@ -206,6 +223,7 @@ class Sidebar(QWidget):
         for b in self.nav_btns:
             name = self.LABEL[b._page_key]
             b.setText(('　' + name) if self.expanded else '')
+            b.setToolTip(name)
             # QSS 按 [collapsed="true"] 切换居中/左对齐 (收起态必须居中, 否则图标偏心)
             b.setProperty('collapsed', 'false' if self.expanded else 'true')
             b.style().unpolish(b)
@@ -213,16 +231,32 @@ class Sidebar(QWidget):
 
     def apply_theme(self, dark: bool):
         self.dark = dark
-        active = '#ff4b26' if dark else '#2f6df6'
+        liquid = self.win.cfg.appearance_card_style == 'liquid'
+        colors = appearance_colors(dark, self.win.appearance_accent(), liquid=liquid)
+        active = colors['primary']
+        inactive = colors['muted_fg'] if liquid else '#98a2b3'
         for b in self.nav_btns:
+            motion.cancel_icon_pop(b)
             kind = self.ICON_KIND[b._page_key]
-            b.setIcon(nav_icon(kind, active if b.isChecked() else '#98a2b3', 21))
+            b.setIcon(nav_icon(kind, active if b.isChecked() else inactive, 21))
+
+    def paintEvent(self, event):
+        paint_glass(self, 20)
+        super().paintEvent(event)
 
     def mark(self, key: str):
-        for b in self.nav_btns:
-            b.setChecked(b._page_key == key)
+        btn = next((b for b in self.nav_btns if b._page_key == key and not b.isHidden()), None)
+        if btn is None:
+            motion.cancel_nav_indicator(self.indicator)
+            self.indicator.hide()
+            return
+        btn.setChecked(True)
         self.apply_theme(self.dark)
-        self._slide_indicator(key)
+        self._place_indicator(btn, animate=True)
+        if self.isVisible():
+            from .widgets import draw_icon_pixmap
+            active = theme_colors(self.dark, self.win.appearance_accent())['primary']
+            motion.pop_icon(btn, draw_icon_pixmap(self.ICON_KIND[key], 21, active))
 
     def _target_rect(self, btn: QPushButton) -> QRect:
         if self.layout() is not None:
@@ -233,76 +267,35 @@ class Sidebar(QWidget):
         # 滑块与按钮同框对齐 (旧版多加了 +11 导致滑块整体右偏 11px)
         return QRect(pos.x(), pos.y(), max(24, self.width() - 20), bh)
 
-    def _slide_indicator(self, key: str):
-        """滑块滑到选中项 (§2: transform 签名缓动)。置于按钮下层 (lower), 不遮挡图标与文字。"""
-        old_anim = getattr(self, '_ind_anim', None)
-        if old_anim is not None:
-            try:
-                old_anim.stop()
-            except RuntimeError:
-                pass
-            self._ind_anim = None
-
-        btn = next((b for b in self.nav_btns if b._page_key == key), None)
-        if btn is None:
-            self.indicator.hide()
-            return
-        target = self._target_rect(btn)
-        self.indicator.lower()                 # 始终在按钮下层, 绝不遮挡按钮图标/文字
-        from . import motion
-        ms = motion.duration(180)
-        if not self.indicator.isVisible() or not self.isVisible() or ms == 0:
-            self.indicator.setGeometry(target)
-            self.indicator.show()
-            self.indicator.lower()
-            return
-        start = QRect(self.indicator.geometry())
-        start.setX(target.x())
-        start.setWidth(target.width())
-        start.setHeight(target.height())
-
-        # 用 C++ QPropertyAnimation 直接驱动 geometry, 避免局部 Python 闭包被 GC 回收导致滑块不走
-        anim = QPropertyAnimation(self.indicator, b'geometry', self)
-        anim.setStartValue(start)
-        anim.setEndValue(target)
-        anim.setDuration(ms)
-        anim.setEasingCurve(motion.ease(motion.EASE_SIGNATURE))
-        anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
-        self._ind_anim = anim
-        # 手册 §12: 选中项过冲 pop, 只弹新选中的那个
-        from .widgets import draw_icon_pixmap
-        active = '#ff4b26' if self.dark else '#2f6df6'
-        motion.pop_icon(btn, draw_icon_pixmap(self.ICON_KIND[key], 21, active))
-
-    def showEvent(self, ev):
-        super().showEvent(ev)
-        btn = next((b for b in self.nav_btns if b.isChecked()), None)
-        if btn is not None and self.indicator.isVisible():
-            self.indicator.setGeometry(self._target_rect(btn))
-            self.indicator.lower()
-
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        # 宽度跟随 (展开/收起动画期间持续校正滑块宽度与位置)
-        anim = getattr(self, '_ind_anim', None)
-        running = False
-        if anim is not None:
-            try:
-                running = anim.state() == QAbstractAnimation.State.Running
-            except RuntimeError:
-                running = False
-        btn = next((b for b in self.nav_btns if b.isChecked()), None)
-        if not running and btn is not None and self.indicator.isVisible():
-            self.indicator.setGeometry(self._target_rect(btn))
-        else:
-            g = self.indicator.geometry()
-            self.indicator.setGeometry(10, g.y(), max(24, self.width() - 20), g.height())
+    def _place_indicator(self, button, animate: bool = False):
+        target = self._target_rect(button)
+        was_visible = self.indicator.isVisible()
+        self.indicator.show()
         self.indicator.lower()
+        width_anim = getattr(self, '_alp_width_anim', None)
+        width_running = False
+        if width_anim is not None:
+            try:
+                width_running = width_anim.state() == 2
+            except RuntimeError:
+                width_running = False
+        if (animate and self.isVisible() and was_visible and not width_running
+                and self.indicator.width() == target.width()):
+            motion.animate_nav_indicator(self.indicator, target, ms=motion.MS_POP)
+        else:
+            motion.cancel_nav_indicator(self.indicator)
+            self.indicator.setGeometry(target)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        btn = self.nav_group.checkedButton()
+        if btn is not None and not btn.isHidden():
+            self._place_indicator(btn, animate=False)
 
     def toggle(self):
         self.expanded = not self.expanded
         # 展开方向: 先出文字随宽度逐渐露出; 收起方向: 宽度收完再清文字/居中,
-        # 避免动画中途图标跳位。420ms expo-out (减少动态效果时自动瞬时)。
+        # 避免动画中途图标跳位。220ms 签名 ease-out (减少动态效果时自动瞬时)。
         self.btn_toggle.setText('« 收起' if self.expanded else '»')
         for b in self.nav_btns:
             name = self.LABEL[b._page_key]
@@ -321,9 +314,10 @@ class MainWindow(QMainWindow):
     # 2026-10-28: 风扇曲线一改就广播, 让状态页那张「风扇速度曲线」卡片立刻跟上,
     # 而不是等下一次状态刷新 (原来最多差一拍, 用户感知为"同步有延迟")。
     curveChanged = Signal()
-    def __init__(self, cfg, worker):
+    def __init__(self, cfg, worker, *, simulated=False):
         super().__init__()
         self.cfg = cfg
+        self.simulated = simulated
         motion.set_fast_mode(cfg.motion_fast_mode)
         self.worker = worker
         self.last_temp = 0.0
@@ -331,25 +325,22 @@ class MainWindow(QMainWindow):
         self.is_connected = False
         self._curve_cache = None
         self._info_cache = {}
+        self._ui_suspended = False
+        self._deferred_status = self._deferred_temps = self._deferred_info = None
         self.setWindowTitle(APP_NAME)
         self.resize(1240, 820)
         self._cur_page_key = ''          # 当前页键 (页面切换算方向用)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
-        # 圆角方案定稿 (2026-10-25): 默认**不透明窗口 + Win11 DWM 原生圆角**
-        # (系统合成零成本)。半透明分层窗口 (WA_TranslucentBackground) 在切换
-        # 动画期间每帧全窗走 DWM 软件路径 —— 是"切入切出卡"的最后元凶,
-        # perf_log 两轮数据 + 直角对照均指向它。ALP_ROUND=1 可切回旧半透明
-        # 方案对照; ALP_SQUARE=1 纯直角。
-        mode = os.environ.get('ALP_ROUND', '') == '1' and 'round' or             (os.environ.get('ALP_SQUARE', '') == '1' and 'square' or 'native')
-        if mode == 'round':
+        translucent = os.environ.get('ALP_ROUND') == '1'
+        self._rounded_window = (QApplication.platformName() == 'windows'
+                                and not translucent and os.environ.get('ALP_SQUARE') != '1')
+        self._native_rounding = False
+        if translucent:
             self.setAttribute(Qt.WA_TranslucentBackground)
-        elif mode == 'square':
-            self.setObjectName('AppShellSquare')
         else:
             self.setObjectName('AppShellSquare')
-            QTimer.singleShot(0, self._apply_native_round)
 
-        shell = QWidget()
+        shell = AppearanceShell()
         shell.setObjectName('AppShell')
         shell.setAttribute(Qt.WA_StyledBackground, True)   # 让 QSS 圆角生效
         root = QHBoxLayout(shell)
@@ -375,23 +366,25 @@ class MainWindow(QMainWindow):
         # 页面 + 滚动容器 (切换时用 wrapper 查找!)
         self.overlay = PerformanceOverlay(cfg, worker)
         self.ctx = {'cfg': cfg, 'worker': worker, 'main': self, 'dark': cfg.dark,
-                    'theme': self.theme_tokens(), 'overlay': self.overlay}
+                    'theme': self.theme_tokens(), 'overlay': self.overlay, 'simulated': simulated}
+        self._page_factories = {'screen': ScreenPage, 'devices': DevicePage, ABOUT_KEY: AboutPage}
         self.pages = {
             'status': StatusPage(self.ctx),
             'curve': CurvePage(self.ctx),
-            'screen': ScreenPage(self.ctx),
+            'screen': QWidget(),
             'control': ControlPage(self.ctx),
-            'devices': DevicePage(self.ctx),
+            'devices': QWidget(),
             'buttons': ButtonPage(self.ctx),
-            ABOUT_KEY: AboutPage(self.ctx),
+            ABOUT_KEY: QWidget(),
         }
         self.wrappers = {}
         for key, page in self.pages.items():
             self.wrappers[key] = self._wrap_scroll(page)
             self.stack.addWidget(self.wrappers[key])
+        from .device_integration import install
+        install(self)
         self.switch_page('status')
         self.sync_mode_exclusivity()     # 启动即按互斥状态置灰各页的模式控件
-        QTimer.singleShot(500, self._prewarm_pages)   # 启动空档预热各页, 首次进入不顿
 
         # 托盘 (原生 Win11 菜单: 信息行 + 温控曲线子菜单 + 智能变频)
         self.tray = QSystemTrayIcon(_make_app_icon())
@@ -485,16 +478,19 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._fps_admin_hint_shown = False
-        QTimer.singleShot(4000, self._fps_startup_verify)
-        self.tray.show()
-        if cfg.overlay_enabled:
-            QTimer.singleShot(150, lambda: self.overlay.set_overlay_enabled(True, persist=False))
+        if not simulated:
+            QTimer.singleShot(4000, self._fps_startup_verify)
+            self.tray.show()
+            if cfg.overlay_enabled:
+                QTimer.singleShot(150, lambda: self.overlay.set_overlay_enabled(True, persist=False))
 
         self._tray_timer = QTimer(self)
         self._tray_timer.timeout.connect(self._update_tray_info)
-        self._tray_timer.start(1000)
+        self._tray_timer.setInterval(1000)
+        menu.aboutToShow.connect(self._open_tray_info)
+        menu.aboutToHide.connect(self._tray_timer.stop)
         # 关闭行为 (v3.24): ✕/Alt+F4 = 隐藏到托盘; 真退出只走托盘菜单
-        self._really_quit = False
+        self._really_quit = simulated
         self._tray_hint_shown = False
 
         # 快捷键
@@ -517,16 +513,71 @@ class MainWindow(QMainWindow):
         self.ui_timer.timeout.connect(self._ui_heartbeat)
         self.ui_timer.start(3000)
 
-    def _apply_native_round(self):
-        """Win11 DWM 原生窗口圆角 (DWMWA_WINDOW_CORNER_PREFERENCE=ROUND)。
-        系统级合成、零性能成本; Win10 不支持时静默保持直角。"""
+    def _update_window_shape(self):
+        if not getattr(self, '_rounded_window', False) or self._native_rounding:
+            return
+        if self.isMaximized() or self.isFullScreen():
+            if not self.mask().isEmpty():
+                self.clearMask()
+            return
+        # Clip the entire opaque window, including the WebEngine background.
+        # DWM's corner preference alone is optional for frameless windows.
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()), 14, 14)
+        shape = QRegion(path.toFillPolygon().toPolygon())
+        if self.mask() != shape:
+            self.setMask(shape)
+
+    def _enable_native_rounding(self):
+        if not getattr(self, '_rounded_window', False) or sys.getwindowsversion().build < 22000:
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        class Margins(ctypes.Structure):
+            _fields_ = [(edge, ctypes.c_int) for edge in ('left', 'right', 'top', 'bottom')]
+
         try:
-            import ctypes
+            dwm = ctypes.windll.dwmapi
+            extend = dwm.DwmExtendFrameIntoClientArea
+            extend.argtypes = (wintypes.HWND, ctypes.POINTER(Margins))
+            preference = dwm.DwmSetWindowAttribute
+            preference.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
             hwnd = int(self.winId())
-            pref = ctypes.c_int(2)              # DWMWCP_ROUND
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), 4)
-        except Exception:
-            pass
+            # A thin DWM-managed frame gives a frameless Qt window a composited edge.
+            if extend(hwnd, ctypes.byref(Margins(1, 1, 1, 1))) != 0:
+                return False
+            corner = ctypes.c_int(2)  # DWMWCP_ROUND
+            return preference(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner)) == 0
+        except (AttributeError, OSError):
+            return False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._native_rounding = self._enable_native_rounding()
+        if self._native_rounding:
+            self.clearMask()
+        else:
+            self._update_window_shape()
+        if not self.isMinimized():
+            self._set_ui_suspended(False)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._set_ui_suspended(True)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_window_shape()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._update_window_shape()
+            self._set_ui_suspended(not self.isVisible() or self.isMinimized())
+            shell = self.centralWidget()
+            if isinstance(shell, AppearanceShell):
+                shell._configure_lens()
 
     # ---- 滚动容器 ----
     def _wrap_scroll(self, w: QWidget) -> QWidget:
@@ -534,9 +585,28 @@ class MainWindow(QMainWindow):
         sa = QScrollArea()
         sa.setWidgetResizable(True)
         sa.setFrameShape(QFrame.NoFrame)
-        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # Reserve the right gutter even when the current page fits vertically.
+        sa.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        bar = sa.verticalScrollBar()
+        bar.setObjectName('PageScrollBar')
+        bar.setAccessibleName('页面垂直滚动条')
+        bar.rangeChanged.connect(lambda minimum, maximum: bar.setEnabled(maximum > minimum))
+        bar.setEnabled(False)
+        # On narrow windows, keep controls beyond the right edge reachable.
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        sa.horizontalScrollBar().setAccessibleName('页面水平滚动条')
         sa.setWidget(w)
+
+        def refresh_glass(_):
+            if self.centralWidget().liquid_glass and sa.widget() is not None:
+                sa.widget().update()
+
+        bar.valueChanged.connect(refresh_glass)
+        sa.horizontalScrollBar().valueChanged.connect(refresh_glass)
         return sa
+
+    def appearance_accent(self):
+        return self.cfg.appearance_accent
 
     def theme_tokens(self):
         from . import theme
@@ -544,16 +614,27 @@ class MainWindow(QMainWindow):
         class T:
             DARK = theme.DARK
 
-            def __init__(self, dark):
+            def __init__(self, dark, accent):
                 self.dark = dark
-                self.t = theme.DARK if dark else theme.LIGHT
+                self.t = theme_colors(dark, accent)
 
             def __getattr__(self, k):
                 return self.t[k]
-        return T(self.cfg.dark)
+        return T(self.cfg.dark, self.appearance_accent())
 
     def apply_theme(self, dark: bool):
+        # Theme or wallpaper changes invalidate the pixels of any active transition.
+        motion._cancel_transition(self.stack)
+        current = self.stack.currentWidget()
+        if current is not None:
+            motion._cancel_stagger(current)
         self.cfg.dark = dark
+        accent = self.appearance_accent()
+        liquid = self.cfg.appearance_card_style == 'liquid'
+        soft_cards = self.cfg.appearance_card_style == 'soft'
+        colors = appearance_colors(dark, accent, liquid=liquid)
+        self.apply_wallpaper()
+        self.centralWidget().set_glass_opacity(self.cfg.appearance_liquid_opacity)
         self.ctx['dark'] = dark
         self.ctx['theme'] = self.theme_tokens()
         for page in (self.pages['status'], self.pages['curve']):
@@ -562,82 +643,77 @@ class MainWindow(QMainWindow):
         self.titlebar.set_dark(dark)
         self.titlebar.on_mode(self.cfg.curve_enabled)   # 徽章配色+文案随主题重置
         from PySide6.QtWidgets import QApplication, QComboBox
-        QApplication.instance().setPalette(build_palette(dark))   # 裸 QLabel 文字兜底
-        QApplication.instance().setStyleSheet(build_qss(dark))   # 运行时切主题: 整份 QSS 重建
+        QApplication.instance().setPalette(build_palette(dark, accent, liquid=liquid))   # 裸 QLabel 文字兜底
+        QApplication.instance().setStyleSheet(build_qss(dark, accent, soft_cards, liquid=liquid, soft_opacity=self.cfg.appearance_soft_opacity))   # 运行时切主题: 整份 QSS 重建
+        from .brb03_curve import Brb03Curve
+        for graph in self.findChildren(Brb03Curve):
+            graph.set_dark(dark)
+            graph.set_accent(colors['primary'])
         for combo in self.findChildren(QComboBox):
-            style_combo_popup(combo, dark)
+            style_combo_popup(combo, colors)
         for tg in self.findChildren(Toggle):
-            tg.set_dark(dark)   # 自绘开关轨道色随主题 (浅色蓝 / 深色橙)
+            tg.set_dark(dark, colors['primary'])
 
-    def _prewarm_pages(self, _keys=None):
-        """逐页预热 (2026-10-25 流畅度优化)。
+    def apply_wallpaper(self, *, prepared=None):
+        style = self.cfg.appearance_card_style
+        path = self.cfg.appearance_background if style != 'solid' else ''
+        blur = self.cfg.appearance_background_blur if style != 'solid' else 0
+        colors = appearance_colors(self.cfg.dark, self.appearance_accent(), liquid=style == 'liquid')
+        loaded = self.centralWidget().set_background(
+            path, blur, colors['bg'], self.cfg.dark, liquid=style == 'liquid', prepared=prepared)
+        self.pages['control'].appearance_settings.refresh_background_state(loaded)
+        self.stack.update()
 
-        每个页面第一次显示都要现场做布局 + 首绘, 在慢一点的机器上就是"第一次点某个页
-        顿一下"。这里在启动后的空档里, 每 60ms 让一页按栈实际尺寸离屏渲染一次, 把这份成本提前消化;
-        分摊到各页而不是一次做完, 免得启动时反而卡一下。
-        """
-        keys = _keys if _keys is not None else [k for k in self.wrappers if k != self._cur_page_key]
-        if not keys or getattr(self, '_really_quit', False):
-            return
-        transition = getattr(self.stack, '_alp_pt', None)
-        busy = bool(transition and transition.get('overlay') is not None)
-        width_anim = getattr(self.sidebar, '_alp_width_anim', None)
-        if width_anim is not None:
-            try:
-                busy = busy or width_anim.state() == QAbstractAnimation.State.Running
-            except RuntimeError:
-                pass
-        if busy:
-            # Startup warming competes with user navigation for the GUI thread.
-            # Keep all pending keys and resume after the visible animation.
-            QTimer.singleShot(120, lambda: self._prewarm_pages(keys))
-            return
-        w = self.wrappers.get(keys[0])
-        if w is not None and w is not self.stack.currentWidget():
-            try:
-                sz = self.stack.size()
-                if sz.width() > 0 and sz.height() > 0:
-                    w.resize(sz)
-                w.grab()          # 离屏渲染一次 = 强制走完真实尺寸布局 + 字体/样式缓存预热
-            except Exception:
-                pass
-        rest = keys[1:]
-        if rest:
-            QTimer.singleShot(60, lambda: self._prewarm_pages(rest))
+    def apply_surface_opacity(self):
+        if self.cfg.appearance_card_style == 'liquid':
+            self.centralWidget().set_glass_opacity(self.cfg.appearance_liquid_opacity)
+        elif self.cfg.appearance_card_style == 'soft':
+            QApplication.instance().setStyleSheet(build_qss(
+                self.cfg.dark, self.appearance_accent(), True,
+                soft_opacity=self.cfg.appearance_soft_opacity))
+
+    def ensure_page(self, key):
+        factory = self._page_factories.get(key)
+        if factory is not None:
+            page = factory(self.ctx)
+            scroll = self.wrappers[key]
+            placeholder = scroll.takeWidget()
+            scroll.setWidget(page)
+            if placeholder is not None:
+                placeholder.deleteLater()
+            self.pages[key] = page
+            del self._page_factories[key]
+            colors = appearance_colors(self.cfg.dark, self.appearance_accent(),
+                                       liquid=self.cfg.appearance_card_style == 'liquid')
+            for combo in page.findChildren(QComboBox):
+                style_combo_popup(combo, colors)
+            for toggle in page.findChildren(Toggle):
+                toggle.set_dark(self.cfg.dark, colors['primary'])
+        return self.pages[key]
 
     def switch_page(self, key: str):
+        standard = model_info(self.worker.device)['model'] == 'BRB03'
+        if standard and key in ('screen', 'buttons'):
+            key = 'status'
+        if not standard and key == LIGHTS_KEY:
+            key = 'control'
         if key not in self.wrappers:
             return
+        if key in self._page_factories:
+            self.ensure_page(key)
         old = self.stack.currentWidget()
         new = self.wrappers[key]
         if old is new:
             self._cur_page_key = key      # 启动时首屏就是当前页, 也要记住, 否则后续方向恒为 0
             self.sidebar.mark(key)
             return
-        # 侧栏高亮**立即**归一: 按钮是 checkable 的, 点下去它自己就先亮了,
-        # 若等页面动画结束再 mark, 会出现"两个同时亮、过一会儿才归一"的错觉。
-        self.sidebar.mark(key)
-        # 方向感知切换 (复刻 FanControl 2.9.0 §2): 旧页 150ms 淡出上移 → 新页 180ms 淡入下落。
-        # 方向按页面序号算; 程序内跳转 (启动/热键) 用 0 → 纯淡入, 不产生"来回窜"的错觉。
-        keys = list(self.wrappers)
-        try:
-            d = 1 if keys.index(key) > keys.index(self._cur_page_key) else -1
-        except (ValueError, AttributeError):
-            d = 0
         self._cur_page_key = key
-
-        # 卡片交错 (§3) 与整页淡入**并行**触发 —— 手册里 §2 的入场和 §3 的
-        # data-page-reveal 是同时挂上的; 旧版把 stagger 排在过渡全部结束之后,
-        # 80ms×N 张串行追加, 页面卡片多时整体拖过 1s, 观感就是"慢半拍"。
-        def _enter():
-            motion.stagger_reveal(new)          # §3: 55ms 步进 / 前 5 张 / 代际取消
-
-        if self.cfg.page_motion_preview:
-            motion.page_preview(self.stack, old, new, direction=d)
-        elif os.environ.get('ALP_SLIDE') == '1':
-            motion.page_transition(self.stack, old, new, direction=d, enter=_enter)
-        else:
-            motion.page_swap(self.stack, old, new, direction=d, enter=_enter)
+        if old is not None:
+            motion._cancel_stagger(old)
+        motion.page_swap(self.stack, old, new)
+        self.sidebar.mark(key)
+        if self.cfg.page_motion_preview and not self.centralWidget().lens_active:
+            motion.tint_page_entry(self.stack)
 
     # ---- 快捷键 ----
     def _hotkey_join(self):
@@ -652,6 +728,8 @@ class MainWindow(QMainWindow):
         self.hotkeys = None
 
     def apply_hotkey_setting(self, on: bool):
+        if getattr(self, 'simulated', False):
+            return
         if on:
             # 重复开启: 先彻底停掉旧实例再新建, 防旧线程残留导致注册失败
             self._hotkey_join()
@@ -702,6 +780,9 @@ class MainWindow(QMainWindow):
 
     def toggle_overlay(self, on: bool):
         """切换性能浮窗开关 (托盘 / 快捷键 / 设置页共用入口, 绝不抢夺前台游戏焦点)。"""
+        if getattr(self, 'simulated', False):
+            self._sync_overlay_ui(False)
+            return
         on = bool(on)
         self.overlay.set_overlay_enabled(on, persist=True)
         self._sync_overlay_ui(on)
@@ -908,11 +989,9 @@ class MainWindow(QMainWindow):
             return
         try:
             import ctypes
-            args = ' '.join(f'"{a}"' for a in sys.argv[1:])
+            from brb02.process_lifecycle import restart_as_admin
             self._really_quit = True
-            ret = ctypes.windll.shell32.ShellExecuteW(
-                None, 'runas', sys.executable, args, None, 1)
-            if ret <= 32:
+            if not restart_as_admin():
                 self._really_quit = False
                 self.tray.showMessage('提权被拒绝', '已保持当前权限继续运行。',
                                       QSystemTrayIcon.Warning, 4000)
@@ -931,9 +1010,17 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def hide_to_tray(self):
-        """✕ / Alt+F4: 隐藏到托盘, 后台温控不停 (真退出走托盘菜单)。首次给气泡提示。"""
+        """关闭窗口时隐藏到托盘。提示按用户设置每次启动最多显示一次。"""
+        if getattr(self, 'simulated', False):
+            self.real_quit()
+            return
         self.hide()
-        if not self._tray_hint_shown:
+        # Startup directly into the tray does not emit a hide event.
+        self._set_ui_suspended(True)
+        shell = self.centralWidget()
+        if isinstance(shell, AppearanceShell):
+            shell._configure_lens()
+        if getattr(self.cfg, 'tray_close_notice', False) and not self._tray_hint_shown:
             self._tray_hint_shown = True
             self.tray.showMessage('Alp 工具箱仍在运行',
                                   '散热器控制持续后台运行。点托盘图标打开窗口, '
@@ -970,7 +1057,6 @@ class MainWindow(QMainWindow):
         self.cfg.page_motion_preview = bool(on)
         self.cfg.save()
         motion._cancel_transition(self.stack)
-        self.stack._alp_preview_slow = False
         for wrapper in self.wrappers.values():
             motion._cancel_stagger(wrapper)
         sync_ui = getattr(self, '_sync_motion_ui', None)
@@ -999,8 +1085,12 @@ class MainWindow(QMainWindow):
         if reason == QSystemTrayIcon.Trigger:
             self._show()
 
+    def _open_tray_info(self):
+        self._update_tray_info()
+        self._tray_timer.start()
+
     def _update_tray_info(self):
-        """托盘信息行 1s 刷新: 设备状态 / 温度 / 功耗 / 转速"""
+        """Refresh the tray menu on open and while it is visible."""
         t = self.worker.temps
         conn = bool(self.is_connected)
         rpm = self.last_rpm or 0
@@ -1008,7 +1098,7 @@ class MainWindow(QMainWindow):
         def fmt(v, unit):
             return f'{v:.0f}{unit}' if v and v > 0 else '无数据'
 
-        self.tray_info['device'].setText(f'风神 Pro: {"已连接" if conn else "未连接"}')
+        self.tray_info['device'].setText(f'{model_info(self.worker.device)["device_name"]}: {"已连接" if conn else "未连接"}')
         self.tray_info['cpu_t'].setText(f'CPU 温度: {fmt(t.cpu, "°C")}')
         self.tray_info['gpu_t'].setText(f'GPU 温度: {fmt(t.gpu, "°C")}')
         self.tray_info['cpu_p'].setText(f'CPU 功耗: {fmt(t.cpu_power, " W")}')
@@ -1059,7 +1149,7 @@ class MainWindow(QMainWindow):
             act.blockSignals(True)
             act.setChecked(bool(val))
             act.blockSignals(False)
-            act.setEnabled(active in (None, key))
+            act.setEnabled(getattr(self.worker.device, 'model_id', '') != 'BRB03' and active in (None, key))
 
     def sync_curve_toggle(self, on: bool):
         self._tray_curve(on)
@@ -1072,6 +1162,7 @@ class MainWindow(QMainWindow):
         档位自动切换 (温度定档位)。"手动固定转速" = 三者都不开的兜底状态, 没有独立开关。
         """
         cfg = self.cfg
+        if model_info(getattr(getattr(self, 'worker', None), 'device', None))['model'] == 'BRB03': return
         if mode == 'follow':
             cfg.button_follow_enabled = True
             cfg.curve_enabled = False
@@ -1129,25 +1220,81 @@ class MainWindow(QMainWindow):
             self._curve_cache = CurveEditor.resample_pairs(self.cfg.curve, MAX_RPM)
         return self._curve_cache
 
+    def _set_ui_suspended(self, suspended):
+        if not hasattr(self, 'ui_timer') or suspended == self._ui_suspended:
+            return
+        self._ui_suspended = suspended
+        if getattr(self, '_shutdown_started', False) or getattr(self, '_shutdown_ready', False):
+            return
+        self.ui_timer.start(10000 if suspended else 3000)
+        if not suspended:
+            status, temps, info = self._deferred_status, self._deferred_temps, self._deferred_info
+            self._deferred_status = self._deferred_temps = self._deferred_info = None
+            if info is not None:
+                self._on_info(info)
+            if status is not None:
+                self._on_status(status)
+            if temps is not None:
+                self._on_temps(*temps)
+            self._ui_heartbeat()
+
     def _ui_heartbeat(self):
         cpu, gpu = self.worker.temps.snapshot()
+        cpu_text = f'{cpu:.0f}°C' if cpu else '—'
+        gpu_text = f'{gpu:.0f}°C' if gpu else '—'
+        follow = getattr(self.worker.device, 'model_id', '') == 'BRB02' and self.cfg.button_follow_enabled
+        mode = '物理按键跟随' if follow else '智能变频' if self.cfg.curve_enabled else '手动模式'
         self.tray.setToolTip(
-            f'{APP_NAME} {"智能变频" if self.cfg.curve_enabled else "手动模式"}\n'
+            f'{APP_NAME} {mode}\n'
             f'风扇 {self.last_rpm} RPM\n'
-            f'CPU {cpu:.0f}°C · GPU {gpu:.0f}°C')
-        self.titlebar.on_mode(self.cfg.curve_enabled)   # 模式徽章以 cfg 为唯一数据源 (3s 心跳兜底)
+            f'CPU {cpu_text} · GPU {gpu_text}')
+        if self._ui_suspended:
+            return
+        self.titlebar.on_mode(self.cfg.curve_enabled)
         self.pages['curve'].tick_ui()
         self.pages['buttons'].tick_ui()      # 物理按键页: 刷新"当前设备档位"显示
 
     # ---- worker 信号 ----
     def _on_status(self, st: dict):
         self.last_rpm = st.get('rpm', 0)
+        if self._ui_suspended:
+            self._deferred_status = st
+            return
         self.titlebar.on_status(st, self.cfg.dark)
         self.pages['status'].on_status(st)
         # 控制页「实时速度」也走每 tick 通道 (2026-10-08: 旧版只在 15s 的 on_info 刷, 明显滞后)
         self.pages['control'].on_status(st)
 
     def _on_temps(self, cpu, gpu):
+        if self._ui_suspended:
+            self._deferred_temps = (cpu, gpu)
+            return
+        from brb02.temps import display_temperature
+
+        reader = self.worker.temps
+        raw_cpu = getattr(reader, 'cpu', None)
+        if isinstance(raw_cpu, (int, float)) and 90 <= raw_cpu < 120:
+            cpu = raw_cpu
+        raw_gpu = getattr(reader, 'gpu', None)
+        if isinstance(raw_gpu, (int, float)) and 90 <= raw_gpu < 120:
+            gpu = raw_gpu
+        gpu_source = getattr(reader, 'gpu_temp_source', None)
+        if gpu_source == 'unavailable':
+            gpu = 0.0
+        if isinstance(gpu_source, str):
+            hint = {
+                'unavailable': '当前驱动未提供可用的 GPU 温度',
+                'lhm': '温度来源为 LibreHardwareMonitor',
+                'wddm': '温度来源为 Windows 显卡驱动',
+                'init': '正在读取 GPU 温度',
+            }.get(gpu_source, '')
+            self.pages['status'].gauge_gpu.setToolTip(hint)
+            self.pages['control'].lbl_gpu_val.setToolTip(hint)
+        if getattr(self.cfg, 'smooth_temperature_display', True):
+            previous_cpu, previous_gpu = getattr(self, '_display_temperatures', (0.0, 0.0))
+            cpu = display_temperature(previous_cpu, cpu)
+            gpu = display_temperature(previous_gpu, gpu)
+        self._display_temperatures = (cpu, gpu)
         self.titlebar.on_temps(cpu, gpu, self.cfg.dark)
         self.pages['status'].on_temps(cpu, gpu)
         self.pages['control'].on_temps(cpu, gpu)
@@ -1169,7 +1316,10 @@ class MainWindow(QMainWindow):
             pass
         self.tray.setToolTip(f'{APP_NAME} — L{level} · {rpm} RPM')
         try:
-            self.pages['status'].refresh_mode_labels()   # 手动固定转速标签随 cfg 更新
+            if follow:
+                self.pages['status'].on_follow_gear(level, rpm)
+            else:
+                self.pages['status'].refresh_mode_labels()
         except Exception:
             pass
         try:
@@ -1181,16 +1331,27 @@ class MainWindow(QMainWindow):
         import time as _t
         self.is_connected = ok
         if not ok:
+            self._deferred_status = self._deferred_info = None
             # 断线: 转速数据源失效, 复位显示并立即刷新托盘信息行
             self.last_rpm = 0
-            self._update_tray_info()
         self.titlebar.on_conn(ok)
         # ⚠️ 连接态必须**立即**反映到两个页面 —— 放在日志节流**之前**
         # (旧版把 pages['status'].on_info 放在节流之后, 且完全不通知控制页 ⇒ 连接/断开后
         #  最长 15s 页面还显示旧状态)
-        _info = self._info_cache if ok else {}
+        identity = model_info(self.worker.device)
+        previous = self._info_cache or {}
+        if previous.get('model') != identity['model']:
+            self.last_rpm = 0
+            self._info_cache = {}
+            self._on_status({'rpm': 0})
+        _info = {**(self._info_cache if ok else {}), **identity}
+        if identity['model'] == 'BRB02' and self.cfg.button_follow_enabled:
+            _info.pop('cooling', None)
+        self.titlebar.on_mode(self.cfg.curve_enabled)
+        self._sync_device_capabilities()
         self.pages['status'].on_info(_info)
         self.pages['control'].on_info(_info)
+        self._update_tray_info()
         # 相同消息节流: 5 秒内不重复写日志 (只节流日志, 不再影响界面刷新)
         if msg == getattr(self, '_last_conn_msg', None) and \
                 _t.time() - getattr(self, '_last_conn_msg_ts', 0) < 5.0:
@@ -1201,8 +1362,26 @@ class MainWindow(QMainWindow):
 
     def _on_info(self, info: dict):
         self._info_cache = info
+        if self._ui_suspended:
+            self._deferred_info = info
+            return
+        self.titlebar.on_mode(self.cfg.curve_enabled)
         self.pages['status'].on_info(info)
         self.pages['control'].on_info(info)
+        self._sync_device_capabilities()
+
+    def _sync_device_capabilities(self):
+        standard = model_info(self.worker.device)['model'] == 'BRB03'
+        from .device_integration import update
+        update(self)
+        current = getattr(self, '_cur_page_key', '')
+        if standard and current in ('screen', 'buttons'):
+            self.switch_page('status')
+        elif not standard and current == LIGHTS_KEY:
+            self.switch_page('control')
+        self.sync_mode_exclusivity()
+        if getattr(self, '_tray_timer', None) is not None and self._tray_timer.isActive():
+            self._update_tray_info()
 
     def closeEvent(self, e):
         # 注销/关机: 系统会话保存阶段也发 close 事件, 藏托盘会被整体吞掉 → 强制真退出
@@ -1218,10 +1397,30 @@ class MainWindow(QMainWindow):
         e.ignore()
         if getattr(self, '_shutdown_started', False):
             return
+        if getattr(self, 'simulated', False):
+            self.pages['control'].brb03_panel.shutdown()
+            self.worker.stop()
+            self.ui_timer.stop()
+            self._tray_timer.stop()
+            self._shutdown_ready = True
+            e.accept()
+            return
         self._shutdown_started = True
         self.setEnabled(False)
         self.setWindowTitle(APP_NAME + ' — 正在退出…')
-        self.worker.stop()  # Signals cancellation; never joins on the GUI thread.
+        # Capture cancellation needs the worker alive until its result is saved.
+        control_page = getattr(self, 'pages', {}).get('control')
+        self._capture_shutdown_panel = getattr(control_page, 'brb03_panel', None)
+        if self._capture_shutdown_panel is not None:
+            self._capture_shutdown_panel.shutdown()
+        self._worker_stop_requested = False
+        if self._capture_shutdown_panel is None or not self._capture_shutdown_panel.is_busy():
+            self.worker.stop()
+            self._worker_stop_requested = True
+        devices_page = (None if 'devices' in getattr(self, '_page_factories', {})
+                        else getattr(self, 'pages', {}).get('devices'))
+        if devices_page is not None:
+            devices_page.shutdown()
         self.ui_timer.stop()
         self._tray_timer.stop()
         if self.hotkeys:
@@ -1245,6 +1444,16 @@ class MainWindow(QMainWindow):
         self._shutdown_timer.start()
 
     def _poll_shutdown(self):
+        panel = getattr(self, '_capture_shutdown_panel', None)
+        if panel is not None and panel.is_busy():
+            return
+        if not getattr(self, '_worker_stop_requested', False):
+            self.worker.stop()
+            self._worker_stop_requested = True
+        devices_page = (None if 'devices' in getattr(self, '_page_factories', {})
+                        else getattr(self, 'pages', {}).get('devices'))
+        if devices_page is not None and devices_page.is_busy():
+            return
         if self.worker.isRunning() or self._shutdown_thread.is_alive():
             return
         self._shutdown_timer.stop()

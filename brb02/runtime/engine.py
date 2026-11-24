@@ -1,0 +1,1487 @@
+"""Main background controller process (Alp Cooler Engine).
+
+Owns the sole DeviceWorker / UnifiedDevice USB+BLE session, bidirectional
+user-access local IPC server, native Win32 tray icon, and idle working-set
+trimming. Never imports QtWidgets, QtWebEngine, brb02.gui, or .NET CLR.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from dataclasses import asdict, fields
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+from unittest.mock import patch
+import uuid
+
+from PySide6.QtCore import QObject, QCoreApplication, QEventLoop, QLockFile, QProcess, QProcessEnvironment, QTimer, Signal, Slot
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+
+from brb02.config import Config, DEFAULT_PRESETS
+from brb02.device_models import model_info
+from brb02.diagnostics import IS_PREVIEW_BUILD
+from brb02.hotkeys import (
+    HK_CYCLE_GEAR, HK_PROBE_FULLSCREEN, HK_TOGGLE_OVERLAY, HK_TOGGLE_SMART, HotkeyManager,
+)
+from brb02.logbuf import LOGBUF
+from brb02.official_guard import OfficialStartupGuard
+from . import CHILD_ROLE_EXES, ROLE_ENGINE, ROLE_PANEL, ROLE_SENSOR, query_process_memory_mb, trim_process_working_set
+from .dgpu_guard import GPU_MODE_LABELS, next_gpu_read_mode, normalize_gpu_read_mode
+from .sensor_monitor import ACTIVE_INTERVAL_MS, IDLE_INTERVAL_MS, MAX_SENSOR_PACKET, RemoteTelemetry
+from .tray import NativeTray
+
+ENGINE_ENDPOINT = re.compile(r'AlpEngine-[0-9a-f]{32}\Z')
+MAX_SNAPSHOT = 262144
+MAX_COMMAND = 262144
+IDLE_TRIM_DELAY_MS = 1500
+IDLE_TRIM_COOLDOWN_S = 30.0
+PANEL_TITLE = 'Alp Toolbox - Control Panel'
+
+
+def _open_running_engine(endpoint: str, *, capture: bool = False, collection: bool = False, page: str = '') -> bool:
+    if not isinstance(endpoint, str) or not ENGINE_ENDPOINT.fullmatch(endpoint):
+        return False
+    socket = QLocalSocket()
+    loop = QEventLoop()
+    deadline = QTimer()
+    deadline.setSingleShot(True)
+    deadline.timeout.connect(loop.quit)
+    accepted = False
+    if collection:
+        payload = {'cmd': 'open_collection', 'id': 1}
+    elif capture:
+        payload = {'cmd': 'open_capture', 'id': 1}
+    elif page:
+        payload = {'cmd': 'open_page', 'page': page, 'id': 1}
+    else:
+        payload = {'cmd': 'open_panel', 'id': 1}
+    packet = (json.dumps(payload, ensure_ascii=True) + '\n').encode('ascii')
+
+    def read_ack():
+        nonlocal accepted
+        while socket.canReadLine():
+            reply = json.loads(bytes(socket.readLine(MAX_SNAPSHOT)))
+            if reply.get('type') == 'ack' and reply.get('id') == 1:
+                accepted = bool(reply.get('ok'))
+                loop.quit()
+                return
+
+    socket.connected.connect(lambda: socket.write(packet))
+    socket.readyRead.connect(read_ack)
+    socket.disconnected.connect(loop.quit)
+    socket.connectToServer(endpoint)
+    if socket.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+        deadline.start(1500)
+        loop.exec()
+    socket.abort()
+    return accepted
+
+SYNCABLE_CONFIG_KEYS = frozenset({
+    f.name for f in fields(Config)
+}) - frozenset({'_save_lock'})
+
+
+def _json_safe(value):
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _is_admin() -> bool:
+    if os.name != 'nt':
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except OSError:
+        return False
+
+
+def _write_json(path: Path, value: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_suffix('.tmp')
+    pending.write_text(json.dumps(value, ensure_ascii=False) + '\n', encoding='utf-8')
+    pending.replace(path)
+
+
+def _resolve_role_command(role: str, module_name: str, *args: str) -> tuple[str, list[str]]:
+    if getattr(sys, 'frozen', False):
+        return str(Path(sys.executable).with_name(CHILD_ROLE_EXES[role])), list(args)
+    return sys.executable, ['-B', '-m', module_name, *args]
+
+
+def _build_elevated_argv(argv: list[str] | None = None) -> list[str]:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    cleaned: list[str] = []
+    skip_next = False
+    for token in raw:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in ('--role', '--panel', '--viewer', '--sensor', '--telemetry'):
+            skip_next = True
+            continue
+        if token.startswith(('--role=', '--panel=', '--viewer=', '--sensor=', '--telemetry=')):
+            continue
+        cleaned.append(token)
+    return cleaned
+
+
+class AlpEngine(QObject):
+    """Sole owner of DeviceWorker, Alp Sensor Monitor, local IPC, and native tray."""
+
+    _asyncReplyReady = Signal(object, int, bool, str, object)
+
+    def __init__(
+        self,
+        app: QCoreApplication,
+        worker,
+        state_dir: Path,
+        *,
+        simulated: bool = False,
+        spawn_sensor: bool = True,
+    ):
+        super().__init__(app)
+        self._asyncReplyReady.connect(self._deliver_async_reply)
+        self.app = app
+        self.worker = worker
+        self.state_dir = state_dir
+        self.simulated = bool(simulated)
+        self._spawn_sensor = bool(spawn_sensor)
+        self._stopping = False
+        self._sensor_restarts = 0
+        self.is_admin = _is_admin()
+        self.restart_admin_requested = False
+        self._last_conn_text = ''
+        self.config_revision = 1
+        self.idle_trims = 0
+        self._last_trim_ts = 0.0
+        self._last_metrics_ts = 0.0
+        self._cached_metrics: dict = {}
+        self._hotkeys = None
+        self._gear_index = -1
+        self._panel_socket = None
+        self._brb03_refreshed_clients: set[QLocalSocket] = set()
+        self._panel_actions = {}
+        self._exit_requested = False
+        self._tray_close_hint_shown = False
+        self._last_log_version = -1
+
+        env = QProcessEnvironment.systemEnvironment()
+        env.remove('PYINSTALLER_RESET_ENVIRONMENT')
+        self.panel_proc = QProcess(app)
+        self.panel_proc.setProcessEnvironment(env)
+        self.panel_proc.finished.connect(self._panel_finished)
+        self.panel_proc.errorOccurred.connect(self._panel_error)
+        self.sensor_proc = QProcess(app)
+        self.sensor_proc.setProcessEnvironment(env)
+        self.sensor_proc.finished.connect(self._on_sensor_finished)
+        self.sensor_sock = None
+        self._sensor_buf = bytearray()
+
+        self.clients: set[QLocalSocket] = set()
+        self.buffers: dict[QLocalSocket, bytearray] = {}
+        self.id = uuid.uuid4().hex
+        self.endpoint = f'AlpEngine-{self.id}'
+        self.sensor_endpoint = f'AlpSensor-{self.id}'
+
+        self.server = QLocalServer(app)
+        self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        self.server.setMaxPendingConnections(4)
+        if not self.server.listen(self.endpoint):
+            raise RuntimeError(self.server.errorString())
+        self.server.newConnection.connect(self.attach)
+
+        self.sensor_server = QLocalServer(app)
+        self.sensor_server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        self.sensor_server.setMaxPendingConnections(2)
+        if not self.sensor_server.listen(self.sensor_endpoint):
+            self.server.close()
+            raise RuntimeError(self.sensor_server.errorString())
+        self.sensor_server.newConnection.connect(self._attach_sensor)
+
+        self.timer = QTimer(app)
+        self.timer.setInterval(400)
+        self.timer.timeout.connect(self.publish)
+
+        self._tip_timer = QTimer(app)
+        self._tip_timer.setInterval(2000)
+        self._tip_timer.timeout.connect(self._update_tooltip)
+        self._tip_timer.start()
+
+        self._trim_timer = QTimer(app)
+        self._trim_timer.setSingleShot(True)
+        self._trim_timer.setInterval(IDLE_TRIM_DELAY_MS)
+        self._trim_timer.timeout.connect(self._maybe_trim_memory)
+
+        self.tray = NativeTray(
+            self.open_panel,
+            self.request_exit,
+            on_toggle_curve=self.toggle_curve,
+            on_toggle_mode=self.toggle_exclusive_mode,
+            on_select_curve_profile=self.select_curve_profile,
+            on_toggle_overlay=(None if self.simulated else self.toggle_overlay),
+            overlay_enabled_fn=lambda: self.worker.config.overlay_enabled,
+            on_open_capture=self.open_capture,
+            on_restart_admin=self.relaunch_admin_from_tray,
+            on_toggle_fast_mode=self.toggle_fast_mode,
+            on_toggle_page_preview=self.toggle_page_preview,
+            on_dev_preview=(self.open_dev_preview if IS_PREVIEW_BUILD else None),
+            menu_state_fn=self._tray_menu_state,
+        )
+        self._connect_worker_signals(worker)
+        _write_json(state_dir / 'ready.json', {
+            'id': self.id,
+            'pid': os.getpid(),
+            'endpoint': self.endpoint,
+            'sensor_endpoint': self.sensor_endpoint,
+            'tray_hwnd': self.tray.hwnd,
+            'process_group': 'Alp Toolbox',
+            'role': ROLE_ENGINE,
+            'simulated': self.simulated,
+            'is_admin': self.is_admin,
+        })
+        if self._spawn_sensor:
+            self._start_sensor()
+        self._sync_hotkeys()
+        if self.simulated:
+            worker.start()
+        else:
+            self._startup_guard = OfficialStartupGuard(worker, worker.config, self)
+            self._startup_guard.start()
+
+    def _tray_menu_state(self) -> dict:
+        dev = getattr(self.worker, 'device', None)
+        temps = getattr(self.worker, 'temps', None)
+        cfg = self.worker.config
+        identity = model_info(dev) if dev is not None else {'model': '', 'device_name': '黑鲨风神Pro'}
+        rpm = int((getattr(self.worker, '_last_status', None) or {}).get('rpm') or 0)
+        return {
+            'device_name': identity.get('device_name', '黑鲨风神Pro'),
+            'model': identity.get('model', ''),
+            'connected': bool(getattr(dev, 'connected', False)),
+            'rpm': rpm,
+            'cpu': getattr(temps, 'cpu', 0.0) if temps is not None else 0.0,
+            'gpu': getattr(temps, 'gpu', 0.0) if temps is not None else 0.0,
+            'cpu_power': getattr(temps, 'cpu_power', None) if temps is not None else None,
+            'gpu_power': getattr(temps, 'gpu_power', None) if temps is not None else None,
+            'curve_profiles': list((getattr(cfg, 'curve_profiles', None) or {}).keys()),
+            'curve_active': getattr(cfg, 'curve_active', '默认'),
+            'curve_enabled': bool(getattr(cfg, 'curve_enabled', False)),
+            'tec_auto_enabled': bool(getattr(cfg, 'tec_auto_enabled', False)),
+            'button_follow_enabled': bool(getattr(cfg, 'button_follow_enabled', False)),
+            'overlay_enabled': bool(getattr(cfg, 'overlay_enabled', False)),
+            'motion_fast_mode': bool(getattr(cfg, 'motion_fast_mode', False)),
+            'page_motion_preview': bool(getattr(cfg, 'page_motion_preview', False)),
+        }
+
+    def _tray_show_message(self, title: str, text: str, *, warning: bool = False):
+        fn = getattr(self.tray, 'show_message', None)
+        if callable(fn):
+            try:
+                fn(title, text, warning=warning)
+            except TypeError:
+                fn(title, text)
+
+    def _connect_worker_signals(self, worker):
+        if hasattr(worker, 'brb03ControlFinished'):
+            worker.brb03ControlFinished.connect(self._on_brb03_result)
+        if hasattr(worker, 'brb03QueryFinished'):
+            worker.brb03QueryFinished.connect(
+                lambda res: self._broadcast({'type': 'brb03_query', 'result': res}))
+        if hasattr(worker, 'uploadCountChanged'):
+            worker.uploadCountChanged.connect(
+                lambda count: self._broadcast({'type': 'upload_count', 'count': int(count)}))
+        if hasattr(worker, 'uploadProgress'):
+            worker.uploadProgress.connect(
+                lambda cur, tot, msg='': self._broadcast(
+                    {'type': 'upload_progress', 'cur': int(cur), 'tot': int(tot), 'msg': str(msg)}))
+        if hasattr(worker, 'uploadFinished'):
+            worker.uploadFinished.connect(
+                lambda res: self._broadcast({
+                    'type': 'upload_finished',
+                    'result': res,
+                    'kind': str(getattr(worker, 'last_upload_kind', 'manual') or 'manual'),
+                }))
+        if hasattr(worker, 'screenReadFinished'):
+            worker.screenReadFinished.connect(
+                lambda res: self._broadcast({'type': 'screen_read_finished', 'result': res}))
+        if hasattr(worker, 'protocolCaptureProgress'):
+            worker.protocolCaptureProgress.connect(
+                lambda res: self._broadcast({'type': 'capture_progress', 'result': res}))
+            worker.protocolCaptureFinished.connect(
+                lambda res: self._broadcast({'type': 'capture_finished', 'result': res}))
+        if hasattr(worker, 'deviceGearChanged'):
+            worker.deviceGearChanged.connect(self._on_device_gear_changed)
+        if hasattr(worker, 'deviceSwitchesChanged'):
+            worker.deviceSwitchesChanged.connect(
+                lambda sw: self._broadcast({'type': 'device_switches', 'switches': sw}))
+        if hasattr(worker, 'connectionChanged'):
+            worker.connectionChanged.connect(self._on_connection_changed)
+
+    def _on_device_gear_changed(self, gear: int, rpm: int):
+        follow = bool(getattr(self.worker.config, 'button_follow_enabled', False))
+        self._tray_show_message(
+            '挡位切换',
+            f'物理按键 LV{int(gear)} · {int(rpm)} RPM' + ('（工具箱跟随）' if follow else '（已接管）'),
+        )
+        self._broadcast({'type': 'device_gear', 'gear': int(gear), 'rpm': int(rpm)})
+
+    def _on_connection_changed(self, ok: bool, text: str):
+        self._brb03_refreshed_clients.clear()
+        self._last_conn_text = str(text or '')
+        self._broadcast({'type': 'connection_changed', 'connected': bool(ok), 'text': self._last_conn_text})
+        self.publish()
+
+    def _on_brb03_result(self, result):
+        if result.get('action') == 'refresh':
+            self._brb03_refreshed_clients.update(self.clients)
+        self._broadcast({'type': 'brb03_result', 'result': result})
+        self.publish()
+
+    def _prime_brb03_panel(self):
+        # The worker may have delivered the first readback before the panel existed.
+        # Use its existing read-only queue and retry on the normal snapshot cycle if busy.
+        sock = self._panel_socket
+        if sock is None or sock in self._brb03_refreshed_clients or self._exit_requested or self._stopping:
+            return
+        worker = self.worker
+        device = worker.device
+        if (device.model_id == 'BRB03' and device.connected
+                and not getattr(worker.config, 'protocol_collection_only', False)
+                and not getattr(worker, '_reconnect_req', None)
+                and worker.request_brb03_control('refresh', {})):
+            self._brb03_refreshed_clients.add(sock)
+
+    def request_exit(self):
+        if self._exit_requested:
+            return
+        self._exit_requested = True
+        if self.panel_proc.state() == QProcess.ProcessState.NotRunning:
+            self.app.quit()
+        else:
+            self._send_panel_action('panel_exit')
+            QTimer.singleShot(25000, self.app.quit)
+
+    def request_admin_restart(self):
+        self.restart_admin_requested = True
+        self.request_exit()
+
+    def relaunch_admin_from_tray(self):
+        if not getattr(sys, 'frozen', False):
+            self._tray_show_message(
+                '源码模式请手动提权',
+                '请在「以管理员身份运行」的终端里执行: py -3.14 main.py',
+            )
+            return
+        if self.is_admin:
+            self._tray_show_message('当前已是管理员权限', 'CPU 温度与 FPS 采集权限已就绪。')
+            return
+        LOGBUF.write('[浮窗] 已请求以管理员身份重启')
+        self.request_admin_restart()
+
+    def _sync_hotkeys(self):
+        enabled = not self.simulated and bool(self.worker.config.hotkeys_enabled)
+        if enabled and self._hotkeys is None:
+            self._hotkeys = HotkeyManager(self)
+            self._hotkeys.triggered.connect(self._on_hotkey)
+            self._hotkeys.start()
+        elif not enabled:
+            self._stop_hotkeys()
+
+    def _stop_hotkeys(self):
+        if self._hotkeys is not None:
+            self._hotkeys.stop()
+            self._hotkeys.join(1.0)
+            self._hotkeys.deleteLater()
+            self._hotkeys = None
+
+    @Slot(int)
+    def _on_hotkey(self, key: int):
+        if self._exit_requested or not self.worker.config.hotkeys_enabled:
+            return
+        if key == HK_CYCLE_GEAR:
+            self._cycle_fixed_gear()
+        elif key == HK_TOGGLE_SMART:
+            self.toggle_curve()
+        elif key == HK_TOGGLE_OVERLAY:
+            self.toggle_overlay()
+        elif key == HK_PROBE_FULLSCREEN:
+            self._tray_show_message('全屏排障快照', '已记录现场并抓屏')
+            self._send_panel_action('fullscreen_probe')
+            self._start_panel()
+
+    def _cycle_fixed_gear(self):
+        cfg = self.worker.config
+        if (getattr(self.worker.device, 'model_id', '') != 'BRB02'
+                or cfg.button_follow_enabled or cfg.tec_auto_enabled
+                or getattr(self.worker, '_paused', False)
+                or getattr(self.worker, '_uploading', False)):
+            return
+        keys = tuple(DEFAULT_PRESETS)
+        self._gear_index = (self._gear_index + 1) % len(keys)
+        key = keys[self._gear_index]
+        rpm = int(cfg.presets.get(key, DEFAULT_PRESETS[key]))
+        self._handle_command({'cmd': 'apply_fixed_rpm', 'rpm': rpm})
+        self.worker.gear_light_hook(self._gear_index)
+        self._tray_show_message('挡位切换', f'{key} · {rpm} RPM')
+        self._broadcast({'type': 'hotkey_gear', 'gear': self._gear_index})
+
+    def toggle_overlay(self):
+        if self.simulated or self._exit_requested:
+            return
+        cfg = self.worker.config
+        cfg.overlay_enabled = not cfg.overlay_enabled
+        cfg.save()
+        LOGBUF.write(f'[浮窗] 性能浮窗 = {"开启" if cfg.overlay_enabled else "关闭"}')
+        self.config_revision += 1
+        self._send_config()
+        if cfg.overlay_enabled:
+            self._start_panel()
+
+    def open_dev_preview(self):
+        if not IS_PREVIEW_BUILD:
+            return
+        if getattr(sys, 'frozen', False):
+            QProcess.startDetached(sys.executable, ['--developer-preview'])
+        else:
+            QProcess.startDetached(sys.executable, ['-B', str(Path(__file__).resolve().parents[2] / 'main.py'), '--developer-preview'])
+
+    def set_exclusive_mode(self, mode: str):
+        """Three mutually exclusive control modes (matches v6 MainWindow.set_exclusive_mode)."""
+        if getattr(self.worker.device, 'model_id', '') == 'BRB03':
+            return
+        cfg = self.worker.config
+        if mode == 'follow':
+            cfg.button_follow_enabled = True
+            cfg.curve_enabled = False
+            cfg.tec_auto_enabled = False
+        elif mode == 'curve':
+            cfg.curve_enabled = True
+            cfg.button_follow_enabled = False
+            cfg.tec_auto_enabled = False
+        elif mode == 'tec':
+            cfg.tec_auto_enabled = True
+            cfg.button_follow_enabled = False
+            cfg.curve_enabled = False
+        elif mode == 'manual':
+            cfg.curve_enabled = False
+            cfg.button_follow_enabled = False
+            cfg.tec_auto_enabled = False
+        else:
+            return
+        cfg.save()
+        self.config_revision += 1
+        self._send_config()
+        self._sync_sensor_mode(trim=False)
+        self.publish()
+        self._update_tooltip()
+
+    def toggle_exclusive_mode(self, mode: str):
+        cfg = self.worker.config
+        current = (
+            'curve' if cfg.curve_enabled else
+            'tec' if cfg.tec_auto_enabled else
+            'follow' if cfg.button_follow_enabled else None
+        )
+        self.set_exclusive_mode('manual' if current == mode else mode)
+
+    def select_curve_profile(self, name: str):
+        name = str(name or '')
+        if not name:
+            return
+        cfg = self.worker.config
+        if name != '默认' and name not in (cfg.curve_profiles or {}):
+            return
+        cfg.curve_active = name
+        if name != '默认':
+            cfg.curve = [list(x) for x in cfg.curve_profiles.get(name, cfg.curve)]
+        cfg.save()
+        self.config_revision += 1
+        self._send_config()
+        self.publish()
+
+    def toggle_fast_mode(self):
+        cfg = self.worker.config
+        cfg.motion_fast_mode = not bool(getattr(cfg, 'motion_fast_mode', False))
+        cfg.save()
+        LOGBUF.write(f'[动效] 流畅优先 = {cfg.motion_fast_mode}')
+        self.config_revision += 1
+        self._send_config()
+
+    def toggle_page_preview(self):
+        cfg = self.worker.config
+        cfg.page_motion_preview = not bool(getattr(cfg, 'page_motion_preview', False))
+        cfg.save()
+        self.config_revision += 1
+        self._send_config()
+
+    def _current_gpu_read_mode(self) -> str:
+        return normalize_gpu_read_mode(getattr(self.worker.config, 'gpu_read_mode', 'auto'))
+
+    def _current_gpu_mode_label(self) -> str:
+        return GPU_MODE_LABELS.get(self._current_gpu_read_mode(), '自动休眠保护')
+
+    def _start_sensor(self):
+        if self._stopping or self.sensor_proc.state() != QProcess.ProcessState.NotRunning:
+            return
+        extra = ['--sensor', self.sensor_endpoint, '--gpu-mode', self._current_gpu_read_mode()]
+        if self.simulated:
+            extra.append('--simulate')
+        program, args = _resolve_role_command('sensor', 'brb02.runtime.sensor_monitor', *extra)
+        self.sensor_proc.start(program, args)
+
+    def _on_sensor_finished(self, _code, _status):
+        if self._stopping or not self._spawn_sensor:
+            return
+        if self._sensor_restarts < 3:
+            self._sensor_restarts += 1
+            QTimer.singleShot(500, self._start_sensor)
+
+    def _attach_sensor(self):
+        while self.sensor_server.hasPendingConnections():
+            sock = self.sensor_server.nextPendingConnection()
+            if self.sensor_sock is not None:
+                self.sensor_sock.abort()
+                self.sensor_sock.deleteLater()
+            self.sensor_sock = sock
+            self._sensor_buf = bytearray()
+            sock.setReadBufferSize(MAX_SENSOR_PACKET * 2)
+            sock.readyRead.connect(lambda s=sock: self._on_sensor_data(s))
+            sock.disconnected.connect(lambda s=sock: self._detach_sensor(s))
+            self._sync_sensor_mode(trim=False)
+
+    def _detach_sensor(self, sock):
+        if self.sensor_sock is sock:
+            self.sensor_sock = None
+            self._sensor_buf = bytearray()
+            if hasattr(self.worker.temps, 'sensor_connected'):
+                self.worker.temps.sensor_connected = False
+        sock.deleteLater()
+
+    def _on_sensor_data(self, sock):
+        if sock is not self.sensor_sock:
+            return
+        chunk = bytes(sock.read(MAX_SENSOR_PACKET - len(self._sensor_buf) + 1))
+        if not chunk:
+            return
+        self._sensor_buf.extend(chunk)
+        if len(self._sensor_buf) > MAX_SENSOR_PACKET:
+            sock.abort()
+            return
+        while b'\n' in self._sensor_buf:
+            idx = self._sensor_buf.index(b'\n')
+            raw = bytes(self._sensor_buf[:idx])
+            del self._sensor_buf[:idx + 1]
+            if not raw.strip():
+                continue
+            try:
+                msg = json.loads(raw.decode('utf-8'))
+            except (UnicodeDecodeError, ValueError):
+                sock.abort()
+                return
+            if isinstance(msg, dict) and msg.get('type') == 'telemetry':
+                if hasattr(self.worker.temps, 'apply_packet'):
+                    self.worker.temps.apply_packet(msg)
+
+    def _desired_sensor_interval_ms(self) -> int:
+        if self.clients:
+            return ACTIVE_INTERVAL_MS
+        cfg = self.worker.config
+        dev = self.worker.device
+        needs_fast = (
+            bool(cfg.curve_enabled)
+            or bool(cfg.temp_wall_enabled)
+            or (getattr(dev, 'model_id', '') == 'BRB03' and bool(cfg.brb03_curve_temperature))
+        )
+        return ACTIVE_INTERVAL_MS if needs_fast else IDLE_INTERVAL_MS
+
+    def _sync_sensor_mode(self, *, trim: bool = False):
+        sock = self.sensor_sock
+        if sock is None or sock.state() != QLocalSocket.LocalSocketState.ConnectedState:
+            return
+        payload = {
+            'cmd': 'set_mode',
+            'interval_ms': self._desired_sensor_interval_ms(),
+            'gpu_read_mode': self._current_gpu_read_mode(),
+            'trim': bool(trim),
+        }
+        raw = (json.dumps(payload, separators=(',', ':')) + '\n').encode('ascii')
+        if sock.bytesToWrite() < MAX_SENSOR_PACKET:
+            sock.write(raw)
+
+    def _send_panel_action(self, action: str, payload: dict | None = None):
+        if self._panel_socket is None:
+            self._panel_actions[action] = payload
+        else:
+            msg = {'type': action}
+            if isinstance(payload, dict):
+                msg.update(payload)
+            self._write_packet(self._panel_socket, msg)
+
+    def _start_panel(self):
+        if not self._exit_requested and self.panel_proc.state() == QProcess.ProcessState.NotRunning:
+            program, args = _resolve_role_command('panel', 'brb02.runtime.panel', '--panel', self.endpoint)
+            self.panel_proc.start(program, args)
+
+    def _panel_finished(self, *_):
+        if self._exit_requested:
+            self.app.quit()
+
+    def _panel_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            LOGBUF.write(f'[界面] 无法启动：{self.panel_proc.errorString()}')
+            self._panel_finished()
+
+    def open_panel(self):
+        if not self._exit_requested:
+            self._send_panel_action('show_panel')
+            self._start_panel()
+
+    def open_capture(self):
+        if not self._exit_requested:
+            self._send_panel_action('open_capture')
+            self._start_panel()
+
+    def open_collection(self):
+        if not self._exit_requested:
+            self._send_panel_action('open_collection')
+            self._start_panel()
+
+    def open_page(self, page: str):
+        if not self._exit_requested:
+            self._send_panel_action('show_panel')
+            if page:
+                self._send_panel_action('switch_page', {'page': str(page)})
+            self._start_panel()
+
+    def _update_tooltip(self):
+        dev = self.worker.device
+        rpm = int((self.worker._last_status or {}).get('rpm') or 0)
+        cpu = getattr(self.worker.temps, 'cpu', 0) or 0
+        gpu = getattr(self.worker.temps, 'gpu', 0) or 0
+        cpu_text = f'{cpu:.0f}°C' if cpu else '—'
+        gpu_text = f'{gpu:.0f}°C' if gpu else '—'
+        follow = getattr(dev, 'model_id', '') == 'BRB02' and self.worker.config.button_follow_enabled
+        mode = (
+            '物理按键跟随' if follow else
+            '智能变频' if self.worker.config.curve_enabled else
+            '档位自动切换' if self.worker.config.tec_auto_enabled else
+            '手动模式'
+        )
+        self.tray.set_tooltip(
+            f'Alp 工具箱 {mode}\n'
+            f'风扇 {rpm} RPM\n'
+            f'CPU {cpu_text} · GPU {gpu_text}'
+        )
+
+    def _maybe_trim_memory(self):
+        if self.clients:
+            return
+        now = time.monotonic()
+        if self._last_trim_ts and now - self._last_trim_ts < IDLE_TRIM_COOLDOWN_S:
+            return
+        self._sync_sensor_mode(trim=True)
+        if trim_process_working_set():
+            self._last_trim_ts = now
+            self.idle_trims += 1
+
+    def _write_packet(self, sock, payload: dict):
+        packet = (json.dumps(_json_safe(payload), separators=(',', ':')) + '\n').encode('ascii')
+        if len(packet) > MAX_SNAPSHOT:
+            raise RuntimeError('消息超出边界')
+        if sock.bytesToWrite() >= MAX_SNAPSHOT * 2:
+            sock.abort()
+        else:
+            sock.write(packet)
+
+    def _broadcast(self, payload: dict):
+        if not self.clients:
+            return
+        packet = (json.dumps(_json_safe(payload), separators=(',', ':')) + '\n').encode('ascii')
+        if len(packet) > MAX_SNAPSHOT:
+            raise RuntimeError('消息超出边界')
+        for sock in tuple(self.clients):
+            if sock.bytesToWrite() >= MAX_SNAPSHOT * 2:
+                sock.abort()
+            else:
+                sock.write(packet)
+
+    def _export_config(self) -> dict:
+        full = asdict(self.worker.config)
+        return {k: full[k] for k in SYNCABLE_CONFIG_KEYS if k in full}
+
+    def _send_config(self, sock=None):
+        msg = {'type': 'config', 'revision': self.config_revision, 'config': self._export_config()}
+        if sock is not None:
+            self._write_packet(sock, msg)
+        else:
+            self._broadcast(msg)
+
+    def _send_logs(self, sock=None, *, force: bool = False):
+        ver = LOGBUF.version()
+        if not force and ver == self._last_log_version:
+            return
+        self._last_log_version = ver
+        text = LOGBUF.text()
+        if len(text) > 120000:
+            text = text[-120000:]
+        msg = {'type': 'engine_logs', 'version': ver, 'text': text}
+        if sock is not None:
+            self._write_packet(sock, msg)
+        else:
+            self._broadcast(msg)
+
+    def _send_history(self, sock):
+        hist = list(getattr(self.worker, 'history', ()) or ())[-180:]
+        if hist:
+            self._write_packet(sock, {'type': 'history_sync', 'history': [list(row) for row in hist]})
+
+    @Slot(object, int, bool, str, object)
+    def _deliver_async_reply(self, sock, req_id: int, ok: bool, err: str, data):
+        if sock in self.clients:
+            self._write_packet(sock, {'type': 'ack', 'id': req_id, 'ok': ok, 'error': err, 'data': data})
+
+    def _run_async_reply(self, sock, req_id: int, fn):
+        def _job():
+            try:
+                data = fn()
+                self._asyncReplyReady.emit(sock, req_id, True, '', data)
+            except Exception as exc:
+                self._asyncReplyReady.emit(sock, req_id, False, str(exc), None)
+        threading.Thread(target=_job, name=f'AlpEngine-RPC-{req_id}', daemon=True).start()
+
+    def toggle_curve(self):
+        self.toggle_exclusive_mode('curve')
+
+    def set_gpu_read_mode(self, mode: str) -> str:
+        norm = normalize_gpu_read_mode(mode)
+        cfg = self.worker.config
+        cfg.gpu_read_mode = norm
+        cfg._normalize()
+        cfg.save()
+        self.config_revision += 1
+        self._send_config()
+        self._sync_sensor_mode(trim=False)
+        self.publish()
+        return cfg.gpu_read_mode
+
+    def cycle_gpu_read_mode(self) -> str:
+        return self.set_gpu_read_mode(next_gpu_read_mode(self._current_gpu_read_mode()))
+
+    def attach(self):
+        self._trim_timer.stop()
+        newly_added = []
+        while self.server.hasPendingConnections():
+            sock = self.server.nextPendingConnection()
+            if len(self.clients) >= 4:
+                sock.abort()
+                sock.deleteLater()
+                continue
+            self.clients.add(sock)
+            self.buffers[sock] = bytearray()
+            sock.setReadBufferSize(MAX_COMMAND)
+            sock.readyRead.connect(lambda s=sock: self._on_client_data(s))
+            sock.disconnected.connect(lambda s=sock: self.detach(s))
+            newly_added.append(sock)
+        if self.clients:
+            self._sync_sensor_mode(trim=False)
+            self.publish()
+            for sock in newly_added:
+                if sock in self.clients:
+                    self._send_config(sock)
+                    self._send_history(sock)
+                    self._send_logs(sock, force=True)
+                    if sock.bytesAvailable():
+                        self._on_client_data(sock)
+            self.timer.start()
+
+    def detach(self, sock):
+        if self._panel_socket is sock:
+            self._panel_socket = None
+        self.clients.discard(sock)
+        self._brb03_refreshed_clients.discard(sock)
+        self.buffers.pop(sock, None)
+        sock.deleteLater()
+        if not self.clients:
+            self.timer.stop()
+            self._sync_sensor_mode(trim=False)
+            self._trim_timer.start()
+
+    def _on_client_data(self, sock):
+        buf = self.buffers.get(sock)
+        if buf is None:
+            return
+        chunk = bytes(sock.read(MAX_COMMAND - len(buf) + 1))
+        if not chunk:
+            return
+        buf.extend(chunk)
+        if len(buf) > MAX_COMMAND:
+            sock.abort()
+            return
+        while b'\n' in buf:
+            idx = buf.index(b'\n')
+            raw_line = bytes(buf[:idx])
+            del buf[:idx + 1]
+            if not raw_line.strip():
+                continue
+            try:
+                msg = json.loads(raw_line.decode('utf-8'))
+            except (UnicodeDecodeError, ValueError):
+                sock.abort()
+                return
+            if not isinstance(msg, dict) or not isinstance(msg.get('cmd'), str):
+                sock.abort()
+                return
+            if msg['cmd'] == 'panel_ready' and self.panel_proc.processId() == msg.get('pid'):
+                self._panel_socket = sock
+                if self._exit_requested:
+                    pending = [('panel_exit', None)]
+                else:
+                    pending = list(self._panel_actions.items())
+                self._panel_actions.clear()
+                for action, payload in pending:
+                    self._send_panel_action(action, payload)
+                self._prime_brb03_panel()
+                continue
+            req_id = msg.get('id')
+            if self._maybe_handle_async_command(sock, req_id, msg):
+                continue
+            ok, err = self._handle_command(msg)
+            if req_id is not None and sock in self.clients:
+                self._write_packet(sock, {'type': 'ack', 'id': req_id, 'ok': ok, 'error': err})
+
+    def _maybe_handle_async_command(self, sock, req_id, msg: dict) -> bool:
+        cmd = msg['cmd']
+        worker = self.worker
+        if req_id is None:
+            return False
+        if cmd == 'read_device_button_profiles':
+            def _run():
+                count = int(worker.read_device_button_profiles()) if hasattr(worker, 'read_device_button_profiles') else 0
+                return {'count': count, 'button_profiles': list(getattr(worker.config, 'button_profiles', []) or [])}
+            self._run_async_reply(sock, int(req_id), _run)
+            return True
+        if cmd == 'read_param_page_layout':
+            def _run():
+                rb = worker.read_param_page_layout() if hasattr(worker, 'read_param_page_layout') else None
+                return {'layout': rb}
+            self._run_async_reply(sock, int(req_id), _run)
+            return True
+        if cmd == 'debug_send':
+            hex_str = str(msg.get('hex_str', ''))
+            def _run():
+                res = worker.debug_send(hex_str) if hasattr(worker, 'debug_send') else '不支持调试发帧'
+                return {'result': str(res)}
+            self._run_async_reply(sock, int(req_id), _run)
+            return True
+        if cmd == 'set_lcd_switch':
+            on = bool(msg.get('on', True))
+            def _run():
+                res = worker.set_lcd_switch(on) if hasattr(worker, 'set_lcd_switch') else None
+                return {'state': res}
+            self._run_async_reply(sock, int(req_id), _run)
+            return True
+        if cmd == 'get_lcd_switch_status':
+            def _run():
+                res = worker.get_lcd_switch_status() if hasattr(worker, 'get_lcd_switch_status') else None
+                return {'state': res}
+            self._run_async_reply(sock, int(req_id), _run)
+            return True
+        if cmd == 'get_firmware_version':
+            def _run():
+                dev = getattr(worker, 'device', None)
+                fw = ''
+                if dev is not None and hasattr(dev, 'get_firmware_version'):
+                    fw = str(dev.get_firmware_version() or '')
+                return {'firmware': fw}
+            self._run_async_reply(sock, int(req_id), _run)
+            return True
+        if cmd == 'export_diagnostics':
+            out_path = str(msg.get('path', ''))
+            panel_extra = msg.get('extra') if isinstance(msg.get('extra'), dict) else {}
+            merged_extra = dict(panel_extra)
+            merged_extra['runtimeRoles'] = {
+                'multiProcess': True,
+                'enginePid': os.getpid(),
+                'sensorPid': int(self.sensor_proc.processId() or getattr(worker.temps, 'sensor_pid', 0)),
+                'panelPid': int(self.panel_proc.processId() or 0),
+                'gpuReadMode': self._current_gpu_read_mode(),
+                'gpuReadState': str(getattr(worker.temps, 'gpu_read_state', 'active')),
+                'processMetrics': self._process_metrics(),
+            }
+            def _run():
+                from brb02.diagnostics import export_diagnostics
+                saved = export_diagnostics(worker.config, worker, LOGBUF.text(), out_path, extra=merged_extra)
+                LOGBUF.write(f'[诊断] 已导出: {saved}')
+                return {'path': str(saved)}
+            self._run_async_reply(sock, int(req_id), _run)
+            return True
+        return False
+
+    def _handle_command(self, msg: dict) -> tuple[bool, str]:
+        cmd = msg['cmd']
+        worker = self.worker
+        cfg = worker.config
+        try:
+            if cmd == 'open_panel':
+                self.open_panel()
+                return True, ''
+            if cmd == 'open_capture':
+                self.open_capture()
+                return True, ''
+            if cmd == 'open_collection':
+                self.open_collection()
+                return True, ''
+            if cmd == 'open_page':
+                self.open_page(str(msg.get('page', '')))
+                return True, ''
+            if cmd == 'request_exit':
+                QTimer.singleShot(0, self.request_exit)
+                return True, ''
+            if cmd == 'apply_fixed_rpm':
+                rpm = max(0, min(4800, int(msg.get('rpm', cfg.fixed_rpm))))
+                cfg.fixed_rpm = rpm
+                cfg.save()
+                self.config_revision += 1
+                worker.apply_fixed_rpm(rpm, manual=bool(msg.get('manual', True)), quiet=bool(msg.get('quiet', False)))
+                self._send_config()
+                self.publish()
+                self._update_tooltip()
+                return True, ''
+            if cmd == 'sync_config':
+                patch_data = msg.get('patch')
+                if not isinstance(patch_data, dict):
+                    return False, 'invalid patch'
+                changed = False
+                hotkeys_before = cfg.hotkeys_enabled
+                for key, value in patch_data.items():
+                    if key in SYNCABLE_CONFIG_KEYS and hasattr(cfg, key) and getattr(cfg, key) != value:
+                        setattr(cfg, key, value)
+                        changed = True
+                cfg._normalize()
+                cfg.save()
+                if changed:
+                    if cfg.hotkeys_enabled != hotkeys_before:
+                        self._sync_hotkeys()
+                    self.config_revision += 1
+                    self._send_config()
+                    self._sync_sensor_mode(trim=False)
+                    self.publish()
+                    self._update_tooltip()
+                return True, ''
+            if cmd == 'set_brb03_controls':
+                worker.set_brb03_controls(bool(msg.get('enabled', False)))
+                return True, ''
+            if cmd == 'set_brb03_fixed_experiment':
+                if hasattr(worker, 'set_brb03_fixed_experiment'):
+                    worker.set_brb03_fixed_experiment(bool(msg.get('enabled', False)))
+                return True, ''
+            if cmd == 'request_brb03_control':
+                accepted = bool(worker.request_brb03_control(
+                    str(msg.get('action', '')),
+                    msg.get('values') if isinstance(msg.get('values'), dict) else {},
+                ))
+                return accepted, '' if accepted else 'busy or rejected'
+            if cmd == 'set_rgb':
+                worker.set_rgb(bool(msg.get('on', False)))
+                self.publish()
+                return True, ''
+            if cmd == 'set_lighting':
+                rgb = msg.get('rgb') or [0, 128, 255]
+                worker.set_lighting(
+                    int(msg.get('mode', 4)), int(msg.get('speed', 3000)),
+                    int(msg.get('brightness', 80)), int(msg.get('color_mode', 1)),
+                    tuple(int(c) for c in rgb[:3]),
+                    color_option=msg.get('color_option'),
+                )
+                self.publish()
+                return True, ''
+            if cmd == 'apply_light_mode_effects':
+                if hasattr(worker, 'apply_light_mode_effects'):
+                    worker.apply_light_mode_effects(int(msg.get('mode', 0)))
+                return True, ''
+            if cmd == 'set_audio_sensitivity':
+                if hasattr(worker, 'set_audio_sensitivity'):
+                    worker.set_audio_sensitivity(str(msg.get('name', 'medium')))
+                return True, ''
+            if cmd == 'gear_light_hook':
+                worker.gear_light_hook(int(msg.get('gear', 0)))
+                self.publish()
+                return True, ''
+            if cmd == 'set_device_switches':
+                worker.set_device_switches(bool(msg.get('smart_startstop', False)), bool(msg.get('power_on', False)))
+                self.publish()
+                return True, ''
+            if cmd == 'set_lcd_switch':
+                if hasattr(worker, 'set_lcd_switch'):
+                    worker.set_lcd_switch(bool(msg.get('on', True)))
+                self.publish()
+                return True, ''
+            if cmd == 'start_image_upload':
+                path = str(msg.get('path', ''))
+                if not path or not Path(path).is_file():
+                    return False, 'image file not found'
+                worker.start_image_upload(
+                    path,
+                    flip_h=bool(msg.get('flip_h', False)),
+                    flip_v=bool(msg.get('flip_v', False)),
+                    fit=str(msg.get('fit', 'stretch')),
+                    zoom=int(msg.get('zoom', 100)),
+                    pan_x=int(msg.get('pan_x', 0)),
+                    pan_y=int(msg.get('pan_y', 0)),
+                )
+                return True, ''
+            if cmd == 'cancel_image_upload':
+                if hasattr(worker, 'cancel_image_upload'):
+                    worker.cancel_image_upload()
+                return True, ''
+            if cmd == 'start_screen_read':
+                ok = bool(worker.start_screen_read()) if hasattr(worker, 'start_screen_read') else False
+                return ok, '' if ok else 'screen read unavailable'
+            if cmd == 'restore_info_card':
+                if hasattr(worker, 'restore_info_card'):
+                    worker.restore_info_card()
+                return True, ''
+            if cmd == 'send_param_page_config':
+                if hasattr(worker, 'send_param_page_config'):
+                    worker.send_param_page_config()
+                return True, ''
+            if cmd == 'request_button_push':
+                if hasattr(worker, 'request_button_push'):
+                    worker.request_button_push(int(msg.get('level', 0)))
+                return True, ''
+            if cmd == 'request_brb03':
+                raw_hex = str(msg.get('packet', '') or '').strip()
+                allow_fixed = bool(msg.get('allow_fixed', False))
+                method = getattr(worker, 'request_brb03', None)
+                if not raw_hex or method is None:
+                    return False, 'brb03 request unavailable'
+                accepted = bool(method(bytes.fromhex(raw_hex), allow_fixed))
+                return accepted, '' if accepted else 'busy or rejected'
+            if cmd == 'request_protocol_capture':
+                if self.simulated:
+                    accepted = False
+                else:
+                    from PySide6.QtCore import QStandardPaths
+                    target = Path(str(msg.get('path', ''))).resolve()
+                    downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+                    capture_root = (Path(downloads or Path.home()) / 'Alp协议采集').resolve()
+                    comprehensive = bool(msg.get('comprehensive', False))
+                    if comprehensive:
+                        accepted = (target.parent == capture_root and target.suffix == '.zip'
+                                    and not target.exists()
+                                    and worker.request_protocol_capture(
+                                        str(target), int(msg.get('seconds', 0)), comprehensive=True))
+                    else:
+                        accepted = (target.parent == capture_root and target.suffix == '.zip'
+                                    and not target.exists()
+                                    and worker.request_protocol_capture(str(target), int(msg.get('seconds', 0))))
+                if not accepted:
+                    self._broadcast({'type': 'capture_finished', 'result': {
+                        'ok': False, 'message': '请先连接 BRB03，并等待正在处理的任务结束。'}})
+                return accepted, '' if accepted else 'capture unavailable'
+            if cmd == 'cancel_protocol_capture':
+                worker.cancel_protocol_capture()
+                return True, ''
+            if cmd == 'mark_protocol_capture':
+                capture = worker._protocol_capture
+                if capture is not None:
+                    capture.mark('用户标记：刚刚按键')
+                return True, ''
+            if cmd == 'pause_connection':
+                ok = bool(worker.pause_connection())
+                self.publish()
+                return ok, ''
+            if cmd == 'resume_connection':
+                worker.resume_connection()
+                self.publish()
+                return True, ''
+            if cmd == 'request_reconnect':
+                channel = str(msg.get('channel', 'usb'))
+                if channel not in ('usb', 'ble'):
+                    return False, 'invalid channel'
+                cfg.conn_type = channel
+                cfg.save()
+                self.config_revision += 1
+                worker.request_reconnect(channel)
+                self.publish()
+                return True, ''
+            if cmd == 'reset_learning':
+                worker.reset_learning()
+                return True, ''
+            if cmd == 'toggle_curve':
+                self.toggle_curve()
+                return True, ''
+            if cmd == 'set_exclusive_mode':
+                self.set_exclusive_mode(str(msg.get('mode', 'manual')))
+                return True, ''
+            if cmd == 'select_curve_profile':
+                self.select_curve_profile(str(msg.get('name', '默认')))
+                return True, ''
+            if cmd == 'set_gpu_read_mode':
+                self.set_gpu_read_mode(str(msg.get('mode', 'auto')))
+                return True, ''
+            if cmd == 'restart_as_admin':
+                QTimer.singleShot(50, self.request_admin_restart)
+                return True, ''
+            if cmd == 'clear_logs':
+                LOGBUF.clear()
+                self._send_logs(force=True)
+                return True, ''
+            if cmd == 'panel_log':
+                text = str(msg.get('text', '') or '').strip()
+                if text:
+                    LOGBUF.write(text)
+                return True, ''
+            if cmd == 'show_tray_notice':
+                self._tray_show_message(
+                    str(msg.get('title', 'Alp 工具箱')),
+                    str(msg.get('text', '')),
+                    warning=bool(msg.get('warning', False)),
+                )
+                return True, ''
+            if cmd == 'tray_close_notice':
+                if getattr(cfg, 'tray_close_notice', False) and not self._tray_close_hint_shown:
+                    self._tray_close_hint_shown = True
+                    self._tray_show_message(
+                        'Alp 工具箱仍在运行',
+                        '散热器控制持续后台运行。点托盘图标打开窗口，退出请右键托盘菜单选「退出」。',
+                    )
+                return True, ''
+            return False, f'unknown command: {cmd}'
+        except Exception as exc:
+            return False, str(exc)
+
+    def _process_metrics(self) -> dict:
+        now = time.monotonic()
+        if self._cached_metrics and now - self._last_metrics_ts < 1.5:
+            return self._cached_metrics
+        sensor_pid = int(self.sensor_proc.processId() or getattr(self.worker.temps, 'sensor_pid', 0))
+        panel_pid = int(self.panel_proc.processId() or 0)
+        self._cached_metrics = {
+            'engine': {'name': ROLE_ENGINE, 'pid': os.getpid(), 'mem': query_process_memory_mb(os.getpid())},
+            'sensor': {'name': ROLE_SENSOR, 'pid': sensor_pid, 'mem': query_process_memory_mb(sensor_pid)},
+            'panel': {'name': ROLE_PANEL, 'pid': panel_pid, 'mem': query_process_memory_mb(panel_pid)},
+        }
+        self._last_metrics_ts = now
+        return self._cached_metrics
+
+    def build_snapshot(self) -> dict:
+        dev = self.worker.device
+        status = self.worker._last_status or {}
+        temps = self.worker.temps
+        load = temps.load_snapshot() if hasattr(temps, 'load_snapshot') else {}
+        counters = dev.counters() if hasattr(dev, 'counters') else {}
+        cooling = getattr(dev, 'last_cooling', None)
+        if self.simulated and hasattr(dev, 'get_cur_cooling'):
+            cooling = dev.get_cur_cooling()
+        sensor_pid = int(self.sensor_proc.processId() or getattr(temps, 'sensor_pid', 0))
+        return {
+            'type': 'snapshot',
+            'process_group': 'Alp Toolbox',
+            'roles': {'engine': ROLE_ENGINE, 'sensor': ROLE_SENSOR, 'panel': ROLE_PANEL},
+            'process_metrics': self._process_metrics() if self.clients else {},
+            'simulated': self.simulated,
+            'is_admin': self.is_admin,
+            'connection_text': self._last_conn_text,
+            'session': self.id,
+            'engine_pid': os.getpid(),
+            'panel_pid': self.panel_proc.processId(),
+            'sensor_pid': sensor_pid,
+            'sensor_connected': bool(getattr(temps, 'sensor_connected', False)),
+            'sensor_samples': int(getattr(temps, 'samples_received', 0)),
+            'sensor_interval_ms': int(getattr(temps, 'sensor_interval_ms', 0)),
+            'sensor_trims': int(getattr(temps, 'sensor_trims', 0)),
+            'gpu_read_mode': self._current_gpu_read_mode(),
+            'gpu_read_state': str(getattr(temps, 'gpu_read_state', 'active')),
+            'model': getattr(dev, 'model_id', 'BRB02'),
+            'channel': getattr(dev, 'conn_type', 'usb'),
+            'connected': bool(getattr(dev, 'connected', False)),
+            'connection_paused_released': bool(getattr(self.worker, '_paused', False)
+                                               and getattr(dev, '_t', None) is None),
+            'actual_rpm': status.get('rpm'),
+            'last_status_ts': float(getattr(self.worker, '_last_status_ts', 0.0) or 0.0),
+            'last_dev_level': getattr(self.worker, '_last_dev_level', None),
+            'last_tec_sent': getattr(self.worker, '_last_tec_sent', None),
+            'last_send_ts': float(getattr(self.worker, '_last_send_ts', 0.0) or 0.0),
+            'screen_active': bool(getattr(self.worker, 'screen_active', False)),
+            'uploading': bool(getattr(self.worker, 'uploading', False)),
+            'last_upload_kind': str(getattr(self.worker, 'last_upload_kind', 'manual') or 'manual'),
+            'target_rpm': self.worker._last_sent_rpm,
+            'fixed_rpm': self.worker.config.fixed_rpm,
+            'board_cpu_c': temps.cpu,
+            'board_gpu_c': temps.gpu,
+            'cpu_power': temps.cpu_power,
+            'gpu_power': temps.gpu_power,
+            'cpu_load': load.get('cpu_load'),
+            'gpu_load': load.get('gpu_load'),
+            'ram': load.get('ram'),
+            'ram_used_gb': load.get('ram_used_gb'),
+            'ram_total_gb': load.get('ram_total_gb'),
+            'vram_used_gb': load.get('vram_used_gb'),
+            'vram_total_gb': load.get('vram_total_gb'),
+            'disk': load.get('disk'),
+            'disk_active': load.get('disk_active'),
+            'cpu_name': temps.cpu_name,
+            'gpu_name': temps.gpu_name,
+            'cpu_valid': temps.cpu_ok,
+            'cpu_reason': getattr(temps, 'cpu_reason', None),
+            'pawnio_version': getattr(temps, 'pawnio_version', None),
+            'gpu_source': getattr(temps, 'gpu_temp_source', 'simulated' if self.simulated else 'init'),
+            'cooling': cooling,
+            'firmware': getattr(dev, 'firmware', ''),
+            'firmware_version': getattr(self.worker, 'firmware_version', '') or getattr(dev, 'firmware', ''),
+            'allow_controls': bool(getattr(dev, 'allow_controls', False)),
+            'allow_fixed_experiment': bool(getattr(dev, 'allow_fixed_experiment', False)),
+            'rgb_on': getattr(dev, 'rgb_on', None),
+            'lcd_on': getattr(dev, 'screen_on', None),
+            'switches': getattr(dev, 'last_switches', None),
+            'lighting': getattr(dev, 'lighting', None),
+            'curve_enabled': self.worker.config.curve_enabled,
+            'config_revision': self.config_revision,
+            'idle_trims': self.idle_trims,
+            'gui_loaded_by_engine': 'PySide6.QtWidgets' in sys.modules,
+            'window_modules_in_engine': any(k.startswith('brb02.gui.') for k in sys.modules),
+            'webengine_loaded_by_engine': 'PySide6.QtWebEngineCore' in sys.modules,
+            'clr_loaded_by_engine': 'clr' in sys.modules,
+            **counters,
+        }
+
+    def publish(self):
+        self._prime_brb03_panel()
+        self._broadcast(self.build_snapshot())
+        if self.clients:
+            self._send_logs()
+
+    def stop(self) -> bool:
+        self._stopping = True
+        self._stop_hotkeys()
+        self.timer.stop()
+        self._tip_timer.stop()
+        self._trim_timer.stop()
+        self.server.close()
+        for sock in tuple(self.clients):
+            sock.abort()
+        if self.sensor_sock is not None:
+            try:
+                self.sensor_sock.write(b'{"cmd":"shutdown"}\n')
+                self.sensor_sock.waitForBytesWritten(150)
+            except Exception:
+                pass
+            self.sensor_sock.abort()
+            self.sensor_sock = None
+        self.sensor_server.close()
+        for proc in (self.panel_proc, self.sensor_proc):
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                if not proc.waitForFinished(2500):
+                    proc.terminate()
+                    if not proc.waitForFinished(1500):
+                        proc.kill()
+                        proc.waitForFinished(1500)
+        self.tray.close()
+        self.worker.stop()
+        return self.worker.wait(5000)
+
+
+def _default_state_dir() -> Path:
+    base = Path(os.environ.get('APPDATA', '.')) / 'Brb02Toolbox' / 'runtime'
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _make_simulated_worker(model: str, channel: str, temps: RemoteTelemetry, cfg_path: Path):
+    from brb02.preview_device import PreviewCooler
+    from brb02.service import DeviceWorker
+
+    class _SimConfig(Config):
+        _custom_path = cfg_path
+
+        def save(self):
+            try:
+                self._custom_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._save_lock:
+                    tmp = self._custom_path.with_suffix('.tmp')
+                    tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=1), encoding='utf-8')
+                    os.replace(tmp, self._custom_path)
+            except OSError:
+                pass
+
+    class _SimCooler(PreviewCooler):
+        MAX_RPM = 4800
+        unified = False
+
+        def __init__(self):
+            super().__init__(model, channel, 1700)
+            self.connected = self._connection_live = False
+            self.ble_address = ''
+            self.rpm, self.level = 1700, 1
+            self._writes = 0
+            self._connects = 0
+
+        def connect(self, **_kwargs):
+            self._connects += 1
+            self.connected = self._connection_live = True
+            return True
+
+        def disconnect(self):
+            self.connected = self._connection_live = False
+
+        def counters(self):
+            return {'connections': self._connects, 'control_writes': self._writes}
+
+        def poll_report(self, _timeout):
+            time.sleep(0.10)
+            return {'rpm': self.rpm, 'model': self.model_id} if self.connected else None
+
+        def get_cur_cooling(self):
+            if self.model_id == 'BRB03':
+                return dict(self.last_cooling)
+            return {'level': self.level, 'on': self.level, 'rpm': self.rpm, 'mode': 1}
+
+        def get_curve(self, _level):
+            return None
+
+        def get_rgb_switch(self):
+            return self.rgb_on
+
+        def get_cooling_source(self):
+            return 1
+
+        def mark_host_control(self):
+            pass
+
+        def push_host_info(self, _entries):
+            pass
+
+        def _send(self, frame, **_kwargs):
+            self._writes += 1
+            return [(frame[2], b'\0')]
+
+        def get_lcd_show_pos(self):
+            return {'items': [(0, 0, 0), (1, 0, 0), (7, 0, 0)]}
+
+        def set_fixed_rpm(self, rpm, *, level, **_kwargs):
+            self._writes += 1
+            self.rpm, self.level = rpm, level
+
+    cfg = _SimConfig(
+        device_model=model, conn_type=channel, auto_switch=False,
+        fixed_rpm=2100, curve_enabled=(model == 'BRB02'),
+        hotkeys_enabled=False, overlay_enabled=False,
+        close_official_on_start=False, screen_cards=False, screen_card_auto=False,
+    )
+    cfg._normalize()
+    dev = _SimCooler()
+    with patch('brb02.service.UnifiedDevice', return_value=dev), patch('brb02.service.TempReader', return_value=temps):
+        return DeviceWorker(cfg)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description='Alp Cooler Engine main daemon')
+    parser.add_argument('--session', type=Path, help='Isolated runtime state directory')
+    parser.add_argument('--tray-only', '--minimized', '--tray', dest='tray_only', action='store_true')
+    parser.add_argument('--protocol-capture', '--capture-session', dest='protocol_capture', action='store_true')
+    parser.add_argument('--brb03-collection', dest='brb03_collection', action='store_true')
+    parser.add_argument('--page', default='', help='Initial page key')
+    parser.add_argument('--simulate', action='store_true', help='Offline simulation mode (no physical hardware)')
+    parser.add_argument('--model', choices=('BRB02', 'BRB03'), default='BRB02')
+    parser.add_argument('--channel', choices=('usb', 'ble'), default='usb')
+    parser.add_argument('--seconds', type=int, default=0)
+    parser.add_argument('--no-elevate', action='store_true')
+    parser.add_argument('--role', default='engine', help=argparse.SUPPRESS)
+    args, _unknown = parser.parse_known_args(argv)
+    if os.name != 'nt':
+        parser.error('Alp Cooler Engine 仅支持 Windows')
+
+    state_dir = args.session.resolve() if args.session else _default_state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    app = QCoreApplication(['Alp Toolbox'])
+    lock = QLockFile(str(state_dir / 'engine.lock'))
+    if not lock.tryLock(0):
+        try:
+            data = json.loads((state_dir / 'ready.json').read_text(encoding='utf-8'))
+            if not _open_running_engine(
+                data.get('endpoint'),
+                capture=args.protocol_capture,
+                collection=args.brb03_collection,
+                page=args.page,
+            ):
+                NativeTray.reopen(data['tray_hwnd'], data['pid'], capture=args.protocol_capture)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return 0 if getattr(sys, 'frozen', False) else 3
+
+    # Match v0.2.1/v6 frozen behavior: request UAC elevation on fresh real startup
+    # so PawnIO CPU temp and PresentMon FPS work out of the box. Because we checked
+    # the lock first, waking an already-running instance never triggers UAC.
+    if getattr(sys, 'frozen', False) and not args.simulate and not args.no_elevate and not _is_admin():
+        lock.unlock()
+        try:
+            from brb02.process_lifecycle import restart_as_admin
+            if restart_as_admin(executable=sys.executable, arguments=_build_elevated_argv()):
+                return 0
+        except Exception:
+            pass
+        if not lock.tryLock(500):
+            return 0
+
+    if not args.simulate:
+        LOGBUF.enable_file()
+        LOGBUF.write('Alp 工具箱 启动')
+        LOGBUF.write(f'[环境] frozen={getattr(sys, "frozen", False)} admin={_is_admin()} arch=three-role')
+        LOGBUF.install_stderr_tee()
+
+    restart_admin = False
+    try:
+        if args.simulate:
+            temps = RemoteTelemetry(live_sensors=False)
+            worker = _make_simulated_worker(args.model, args.channel, temps, state_dir / 'config.json')
+        else:
+            from brb02.service import DeviceWorker
+            cfg = Config.load()
+            if args.brb03_collection:
+                from brb02.brb03_collection import collection_config
+                cfg = collection_config(cfg)
+            temps = RemoteTelemetry(live_sensors=True, gpu_read_mode=cfg.gpu_read_mode)
+            with patch('brb02.service.TempReader', return_value=temps):
+                worker = DeviceWorker(cfg)
+
+        engine = AlpEngine(app, worker, state_dir, simulated=args.simulate, spawn_sensor=True)
+        if args.brb03_collection:
+            QTimer.singleShot(0, engine.open_collection)
+        elif args.protocol_capture:
+            QTimer.singleShot(0, engine.open_capture)
+        elif args.page:
+            QTimer.singleShot(0, lambda p=args.page: engine.open_page(p))
+        elif not args.tray_only:
+            QTimer.singleShot(0, engine.open_panel)
+        elif not args.simulate and worker.config.overlay_enabled:
+            QTimer.singleShot(0, engine._start_panel)
+        else:
+            QTimer.singleShot(2000, engine._maybe_trim_memory)
+        if args.seconds:
+            QTimer.singleShot(args.seconds * 1000, app.quit)
+        result = app.exec()
+        stopped = engine.stop()
+        restart_admin = engine.restart_admin_requested
+        exit_code = result if stopped else 4
+    finally:
+        lock.unlock()
+
+    if restart_admin:
+        from brb02.process_lifecycle import restart_as_admin
+        restart_as_admin(executable=sys.executable, arguments=_build_elevated_argv())
+    return exit_code
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

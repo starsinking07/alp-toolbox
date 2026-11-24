@@ -28,14 +28,16 @@ Alp 是黑鲨风神 Pro（BRB02）和黑鲨风神（BRB03）的第三方 Windows
 - 支持 RGB 灯效、档位灯和场景设置。使用 USB 可上传图片到 428 × 142 屏幕，也可手动恢复信息卡或开启自动上屏。
 - 支持性能浮窗、浅色／深色主题、托盘驻留和开机自启。
 
-## 0.2.2 测试进展
+## 0.2.2 开发进展
 
-- **BRB02** 的按键跟随模式统一仪表和卡片的目标转速，实际转速单独显示。
-- **BRB03** 可通过 USB 或蓝牙 BLE 连接。支持按设备回读编辑固定档或智享曲线，并分别设置灯带、标志灯和三颗档位灯。
-- **外观** 增加实色、柔透、液态玻璃。柔透与液态玻璃可设置壁纸、模糊和材质不透明度。
-- **开发者预览** 可在独立窗口模拟 BRB02 或 BRB03，包括 USB／蓝牙、在线状态、机身换档和读数变化，无需实物。
+当前公开开发源码基于 Beta v8，并包含托盘右键菜单的高 DPI 修复。稳定下载见上方 v0.2.1 正式版。0.2.2 正在集中验收升级、开机托盘及实际设备控制，Beta 安装包由测试渠道分发。
 
-2026-11-16 的 Preview 测试构建可为 BRB03 智享选择 CPU 或 GPU 温源。应用后核对温源与四点曲线回读，再分别显示估算和实际转速。温源切换已通过模拟验证，真机升速效果待复测。[BRB03 实测协议记录](https://github.com/starsinking07/alp-toolbox/tree/main/docs/protocol/brb03-20261109)
+- **BRB02** 支持 USB／BLE、手动转速、曲线、物理按键跟随和 USB 屏幕图传。
+- **BRB03** 支持 USB／BLE、固定档、智享四点曲线及 CPU／GPU 温源配置。可调范围以设备回读为准。
+- **后台与界面** 分为散热器控制、传感器与按需打开的控制面板。开机托盘注册失败时会自动重试。BRB03 连接后再打开面板时会补齐读回，遭拒的调速请求会解除界面忙碌。
+- **开发者模拟** 可在无设备环境查看两种机型。本地源码运行示例见下文。
+
+[Beta v8 说明](RELEASE-NOTES-v0.2.2-beta-v8.md) · [BRB03 已整理的协议证据](docs/protocol/brb03-20261109/README.md)
 
 ## 连接与故障排查
 
@@ -46,16 +48,18 @@ Alp 是黑鲨风神 Pro（BRB02）和黑鲨风神（BRB03）的第三方 Windows
 
 ## 源码运行
 
-在 Windows PowerShell 中检出正式版源码，安装依赖后启动。
+Windows 上使用 Python 3.14 可以启动当前开发源码。首次试用可用模拟模式查看 BRB03，替换为 BRB02 可查看风神 Pro。
 
 ```powershell
-git clone --branch v0.2.1 --single-branch https://github.com/starsinking07/alp-toolbox.git
+git clone https://github.com/starsinking07/alp-toolbox.git
 cd alp-toolbox
-python -m pip install PySide6 pyusb libusb-package pythonnet bleak
-python main.py
+py -3.14 -m pip install PySide6 pywin32 pyusb libusb-package pythonnet bleak
+py -3.14 -B alp_main_entry.py --simulate --model BRB03 --channel usb
 ```
 
-温度与功耗采集使用 `LHM/` 中的 LibreHardwareMonitor 和配套 DLL。[BRB02 通信协议](PROTOCOL.md) · [灯效协议](LIGHTING.md) · [开发历程](docs/DEVLOG.md)
+有散热器时，运行 `py -3.14 -B alp_main_entry.py` 进入真实设备模式。传感器读取使用 LibreHardwareMonitor 和相应驱动。检出 `v0.2.1` 可查看稳定版的对应源码。
+
+[BRB02 通信协议](PROTOCOL.md) · [灯效协议](LIGHTING.md) · [开发历程](docs/DEVLOG.md)
 
 ## 关于项目
 

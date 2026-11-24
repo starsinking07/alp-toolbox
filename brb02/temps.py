@@ -70,6 +70,15 @@ _sensor_names_cpu = ('Tctl', 'Tdie', 'Core (Tctl', 'CPU Package', 'Core')
 _sensor_names_gpu = ('GPU Core', 'GPU Temperature')
 
 
+def display_temperature(previous: float, sample: float) -> float:
+    """Average ordinary display readings and show high temperatures immediately."""
+    if not isinstance(sample, (int, float)) or not 1 < sample < 120:
+        return 0.0
+    if not previous or sample >= 90:
+        return sample
+    return previous + (sample - previous) / 3
+
+
 class TempReader:
     """后台线程更新温度/功耗, 属性线程安全读取。"""
 
@@ -80,6 +89,8 @@ class TempReader:
         self.gpu_hotspot: float | None = None   # NVIDIA 热点温度 (屏幕 ID06 疑似来源)
         self.cpu_name: str = ''
         self.gpu_name: str = ''
+        self.gpu_temp_source = 'init'
+        self.gpu_temp_reason = None
         self.cpu_power: float | None = None    # W
         self.gpu_power: float | None = None    # W
         self.cpu_ok = False
@@ -91,6 +102,8 @@ class TempReader:
         self.pawnio_version = _pawnio_version()
         self.lhm_version = ''
         self.lhm_error = ''
+        self.runtime_file_status = {}
+        self.runtime_traceback = ''
         # 负载体 (0.1.8 参数页 + 0.2.1 性能浮窗): CPU/GPU 负载% / 内存 / 显存 / 磁盘活动%
         self.cpu_load: float | None = None
         self.gpu_load: float | None = None
@@ -137,7 +150,11 @@ class TempReader:
                 'lhmVersion': self.lhm_version,
                 'cpuOk': self.cpu_ok,
                 'cpuReason': self.cpu_reason,
+                'gpuTempSource': self.gpu_temp_source,
+                'gpuTempReason': self.gpu_temp_reason,
                 'lhmError': self.lhm_error or None,
+                'runtimeFiles': self.runtime_file_status,
+                'runtimeTraceback': self.runtime_traceback or None,
             }
 
     # ---- 内部 ----
@@ -154,6 +171,9 @@ class TempReader:
                     self.cpu_ok = False
                     self.cpu_reason = REASON_LHM
                     self.lhm_error = f'{type(e).__name__}: {e}'
+                    self.cpu = self.gpu = 0.0
+                    self.gpu_temp_source = 'unavailable'
+                    self.gpu_temp_reason = 'lhm_load'
                 LOGBUF.write(f'[temps] LibreHardwareMonitor 初始化失败: {e} (15s 后重试)')
                 if self._stop.wait(15.0):
                     return
@@ -166,16 +186,14 @@ class TempReader:
         try:
             import clr
         except Exception as e:
-            import sys as _sys
-            base = getattr(_sys, '_MEIPASS', None)
-            probes = []
-            if base:
-                probes.append(os.path.join(base, 'pythonnet', 'runtime', 'Python.Runtime.dll'))
-            probes.append(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                       '..', 'pythonnet', 'runtime', 'Python.Runtime.dll'))
-            detail = ', '.join(f'{os.path.basename(p)}={"有" if os.path.isfile(p) else "缺"}'
-                               for p in probes)
-            raise RuntimeError(f'{type(e).__name__}: {e} | 运行库探测: {detail}')
+            import traceback
+            from .runtime_health import runtime_files
+            self.runtime_file_status = runtime_files(self._lhm_dir)
+            self.runtime_traceback = traceback.format_exc()
+            detail = ', '.join(f'{name}={"有" if item["exists"] else "缺"} ({item["path"]})'
+                               for name,item in self.runtime_file_status.items())
+            raise RuntimeError(f'{type(e).__name__}: {e} | 运行库探测: {detail}') from e
+
         try:
             os.add_dll_directory(self._lhm_dir)
         except Exception:
@@ -215,7 +233,10 @@ class TempReader:
             gpu_hs = None
             cpu_p = None
             gpu_p = None
-            gpus = []          # [(name, temp, hotspot, power)]
+            gpus = []
+            cpu_l = gpu_l = ram_u = disk_a = None
+            gpu_temp_source = 'unavailable'
+            gpu_temp_reason = 'no_adapter'
             cpu_name = ''
             gpu_name = ''
             try:
@@ -230,7 +251,7 @@ class TempReader:
                         self._scan_cpu(hw, cpu_hits)
                     if 'Gpu' in ht:
                         g_temp, g_hs, g_power = self._scan_gpu(hw)
-                        gpus.append((hw_name, g_temp, g_hs, g_power))
+                        gpus.append((hw_name, g_temp, g_hs, g_power, hw))
                 # CPU (Package 优先; 不再把所有传感器混起来取 max, 见 _pick_cpu)
                 cpu = self._pick_cpu(cpu_hits)
                 # GPU 选择: NVIDIA 优先, 其次 AMD, 再 Intel; 同厂商取温度高的
@@ -244,12 +265,19 @@ class TempReader:
                 if gpus:
                     gpus.sort(key=lambda x: (_prio(x[0]), -(x[1] or -1)))
                     sel = gpus[0]
-                    gpu = sel[1] or 0.0
-                    gpu_name = sel[0]
-                    gpu_hs = sel[2]
-                    gpu_p = sel[3]
-                else:
-                    gpu_name = ''
+                    gpu_name, gpu_temp, gpu_hs, gpu_p, selected = sel
+                    if gpu_temp is not None:
+                        gpu_temp_source, gpu_temp_reason = 'lhm', None
+                    elif str(selected.HardwareType) == 'GpuIntel':
+                        from .intel_gpu_temperature import read_temperature
+                        gpu_temp, result = read_temperature(str(selected.Identifier))
+                        if gpu_temp is not None:
+                            gpu_temp_source, gpu_temp_reason = 'wddm', None
+                        else:
+                            gpu_temp_reason = result
+                    else:
+                        gpu_temp_reason = 'no_lhm_temperature'
+                    gpu = gpu_temp or 0.0
                 # CPU 功耗单独扫
                 cpu_p = self._scan_cpu_power(computer)
                 # 负载体扫描 (0.1.8): CPU/GPU 负载 + 内存 + 磁盘
@@ -260,6 +288,8 @@ class TempReader:
             with self._lock:
                 self.cpu, self.gpu = cpu, gpu
                 self.gpu_hotspot = gpu_hs
+                self.gpu_temp_source = gpu_temp_source
+                self.gpu_temp_reason = gpu_temp_reason
                 self.cpu_ok = cpu > 0
                 self.cpu_reason = REASON_OK if self.cpu_ok else self._cpu_fail_reason()
                 if cpu_name:

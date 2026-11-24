@@ -65,6 +65,10 @@ class HotkeyManager(QObject):
 
     def _run(self):
         self._thread_id = kernel32.GetCurrentThreadId()
+        msg = ctypes.wintypes.MSG()
+        # Create the message queue before RegisterHotKey and recheck stop
+        # before entering GetMessage, including a rapid enable/disable.
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
         registered = []
         for hk_id, mod, vk, keys, _desc in BINDINGS:
             if user32.RegisterHotKey(None, hk_id, mod, vk):
@@ -72,7 +76,6 @@ class HotkeyManager(QObject):
             else:
                 # --noconsole 无控制台, 注册失败必须进 LOGBUF 才可见
                 LOGBUF.write(f'[快捷键] 注册失败: {keys} 可能被其他程序占用, 该组合键不可用')
-        msg = ctypes.wintypes.MSG()
         while not self._stop_evt.is_set():
             r = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
             if r <= 0:
@@ -81,3 +84,4 @@ class HotkeyManager(QObject):
                 self.triggered.emit(int(msg.wParam))
         for hk_id in registered:
             user32.UnregisterHotKey(None, hk_id)
+        self._thread_id = None

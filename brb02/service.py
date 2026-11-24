@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import copy
 import ctypes
 import os
 import threading
@@ -16,6 +17,8 @@ from PySide6.QtCore import QThread, Signal
 from . import protocol
 from .config import Config
 from .device import Brb02Device
+from .unified_device import UnifiedDevice
+from .device_models import model_info,gear_state
 from .temps import TempReader
 
 TEMPS_ANCHORS = list(range(20, 111, 5))     # 19 锚点, 与曲线编辑器对齐
@@ -69,6 +72,9 @@ def foreground_process() -> str:
 
 
 class DeviceWorker(QThread):
+    brb03QueryFinished = Signal(dict)
+    protocolCaptureProgress = Signal(dict)
+    protocolCaptureFinished = Signal(dict)
     statusChanged = Signal(dict)
     tempsChanged = Signal(float, float)
     connectionChanged = Signal(bool, str)
@@ -88,12 +94,22 @@ class DeviceWorker(QThread):
         # 档位记忆 (v3.52): 开启智能变频前的手动转速, 关闭后自动恢复
         self._curve_was_on = bool(config.curve_enabled)
         self._pre_curve_rpm = config.pre_curve_rpm
-        self.device = Brb02Device(config.conn_type)
+        self.device = UnifiedDevice(config.conn_type, config=config)
         if config.ble_address:
             self.device.ble_address = config.ble_address   # 记忆地址, 启动可蓝牙直连
         self.temps = TempReader()
         self._stop = False
         self._stop_event = threading.Event()
+        self._brb03_requests = collections.deque(maxlen=4)
+        self._brb03_lock = threading.Lock()
+        self._brb03_controls = collections.deque(maxlen=1)
+        self._brb03_control_busy = False
+        self._protocol_capture = None
+        self._protocol_capture_starting = False
+        self._protocol_capture_request = None
+        self._protocol_capture_cancel = threading.Event()
+        self._last_brb03_info = 0.0
+        self._last_brb03_hostinfo=0.0
         self._paused = False
         self._reconnect_req: str | None = None
         self._auto_probe_ts = 0.0
@@ -156,6 +172,212 @@ class DeviceWorker(QThread):
         self._last_status_ts = 0.0           # 最近一次 0x06 上报时刻 (判数据新鲜度)
         # GUI 主动连接 (点"连接"/换通道): 蓝牙允许等满 45s; 自动重连走短扫描
         self._user_connect = False
+        self._user_connect_deadline = 0.0
+
+    brb03ControlFinished = Signal(dict)
+
+    def set_brb03_controls(self,enabled):
+        with self._brb03_lock:
+            allowed=not getattr(self.config,'protocol_collection_only',False) and not (self._protocol_capture or self._protocol_capture_request or self._protocol_capture_starting or self._paused or self._stop)
+            self.device.allow_controls=bool(enabled) and allowed and self.device.model_id=='BRB03'
+        self.device.trace.event('manual_controls_enabled',enabled=self.device.allow_controls)
+
+    def request_brb03_control(self,action,values=None):
+        from .brb03_actions import ACTIONS,READ_ACTIONS
+        if action not in ACTIONS:return False
+        with self._brb03_lock:
+            if self._stop or self._paused or self.device.model_id!='BRB03' or not self.device._connection_live:return False
+            if self._protocol_capture or self._protocol_capture_request or self._protocol_capture_starting or self._brb03_control_busy or self._brb03_controls or self._brb03_requests:return False
+            if action not in READ_ACTIONS and not self.device.allow_controls:return False
+            self._brb03_controls.append((action,copy.deepcopy(values or {})))
+        return True
+
+    def _publish_brb03_info(self):
+        self.infoChanged.emit({**model_info(self.device), 'firmware': self.device.firmware,
+                               'cooling': self.device.last_cooling, 'curve': None, 'rgb_on': None,
+                               'fixed_experiment': self.device.allow_fixed_experiment,
+                               'gear_state': gear_state((self.device.last_cooling or {}).get('level'))})
+
+    def set_brb03_fixed_experiment(self, enabled):
+        if getattr(self.config,'protocol_collection_only',False):enabled=False
+        if self._protocol_capture is not None or self._protocol_capture_request is not None:
+            enabled = False
+        self.device.allow_fixed_experiment = bool(enabled) and self.device.model_id == 'BRB03'
+        self.device.trace.event('fixed_experiment', enabled=self.device.allow_fixed_experiment)
+        self._publish_brb03_info()
+
+    def _cancel_brb03_requests(self, reason):
+        self._protocol_capture_cancel.set()
+        self.device.allow_controls=False
+        with self._brb03_lock:
+            control_pending=bool(self._brb03_controls)
+            self._brb03_controls.clear()
+            pending = bool(self._brb03_requests)
+            self._brb03_requests.clear()
+        if control_pending:self.brb03ControlFinished.emit({'ok':False,'message':reason,'snapshot':{}})
+        if pending:
+            self.brb03QueryFinished.emit({'ok': False, 'connected': False, 'message': reason})
+
+    def request_protocol_capture(self, path, observe_seconds=0, *, comprehensive=False):
+        if (self._stop or self._paused or self.device.model_id != 'BRB03'
+                or not self.device._connection_live or not 0 <= observe_seconds <= 120): return False
+        with self._brb03_lock:
+            if self._protocol_capture_starting or self._protocol_capture is not None or self._protocol_capture_request is not None or self._brb03_requests or self._brb03_controls or self._brb03_control_busy:
+                return False
+            self._protocol_capture_cancel.clear()
+            self._protocol_capture_request = (str(path),int(observe_seconds)) + ((True,) if comprehensive else ())
+        return True
+
+    def cancel_protocol_capture(self):
+        self._protocol_capture_cancel.set()
+
+    def _finish_protocol_capture(self, outcome=None, message='采集结束'):
+        capture = self._protocol_capture
+        if capture is None: return
+        try:
+            if outcome: capture.finish(outcome,message)
+            path = capture.save(self.config,self)
+            self.protocolCaptureFinished.emit({'ok':True,'outcome':capture.outcome,'path':path,'message':capture.message})
+        except Exception as error:
+            capture.finish('export_failed',str(error))
+            self.protocolCaptureFinished.emit({'ok':False,'message':str(error)})
+        finally:
+            with self._brb03_lock: self._protocol_capture = None
+
+    def _protocol_capture_tick(self):
+        from .protocol_capture import KnownCapture
+        with self._brb03_lock:
+            request, self._protocol_capture_request = self._protocol_capture_request,None
+            if request is not None: self._protocol_capture_starting = True
+        if request is not None:
+            try:
+                self._protocol_capture = KnownCapture(self.device,*request[:2],**({'comprehensive':True} if len(request)>2 else {}))
+                self.device.allow_fixed_experiment = False
+                self.device.allow_controls = False
+                self._publish_brb03_info()
+            except Exception as error:
+                self.protocolCaptureFinished.emit({'ok':False,'message':str(error)})
+            finally:
+                with self._brb03_lock: self._protocol_capture_starting = False
+        capture = self._protocol_capture
+        if capture is None: return
+        if self._protocol_capture_cancel.is_set(): capture.cancel.set()
+        if capture.step():
+            self.protocolCaptureProgress.emit({'count':len(capture.results),'message':
+                capture.results[-1]['description'] if capture.results else capture.message})
+        if capture.done: self._finish_protocol_capture()
+
+    def request_brb03(self, packet, allow_fixed=False):
+        from .brb03_connection import Brb03Session
+        Brb03Session.validate(packet, allow_fixed)
+        if self._protocol_capture is not None or self._protocol_capture_request is not None: return False
+        if allow_fixed and not self.device.allow_fixed_experiment: return False
+        if self._stop or self._paused or self.device.model_id != 'BRB03' or not self.device._connection_live:
+            return False
+        with self._brb03_lock:
+            if self._brb03_controls or self._brb03_control_busy or self._protocol_capture_starting: return False
+            if len(self._brb03_requests) >= self._brb03_requests.maxlen: return False
+            self._brb03_requests.append((bytes(packet), bool(allow_fixed)))
+        return True
+
+    def _tick_brb03(self):
+        # Only this worker owns BRB03 IO. No Pro startup writes/keepalive/Flash.
+        try:
+            self._protocol_capture_tick()
+            if not self.device._connection_live:
+                self.connectionChanged.emit(False,'BRB03连接已释放，等待重新连接')
+                return
+            with self._brb03_lock:
+                control=self._brb03_controls.popleft() if self._brb03_controls else None
+                self._brb03_control_busy=control is not None
+            if control:
+                try:
+                    from .brb03_actions import execute
+                    result=execute(self.device,*control)
+                    self.brb03ControlFinished.emit({'action':control[0],'request_values':control[1],**result})
+                except Exception as error:
+                    self.device.trace.error('manual_control',error,action=control[0],parameters=control[1])
+                    from .logbuf import LOGBUF
+                    LOGBUF.write(f'[BRB03 控制] {control[0]}失败：{type(error).__name__}: {error}')
+                    self.brb03ControlFinished.emit({'action':control[0],'request_values':control[1],'ok':False,'message':str(error),'snapshot':{}})
+                    if not self.device._connection_live:raise
+                finally:
+                    with self._brb03_lock:self._brb03_control_busy=False
+            with self._brb03_lock:
+                pending = self._brb03_requests.popleft() if self._brb03_requests else None
+            if pending is not None:
+                packet, allow = pending
+                try:
+                    reply = self.device.brb03_request(packet, allow)
+                    if allow and packet[2] == 0x24:
+                        self._last_sent_rpm = self._last_cmd_rpm = int.from_bytes(packet[6:8], 'little')
+                        self._last_send_ts = time.time()
+                        self.device.trace.event('fixed_request_ack', requested_rpm=self._last_cmd_rpm, verified_effect=False)
+                    from .protocol_capture import describe_reply
+                    self.brb03QueryFinished.emit({'ok': True, 'action': 'request', 'connected': True,
+                        'message': describe_reply(packet,reply)+'\n'+f'收到 0x{reply.command:02X} 应答：{reply.payload.hex(" ")}\n接收原帧：{reply.raw.hex(" ")}'
+                                   + ('\n仅收到 ACK，请读取散热配置核对实际行为' if allow else '')})
+                except Exception as error:
+                    self.brb03QueryFinished.emit({'ok': False, 'connected': self.device._connection_live, 'message': str(error)})
+                    if not self.device._connection_live: raise
+            status = self.device.poll_report(.25)
+            now = time.time()
+            if status is not None:
+                self._last_status, self._last_status_ts = status, now
+                self.statusChanged.emit(status)
+            elif self._last_status and now-self._last_status_ts > 3.5:
+                self._last_status = {}
+                self.statusChanged.emit({'rpm': 0, 'stale': True, 'model': 'BRB03'})
+            curve_active=(self.device.last_cooling or {}).get('mode')=='curve' and getattr(self.config,'brb03_curve_temperature',True)
+            if (self.device.brb03_temperature_sync or curve_active) and self.device.allow_controls and not self._protocol_capture and now-self._last_brb03_hostinfo>=1:
+                from .brb03_actions import temperature_packet
+                cpu,gpu=self.temps.snapshot()
+                cpu=cpu if getattr(self.temps,'cpu_ok',False) and isinstance(cpu,(int,float)) and cpu>0 else None
+                gpu=gpu if isinstance(gpu,(int,float)) and gpu>0 else None
+                packet=temperature_packet(cpu,gpu)
+                if packet:self.device.brb03_request(packet,allow_control=True)
+                self._last_brb03_hostinfo=now
+            if now-self._last_brb03_info >= 1.0:
+                self._last_brb03_info = now
+                self.device.get_cur_cooling()
+                self._publish_brb03_info()
+            if not self.device.connected:
+                raise ConnectionError('黑鲨风神连接已断开')
+            if now-self._last_hist_ts >= 1:
+                self._last_hist_ts = now
+                cpu, gpu = self.temps.snapshot()
+                self.history.append((now, cpu, gpu, (status or {}).get('rpm', 0),
+                                     self.temps.cpu_power, self.temps.gpu_power))
+                if len(self.history) % 5 == 0: self.historyChanged.emit()
+            if self.config.auto_switch: self._unified_auto_switch(now)
+        except Exception as error:
+            self.device.trace.error('worker_brb03', error)
+            self._finish_protocol_capture('partial',str(error))
+            self.device.disconnect()
+            self._cancel_brb03_requests('BRB03 会话已断开，请重新连接')
+            self._last_status = {}
+            self.statusChanged.emit({'rpm': 0, 'stale': True, 'model': 'BRB03'})
+            self.connectionChanged.emit(False, f'黑鲨风神连接异常：{error}')
+        self.msleep(100)
+
+    def _unified_auto_switch(self, now):
+        if now < self._switch_cooldown_until or now-self._auto_probe_ts < 5:
+            return
+        self._auto_probe_ts = now
+        try:
+            if self.device.conn_type == 'ble':
+                candidate = self.device.probe_usb(same_model=self.device._connection_live)
+                target = 'usb'
+            elif not self.device._connection_live:
+                candidate = self.device.probe_ble(timeout=4)
+                target = 'ble'
+            else: return
+            if candidate:
+                self._switch_cooldown_until = now+10
+                self._reconnect_req = target
+                self.device.trace.event('auto_channel_switch', channel=target, model=candidate[0])
+        except Exception as error:
+            self.device.trace.error('auto_discovery', error)
 
     # ---- 转速补偿 (2026-10-21) ----
     TRIM_TICK_S = 5.0          # loop 模式调整周期
@@ -223,6 +445,9 @@ class DeviceWorker(QThread):
     def stop(self):
         self._stop = True
         self._stop_event.set()
+        if getattr(self.device, 'unified', False) is True:
+            self.device.cancel_pending('shutdown')
+            self._cancel_brb03_requests('程序正在退出')
         self._upload_cancel.set()            # 退出时终止在跑的上传/等待 (审计 G8)
         self._screen_cancel.set()
         self.temps.stop()
@@ -250,7 +475,7 @@ class DeviceWorker(QThread):
             # AttributeError: 'bool' object has no attribute 'is_set' (2026-10-19 用户实测崩溃)。
             while not self._stop:
                 try:
-                    if self.device.connected:
+                    if not self._paused and self.device.connected and getattr(self.device, "model_id", "") != "BRB03":
                         # 每 ~10s 复核一次控制源=01 (主机托管): 官方开场只发一次, 但实测
                         # 设备在部分路径 (屏操作/重连) 后会回落到自控。
                         # 2026-10-24: 改为**先读 0x23 再决定** —— 旧实现是无条件盲发 0x22,
@@ -299,11 +524,14 @@ class DeviceWorker(QThread):
                 self._tick(info_timer)
                 info_timer = getattr(self, '_info_timer', info_timer)
             except Exception as e:
+                if getattr(self.device, 'unified', False) is True:
+                    self.device.trace.error('worker_tick', e)
                 try:
                     self.connectionChanged.emit(False, f'内部错误: {e} (已重试)')
                 except Exception:
                     pass
                 self.msleep(1000)
+        self._finish_protocol_capture('cancelled','程序退出，保存已采集数据')
         try:
             self.stop_light_effects()
         except Exception:
@@ -346,8 +574,18 @@ class DeviceWorker(QThread):
                                self._spike_filtered(gpu_raw, 'gpu'))
 
     def _tick(self, info_timer):
+        if self._protocol_capture_cancel.is_set():
+            with self._brb03_lock:
+                pending_capture = self._protocol_capture_request is not None
+                self._protocol_capture_request = None
+            if pending_capture:
+                self.protocolCaptureFinished.emit({'ok':False,'outcome':'cancelled','message':'采集尚未开始，已取消'})
+            self._finish_protocol_capture('cancelled','连接切换或采集已停止，保存已有数据')
         if self._stop:
             return
+        if getattr(self, '_disconnect_requested', False):
+            self._disconnect_requested = False
+            self.device.disconnect()
         self._push_temps()          # 温度先行: 不依赖设备是否连上
         # 手动断开: 暂停轮询与重连
         if self._paused:
@@ -370,6 +608,9 @@ class DeviceWorker(QThread):
                     self._auto_switch_tick(time.time(), False)
                 self.msleep(1500)
                 return
+        if getattr(self.device, 'model_id', '') == 'BRB03':
+            self._tick_brb03()
+            return
         # 手动图片上传: 在 worker 线程内独占执行 (~16.3s), 期间不轮询/不下发/不切换
         if self._upload_req is not None:
             path, fh, fv, fit, zoom, px, py = self._upload_req
@@ -981,6 +1222,7 @@ class DeviceWorker(QThread):
     def push_device_switches(self):
         """下发设备端开关向量 (0x02: 智能启停 + 通电自启) 并 0x03 回读确认,
         结果经 deviceSwitchesChanged 信号刷新 UI。"""
+        if getattr(self.device, 'model_id', '') == 'BRB03': return
         from .logbuf import LOGBUF
         cfg = self.config
         res = self.device.set_on_off_vector(
@@ -1131,6 +1373,9 @@ class DeviceWorker(QThread):
         zoom/pan_x/pan_y ⇒ 一调用就抛 NameError, 而 GUI 已置 _busy=True ⇒ **上传按钮
         永久卡死**。zoom/pan 现作为正式参数传入 (预览与上传同源, 兑现 v0.1.9 承诺)。
         """
+        if getattr(self.device, 'model_id', '') == 'BRB03':
+            self.uploadFinished.emit({'ok': False, 'error': '黑鲨风神 BRB03 没有屏幕'})
+            return
         self._upload_cancel.clear()
         with self._screen_qlock:             # 队列操作持锁 (审计 G6)
             self._screen_queue.clear()       # 手动图片优先: 清掉待执行的自动上屏
@@ -1157,6 +1402,7 @@ class DeviceWorker(QThread):
         """请求读回当前屏图 (0xC7/0xC8, 约几十秒); 返回 False = 忙/未连接。"""
         if self._uploading or self._upload_req is not None or self._read_req:
             return False
+        if getattr(self.device, 'model_id', '') == 'BRB03': return False
         if not self.device.connected or self.device.conn_type != 'usb':
             return False
         self._read_req = True
@@ -1554,6 +1800,8 @@ class DeviceWorker(QThread):
 
     # ============ USB / 蓝牙自动切换 ============
     def _auto_switch_tick(self, now: float, usb_ok: bool):
+        if getattr(self.device, 'unified', False) is True:
+            return self._unified_auto_switch(now)
         if now < self._switch_cooldown_until:
             return
         from .transport_usb import find_device
@@ -1687,17 +1935,27 @@ class DeviceWorker(QThread):
 
     # ============ 连接 ============
     def _connect(self) -> bool:
-        user = self._user_connect
+        user = self._user_connect or time.monotonic() < getattr(self, '_user_connect_deadline', 0)
         self._user_connect = False
         ble_timeout = None
         if self.device.conn_type == 'ble':
-            # GUI 主动连接: 等 45s 给用户长按配对键; 自动重连: 6s 短扫描快速失败,
+            # GUI 主动连接: 12s 发现窗口并允许配对; 自动重连: 6s 短扫描快速失败,
             # 让双通道探测尽早接管 (否则配置为蓝牙而设备在 USB 时启动卡死 45s)。
             ble_timeout = 45.0 if user else 6.0
-            hint = ', 请长按散热器按键 3-5 秒触发广播' if user else ''
-            self.connectionChanged.emit(False, f'蓝牙扫描/连接中 (最长{ble_timeout:.0f}秒{hint})...')
+            hint = '请让设备进入蓝牙广播状态，配对提示出现时按提示操作' if user else '正在发现在线设备'
+            self.connectionChanged.emit(False, f'蓝牙扫描/连接中 ({hint})...')
         try:
-            ok = self.device.connect(timeout=ble_timeout, cancel_event=self._stop_event)
+            options = {'timeout': ble_timeout, 'cancel_event': self._stop_event}
+            if getattr(self.device, 'unified', False) is True:
+                options['allow_pairing'] = user
+                self.device.preferred_model = getattr(self.config, 'device_model', 'auto')
+            ok = self.device.connect(**options)
+        except InterruptedError as e:
+            from .logbuf import LOGBUF
+            LOGBUF.write(f'[连接] 本次连接尝试已取消：{e}')
+            if not self._stop and not self._paused and self._reconnect_req is None:
+                self.connectionChanged.emit(False, '连接尝试已取消')
+            return False
         except Exception as e:
             import traceback
             from .logbuf import LOGBUF
@@ -1709,8 +1967,31 @@ class DeviceWorker(QThread):
         if self._stop:
             return False
         if ok:
+            self._user_connect_deadline = 0.0
             ch = '蓝牙 BLE' if self.device.conn_type == 'ble' else 'USB'
-            self.connectionChanged.emit(True, f'已连接 ({ch})')
+            identity = model_info(self.device)
+            self._last_status = {}
+            self._last_status_ts = 0.0
+            self._last_sent_rpm = self._last_cmd_rpm = None
+            self._last_tec_sent = 0
+            if getattr(self.device, 'unified', False) is True:
+                self.config.last_device_model = self.device.model_id
+                if self.device.conn_type == 'ble':
+                    if self.device.model_id == 'BRB03': self.config.brb03_ble_address = self.device.ble_address
+                    else: self.config.ble_address = self.device.ble_address
+                self.config.save()
+            self.connectionChanged.emit(True, f'{identity["device_name"]}已连接 ({ch})')
+            if getattr(self.device, 'model_id', '') == 'BRB03':
+                self.stop_light_effects()
+                self._last_brb03_info = 0.0
+                self._upload_req = None
+                self._read_req = False
+                with self._screen_qlock: self._screen_queue.clear()
+                self._connect_ts = time.time()
+                self.device.allow_controls=not getattr(self.config,'protocol_collection_only',False)
+                with self._brb03_lock:self._brb03_controls.append(('refresh',{}))
+                self._publish_brb03_info()
+                return True
             self.device.mark_host_control()     # 0x22 控制源=01, 官方会话开场前置
             self._last_07_ts = 0.0              # 连上即推首帧 0x07, 参数页尽快出数据
             self._screen_last_key = None        # 新连接: 屏幕内容重新恢复一次 (v3.21)
@@ -1734,13 +2015,19 @@ class DeviceWorker(QThread):
                 pass
         else:
             self.connectionChanged.emit(
-                False, '未找到散热器 (USB / 蓝牙均未在线; 蓝牙请长按散热器按键 3-5 秒后重试)')
+                False, getattr(self.device, 'last_connection_hint', '') or
+                ('本轮蓝牙未发现散热器，请确认设备处于蓝牙广播状态后重试'
+                 if self.device.conn_type == 'ble' else '本轮 USB 未发现散热器，正在等待连接或切换通道'))
         return ok
 
     def request_reconnect(self, conn_type: str):
+        if getattr(self.device, 'unified', False) is True:
+            self.device.cancel_pending('reconnect_or_channel_change')
+            self._cancel_brb03_requests('连接正在切换')
         self._reconnect_req = conn_type
         self._paused = False
         self._user_connect = True
+        self._user_connect_deadline = time.monotonic()+45
 
     def pause_connection(self) -> bool:
         """状态页'断开'按钮: 停止轮询并断开, 直到'连接'按下"""
@@ -1749,7 +2036,15 @@ class DeviceWorker(QThread):
             LOGBUF.write('[连接] 上传进行中, 已暂缓断开 (请等待上传完成)')
             return False
         self._paused = True
+        self._user_connect_deadline = 0.0
         self._last_sent_rpm = None
+        if getattr(self.device, 'unified', False) is True:
+            self.device.cancel_pending('manual_disconnect')
+            self._cancel_brb03_requests('已手动断开')
+            self._disconnect_requested = True
+            self.device._connection_live = False
+            self.connectionChanged.emit(False, '已断开 (点击"连接"重新接入)')
+            return True
         try:
             self.device.disconnect()
         except Exception:
@@ -1761,12 +2056,17 @@ class DeviceWorker(QThread):
         self._paused = False
         self._last_sent_rpm = None
         self._user_connect = True
+        self._user_connect_deadline = time.monotonic()+45
 
     def emit_info(self):
+        if getattr(self.device, 'model_id', '') == 'BRB03':
+            self._publish_brb03_info()
+            return
         cur = self.device.get_cur_cooling()
         # 曲线按**当前档位**读 (0x26 的档位参数): 旧代码恒传 1 → 档位≠1 时读到的是 L1 的曲线。
         lvl = (cur or {}).get('level') or 1
         info = {
+            **model_info(self.device),
             'firmware': self.device.get_firmware_version(),
             'cooling': cur,
             'curve': self.device.get_curve(lvl),
@@ -1778,6 +2078,15 @@ class DeviceWorker(QThread):
     def apply_fixed_rpm(self, rpm: int, manual: bool = True, quiet: bool = False):
         """quiet=True 用于启动期自动还原 (未连接时静默跳过, 不刷错误);
         GUI 手动操作保持原报错路径。未连接时引擎连上后也会自行恢复固定转速。"""
+        if getattr(self.device, 'model_id', '') == 'BRB03':
+            if quiet or not self.device.allow_fixed_experiment:
+                return
+            from . import brb03_protocol as wire
+            try: self.request_brb03(wire.cooling_fixed(1, int(rpm), gear=min(3,max(1,(self.device.last_cooling or {}).get('level') or 1))), allow_fixed=True)
+            except ValueError as error:
+                from .logbuf import LOGBUF
+                LOGBUF.write(f'[BRB03] {error}')
+            return
         if self._uploading:      # 上传期间设备独占, 忽略一切下发 (结束后引擎自会恢复)
             return
         # 档位与引擎平滑映射一致 (2400/3000/3800): 滑条/挡位卡才能逐级到达 L1-L4
@@ -1798,6 +2107,8 @@ class DeviceWorker(QThread):
             self._manual_until = time.time() + 5
 
     def set_rgb(self, on: bool):
+        if getattr(self.device, 'model_id', '') == 'BRB03':
+            return 'BRB03 请使用设备设置中的机型查询；未验证写入保持关闭'
         if self._uploading:
             return
         body = bytes([0x04, 0x10, 0x01 if on else 0x00])
@@ -1872,6 +2183,8 @@ class DeviceWorker(QThread):
 
     # ============ 调试面板 ============
     def debug_send(self, hex_str: str) -> str:
+        if getattr(self.device, 'model_id', '') == 'BRB03':
+            return 'BRB03 请使用设备设置中的机型查询；未验证写入保持关闭'
         """发送原始 hex 命令并返回应答文本 (调试面板用, 慎重!)"""
         if self._uploading:
             return '上传进行中, 调试发送已暂停'

@@ -7,12 +7,13 @@
 import sys
 import os
 import time
+from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Diagnostic path runs before the GUI/controller imports, single-instance pipe,
 # elevation and device connections. It also records Qt import failures.
-if __name__ == '__main__' and '--startup-check' in sys.argv:
+if __name__ == '__main__' and any(flag in sys.argv for flag in ('--startup-check', '--restart-check')):
     from brb02.startup_check import run_cli
     raise SystemExit(run_cli())
 
@@ -23,7 +24,6 @@ from PySide6.QtWidgets import QApplication
 from brb02.config import Config
 from brb02.gui.main_window import APP_NAME, MainWindow, _make_app_icon
 from brb02.gui.theme import build_palette, build_qss
-from brb02.service import DeviceWorker
 
 SINGLE_KEY = 'AlpToolbox-SingleInstance'    # 单实例命名管道 (托盘驻留防双开抢设备)
 
@@ -47,9 +47,8 @@ def _ensure_admin():
         import ctypes
         if ctypes.windll.shell32.IsUserAnAdmin():
             return
-        args = ' '.join(f'"{a}"' for a in sys.argv[1:])
-        ret = ctypes.windll.shell32.ShellExecuteW(None, 'runas', sys.executable, args, None, 1)
-        if ret > 32:
+        from brb02.process_lifecycle import restart_as_admin
+        if restart_as_admin():
             sys.exit(0)
     except Exception:
         pass  # 提权失败 → 普通权限继续 (GPU 温度可用, CPU 显示 --)
@@ -65,11 +64,21 @@ def _err_log(msg: str):
         pass
 
 
+def _preview_enabled() -> bool:
+    """Developer preview UI and CLI entrypoints are restricted to -Preview builds."""
+    from brb02.diagnostics import IS_PREVIEW_BUILD
+    return bool(IS_PREVIEW_BUILD)
+
+
 def main():
     # ALP_RHI=1: 控件走 GPU 合成 (Qt6 RHI)。此前不敢开是因为 QGraphicsEffect
     # 与 RHI 不兼容 —— 现在阴影已烘焙、effect 全部退出热路径, 可以 A/B 了。
     if os.environ.get('ALP_RHI') == '1':
         os.environ['QT_WIDGETS_RHI'] = '1'
+    if '--developer-preview' in sys.argv and _preview_enabled():
+        from brb02.gui.developer_preview import run_preview
+        raise SystemExit(run_preview(load_fonts))
+
     page = None
     if '--page' in sys.argv:
         page = sys.argv[sys.argv.index('--page') + 1]
@@ -95,7 +104,8 @@ class _PerfLog(QObject):
     def __init__(self):
         super().__init__()
         self._last = None
-        self.rows = []
+        self.rows = deque(maxlen=400)
+        self.n_long_gaps = 0
         self.n_paints = 0
 
     def eventFilter(self, obj, ev):
@@ -105,6 +115,7 @@ class _PerfLog(QObject):
             if self._last is not None:
                 gap = now - self._last
                 if gap > 0.025:
+                    self.n_long_gaps += 1
                     self.rows.append(f'{now - T0:8.3f}s  gap={gap * 1000:6.1f}ms  '
                                      f'{type(obj).__name__}')
             self._last = now
@@ -115,9 +126,9 @@ def _run(page):
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle('Fusion')
-    global perf
-    perf = _PerfLog()
-    app.installEventFilter(perf)      # 常开: 退出自动写 perf_log.txt, 排查不用复现
+    perf = _PerfLog() if '--perf-log' in sys.argv else None
+    if perf is not None:
+        app.installEventFilter(perf)
     app.setWindowIcon(_make_app_icon())
     load_fonts()
     _ensure_admin()        # 提权最先做: 提权重启的新实例不能撞见旧实例的单实例管道
@@ -140,7 +151,7 @@ def _run(page):
         sock.connectToServer(SINGLE_KEY)
         if not sock.waitForConnected(300):
             return False
-        sock.write(b'show\n')
+        sock.write(b'collection\n' if '--brb03-collection' in sys.argv else b'capture\n' if '--protocol-capture' in sys.argv else b'show\n')
         sock.flush()
         sock.waitForBytesWritten(300)
         sock.disconnectFromServer()
@@ -156,40 +167,62 @@ def _run(page):
     server.listen(SINGLE_KEY)
 
     cfg = Config.load()
+    if '--brb03-collection' in sys.argv:
+        from brb02.brb03_collection import collection_config
+        cfg=collection_config(cfg)
     app.setStyleSheet(build_qss(cfg.dark))
     app.setPalette(build_palette(cfg.dark))   # 裸 QLabel 文字兜底 (深色防黑字)
 
+    from brb02.service import DeviceWorker
     worker = DeviceWorker(cfg)
     win = MainWindow(cfg, worker)
+    if '--brb03-retest' in sys.argv:
+        from brb02.brb03_retest import install
+        install(win, worker)
+    if _preview_enabled():
+        from brb02.gui.developer_preview import add_preview_entry
+        add_preview_entry(win)
     if page:
         win.switch_page(page)
-    worker.start()
+    from brb02.official_guard import OfficialStartupGuard
+    win._startup_guard=OfficialStartupGuard(worker,cfg,win)
+    win._startup_guard.start()
     if '--tray' in sys.argv:
         win.hide_to_tray()   # 开机自启动静默驻留: 不弹主窗口 (托盘气泡提示一次)
     else:
         win.show()
 
     def _wake_second():
-        """第二实例接入 → 唤醒主窗口。"""
+        """Receive launcher requests asynchronously; never stall GUI for IPC."""
         while server.hasPendingConnections():
-            s = server.nextPendingConnection()
-            s.readAll()
-            s.disconnectFromServer()
+            socket = server.nextPendingConnection()
+            def received(sock=socket):
+                if not sock.canReadLine(): return
+                command=bytes(sock.readLine(128)).strip()
+                if command==b'collection':
+                    win.pages['control'].brb03_panel.open_collection()
+                if command==b'capture':
+                    win.switch_page('control')
+                    win.pages['control'].brb03_panel.open_capture()
+                sock.disconnectFromServer()
+            socket.readyRead.connect(received)
+            socket.disconnected.connect(socket.deleteLater)
+            if socket.canReadLine(): received()
+            timeout = QTimer(socket)
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(socket.disconnectFromServer)
+            timeout.start(1500)
         win._show()
 
     server.newConnection.connect(_wake_second)
-    if cfg.restore_on_start and not cfg.curve_enabled:
-        # quiet: 启动 2.5s 时可能还没连上, 静默跳过; 连上后引擎会自行恢复固定转速。
-        # 曲线模式下引擎按曲线控速, 恢复固定转速是白做且会扰动曲线, 直接跳过。
-        # 走后台线程下发, 避免在 GUI 主线程同步等待 USB 锁与 0.3s 应答窗口。
-        import threading as _th
-        QTimer.singleShot(
-            2500,
-            lambda: _th.Thread(
-                target=lambda: worker.apply_fixed_rpm(cfg.fixed_rpm, quiet=True),
-                daemon=True,
-            ).start(),
-        )
+    if '--brb03-collection' in sys.argv:
+        QTimer.singleShot(0,win.pages['control'].brb03_panel.open_collection)
+    if '--protocol-capture' in sys.argv:
+        win.switch_page('control')
+        QTimer.singleShot(0,win.pages['control'].brb03_panel.open_capture)
+    # Fan targets on connection are chosen by the worker's control loop.
+    # Do not replay a manual target on a timer: that bypasses thermal protection
+    # and can overwrite a scene or gear selection made after the app starts.
 
     # --snap N [页名]: N 秒后自截 UI (验证用), 可选 --snap-quit 截完退出
     if '--snap' in sys.argv:
@@ -214,9 +247,9 @@ def _run(page):
             _os.makedirs(_os.path.dirname(out), exist_ok=True)
             with open(out, 'a', encoding='utf-8') as f:
                 f.write('\n==== session ' + time.strftime('%Y-%m-%d %H:%M:%S') + ' ====\n')
-                f.write('paints=%d fat_frames(>25ms)=%d\n' % (perf.n_paints, len(perf.rows)))
+                f.write('paints=%d fat_frames(>25ms)=%d\n' % (perf.n_paints, perf.n_long_gaps))
                 if perf.rows:
-                    f.write(chr(10).join(perf.rows[-400:]) + '\n')
+                    f.write(chr(10).join(perf.rows) + '\n')
             print(f'perf log: {out}')
         except Exception:
             pass

@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 import time
@@ -329,9 +330,20 @@ class PerformanceOverlay(QWidget):
         if not self.isVisible() or not self.cfg.overlay_enabled:
             return
         try:
-            fg = ctypes.windll.user32.GetForegroundWindow() if sys.platform == 'win32' else 0
-        except Exception:
+            if sys.platform == 'win32':
+                query = ctypes.windll.user32.GetForegroundWindow
+                query.argtypes = []
+                query.restype = ctypes.c_void_p
+                fg = int(query() or 0)
+            else:
+                fg = 0
+            self._foreground_error_logged = False
+        except Exception as error:
             fg = 0
+            if not getattr(self, '_foreground_error_logged', False):
+                from brb02.logbuf import LOGBUF
+                LOGBUF.write(f'[浮窗] 前台窗口查询失败，继续周期置顶：{error!r}')
+                self._foreground_error_logged = True
         hwnd = int(self.winId())
         if fg and fg == hwnd:          # 自己在前台 (拖拽模式) 时没必要重复压顶
             self._last_fg_hwnd = fg

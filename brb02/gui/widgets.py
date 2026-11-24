@@ -124,6 +124,14 @@ def draw_icon_pixmap(kind: str, size: int, color: str,
                           QPointF(math.cos(a + 0.9) * 8 * u, math.sin(a + 0.9) * 8 * u),
                           QPointF(math.cos(a + 1.4) * 3 * u, math.sin(a + 1.4) * 3 * u))
             p.drawPath(path2)
+    elif k == 'light':
+        path = QPainterPath(QPointF(-3 * u, 5 * u))
+        path.cubicTo(-3 * u, 2 * u, -6 * u, 0, -6 * u, -3 * u)
+        path.cubicTo(-6 * u, -11 * u, 6 * u, -11 * u, 6 * u, -3 * u)
+        path.cubicTo(6 * u, 0, 3 * u, 2 * u, 3 * u, 5 * u)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(-2 * u, 8 * u), QPointF(2 * u, 8 * u))
     elif k == 'cpu':
         p.drawRoundedRect(QRectF(-5 * u, -5 * u, 10 * u, 10 * u), 1.5 * u, 1.5 * u)
         p.drawRoundedRect(QRectF(-2.2 * u, -2.2 * u, 4.4 * u, 4.4 * u), 0.8 * u, 0.8 * u)
@@ -279,7 +287,7 @@ class ConnPill(QWidget):
         self.text = '离线'
         self._phase = 0.0
         self._timer = QTimer(self)
-        self._timer.setInterval(80)             # 1s 一轮的呼吸圈, 12.5fps 足够顺
+        self._timer.setInterval(33)             # 30fps, 1.0s 一轮的 ease-out 呼吸圈
         self._timer.timeout.connect(self._tick)
         self.setFixedHeight(24)
         self._refresh_size()
@@ -321,7 +329,7 @@ class ConnPill(QWidget):
         self.set_state(self.conn, dark)
 
     def _tick(self):
-        self._phase = (self._phase + 0.05) % 1.0
+        self._phase = (self._phase + (1.0 / 30.0)) % 1.0
         self.update()
 
     def _refresh_size(self):
@@ -340,10 +348,11 @@ class ConnPill(QWidget):
         p.drawRoundedRect(QRectF(0, 0, w, h), h / 2, h / 2)
         cx, cy = 14 + 8, h / 2
         if self.conn and self._timer.isActive():
-            # 呼吸圈: 由内向外放大到 1.3× 并淡出
-            rr = 4.0 * (1.0 + 0.3 * self._phase)
+            # 呼吸圈: ease-out 由内向外放大到 1.45× 并柔和淡出
+            t = 1.0 - (1.0 - self._phase) ** 2
+            rr = 4.0 * (1.0 + 0.45 * t)
             ring = QColor(dot_c)
-            ring.setAlpha(int(96 * (1.0 - self._phase)))
+            ring.setAlpha(int(108 * ((1.0 - self._phase) ** 1.5)))
             p.setBrush(ring)
             p.drawEllipse(QPointF(cx, cy), rr, rr)
         p.setBrush(dot_c)
@@ -377,7 +386,7 @@ class SemiGauge(QWidget):
         # 骨架屏 (手册 §9): 温度首帧 5-15s 才有值 (LHM 初始化), 这段时间
         # 数字区画脉冲占位块而不是干等的 '--'。2s 周期, 对应 CSS animate-pulse。
         self._skel_timer = QTimer(self)
-        self._skel_timer.setInterval(125)          # 8fps: 脉冲周期 2s, 更快无感
+        self._skel_timer.setInterval(33)           # 30fps: 2s 周期余弦呼吸骨架平滑过渡
         self._skel_timer.timeout.connect(self.update)
         self._skel_sync()
 
@@ -414,15 +423,9 @@ class SemiGauge(QWidget):
             self._anim_value = target
             return
 
-        self._chase_skip = False
-
         def _tick(v):
             self._anim_value = start + (target - start) * v
-            # 绘制二抽一 (≤30fps): 数值推进不变, 只减重绘 —— 仪表住在带阴影
-            # effect 的卡里, 每次 update 都是整卡离屏重合成
-            self._chase_skip = not self._chase_skip
-            if v >= 1.0 or not self._chase_skip:
-                self.update()
+            self.update()
 
         motion.chase(self, start, target, motion.MS_GAUGE, _tick)
 
@@ -592,6 +595,10 @@ class Toggle(QWidget):
         self.checked = checked
         self.color = QColor(color)
         self._pos = 1.0 if checked else 0.0
+        self._anim_start = self._pos
+        self._anim_target = self._pos
+        self._anim_t0 = 0.0
+        self._anim_ms = 150
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._animate)
         self.setFixedSize(46, 26)
@@ -606,13 +613,24 @@ class Toggle(QWidget):
             self.sync_motion()
 
     def sync_motion(self):
+        import time as _t
         from . import motion
+        target = 1.0 if self.checked else 0.0
         if motion.reduced_motion() or not self.isVisible():
             self._timer.stop()
-            self._pos = 1.0 if self.checked else 0.0
+            self._pos = target
+            self._anim_start = target
+            self._anim_target = target
             self.update()
-        elif self._pos != (1.0 if self.checked else 0.0) and not self._timer.isActive():
-            self._timer.start(14)
+        elif abs(self._pos - target) > 1e-4 or self._timer.isActive():
+            if self._anim_target != target or not self._timer.isActive():
+                base_ms = max(1, motion.duration(motion.MS_MICRO))
+                self._anim_start = self._pos
+                self._anim_target = target
+                self._anim_ms = max(60, int(round(base_ms * max(0.2, abs(target - self._pos)))))
+                self._anim_t0 = _t.monotonic()
+            if not self._timer.isActive():
+                self._timer.start(16)
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -622,9 +640,8 @@ class Toggle(QWidget):
         super().hideEvent(ev)
         self.sync_motion()
 
-    def set_dark(self, dark: bool):
-        """主题切换: 轨道色跟随主题主色 (深色橙 / 浅色蓝)。apply_theme 全局遍历调用。"""
-        self.color = QColor('#ff4b26' if dark else '#2f6df6')
+    def set_dark(self, dark: bool, accent: str | None = None):
+        self.color = QColor(accent or ('#ff4b26' if dark else '#2f6df6'))
         self.update()
 
     def mousePressEvent(self, ev):
@@ -633,36 +650,45 @@ class Toggle(QWidget):
             self.toggled(self.checked)
 
     def _animate(self):
-        target = 1.0 if self.checked else 0.0
-        self._pos += (target - self._pos) * 0.35
-        if abs(target - self._pos) < 0.02:
-            self._pos = target
+        import time as _t
+        from . import motion
+        u = min(1.0, max(0.0, (_t.monotonic() - self._anim_t0) * 1000.0 / max(1, self._anim_ms)))
+        if u >= 1.0:
+            self._pos = self._anim_target
             self._timer.stop()
+        else:
+            eased = motion.ease(motion.EASE_SIGNATURE).valueForProgress(u)
+            self._pos = self._anim_start + (self._anim_target - self._anim_start) * eased
         self.update()
 
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        track = QColor(self.color) if self._pos > 0.02 else QColor('#d5dae3')
+        t = max(0.0, min(1.0, self._pos))
+        off = QColor('#d5dae3')
+        on = QColor(self.color)
+        track = QColor(
+            round(off.red() + (on.red() - off.red()) * t),
+            round(off.green() + (on.green() - off.green()) * t),
+            round(off.blue() + (on.blue() - off.blue()) * t),
+        )
         p.setPen(Qt.NoPen)
         p.setBrush(track)
         p.drawRoundedRect(QRectF(0, 0, w, h), h / 2, h / 2)
         knob_r = h - 8
-        x = 4 + (w - h) * self._pos
+        x = 4 + (w - h) * t
         p.setBrush(QColor('white'))
         p.drawEllipse(QPointF(x + knob_r / 2, h / 2), knob_r / 2, knob_r / 2)
 
 
-def style_combo_popup(combo, dark: bool = False):
+def style_combo_popup(combo, t):
     """下拉弹出层: 无边框 + 圆角 + 主题化配色。
 
     配色直接烤进容器/视图的控件级样式表 —— Qt 对 Popup 容器
     (QComboBoxPrivateContainer) 传全局 QSS 不可靠, 深色下曾露出白色系统底。
     顺序必须先设窗口旗标再设 WA_TranslucentBackground —— 反过来会被
     setWindowFlags 的窗口重建冲掉透明属性。主题切换后需对全部下拉重调。"""
-    from .theme import DARK, LIGHT
-    t = DARK if dark else LIGHT
     view = combo.view()
     win = view.window()
     win.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
@@ -688,8 +714,9 @@ def make_card(title: str | None = None, hint: str | None = None):
     当初的性能问题出在常驻动画 (33ms 风扇图标等) 反复触发它 —— 现在
     常驻风暴已清 (perf_log: 空闲期整窗刷新 ~1次/秒), effect 只在
     真正的界面变化时付一次成本。"""
-    from PySide6.QtWidgets import QFrame, QVBoxLayout
-    frame = QFrame()
+    from PySide6.QtWidgets import QVBoxLayout
+    from .glass import GlassFrame
+    frame = GlassFrame()
     frame.setProperty('card', True)
     # 手册 §4.1: FanControl 卡片 = shadow-sm shadow-black/5 (1px 5% 黑) —— 本质
     # 平面+描边。此前的 32px 大模糊阴影是本应用自己的设计, 不是复刻对象;

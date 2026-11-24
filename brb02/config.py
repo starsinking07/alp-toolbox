@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from dataclasses import dataclass, field, asdict
+
+from .brb03_cooling import is_curve_plan
 
 DEFAULT_PRESETS = {
     '低噪': 1100,
@@ -28,6 +31,22 @@ ALL_OVERLAY_ITEMS = (
 @dataclass
 class Config:
     # ---- 连接 ----
+    close_official_on_start: bool = True
+    device_model: str = 'auto'         # auto | BRB02 | BRB03
+    last_device_model: str = ''         # verified by USB identity / exact BLE name
+    brb03_ble_address: str = ''
+    brb03_fan_percent: bool = False
+    brb03_curve_plan: list[int] = field(default_factory=list)
+    appearance_accent: str = 'default'
+    appearance_card_style: str = 'solid'
+    appearance_background: str = ''
+    appearance_background_blur: int = 0
+    appearance_soft_opacity: int = 80
+    appearance_liquid_opacity: int = 28
+    tray_close_notice: bool = False
+    smooth_temperature_display: bool = True
+    gpu_read_mode: str = 'auto'          # auto | always | never (dGPU Sleep Guard)
+    brb03_curve_temperature: bool = True  # Supply actual host temperatures to an active device curve
     conn_type: str = 'usb'              # 'usb' | 'ble'
     auto_switch: bool = True            # 拔线自动切蓝牙, 插线自动切回 USB
     ble_address: str = ''               # 最近一次成功连接的散热器蓝牙地址 (直连免广播)
@@ -162,10 +181,20 @@ class Config:
         try:
             with open(cls.path(), encoding='utf-8') as f:
                 data = json.load(f)
+            # Earlier beta builds stored the same appearance preferences under BRB03 keys.
+            for option in ('accent', 'card_style', 'background', 'background_blur'):
+                previous = f'brb03_{option}'
+                current = f'appearance_{option}'
+                if current not in data and previous in data:
+                    data[current] = data[previous]
             cfg = cls()
             for k, v in data.items():
                 if hasattr(cfg, k):
                     setattr(cfg, k, v)
+            cfg._normalize()
+            return cfg
+        except FileNotFoundError:
+            cfg = cls()
             cfg._normalize()
             return cfg
         except Exception:
@@ -191,12 +220,26 @@ class Config:
         def _clamp(v, lo, hi, dflt):
             try:
                 return max(lo, min(hi, int(v)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return dflt
 
         self.fixed_rpm = _clamp(self.fixed_rpm, 0, 4800, 1200)
         self.pre_curve_rpm = _clamp(self.pre_curve_rpm, 0, 4800, 0)
         self.autostart_minimized = bool(self.autostart_minimized)
+        self.tray_close_notice = self.tray_close_notice is True
+        self.smooth_temperature_display = self.smooth_temperature_display is not False
+        self.brb03_fan_percent = self.brb03_fan_percent is True
+        if not is_curve_plan(self.brb03_curve_plan):
+            self.brb03_curve_plan = []
+        if self.appearance_accent not in ('default', 'blue', 'teal', 'violet', 'orange'):
+            self.appearance_accent = 'default'
+        if self.appearance_card_style not in ('solid', 'soft', 'liquid'):
+            self.appearance_card_style = 'solid'
+        if not isinstance(self.appearance_background, str):
+            self.appearance_background = ''
+        self.appearance_background_blur = _clamp(self.appearance_background_blur, 0, 24, 0)
+        self.appearance_soft_opacity = _clamp(self.appearance_soft_opacity, 0, 100, 80)
+        self.appearance_liquid_opacity = _clamp(self.appearance_liquid_opacity, 0, 100, 28)
         self.page_motion_preview = bool(self.page_motion_preview)
         self.motion_fast_mode = bool(self.motion_fast_mode)
         if self.rpm_trim_mode not in ('off', 'fixed', 'loop'):
@@ -209,9 +252,11 @@ class Config:
         def _san_curve(c):
             pts = []
             for p in (c if isinstance(c, list) else []):
+                if not isinstance(p, (list, tuple)) or len(p) < 2:
+                    continue
                 try:
                     pts.append([int(p[0]), int(p[1])])
-                except (TypeError, ValueError, IndexError):
+                except (TypeError, ValueError, OverflowError):
                     continue
             pts.sort(key=lambda p: p[0])
             out, last_r = [], 0
@@ -264,30 +309,35 @@ class Config:
         except (TypeError, ValueError):
             self.tec_hysteresis = 2.0
 
-        if self.start_stop_on_above < self.start_stop_off_below + 2:
-            self.start_stop_on_above = self.start_stop_off_below + 2
+        def _temperature(value, low, high, default):
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return max(low, min(high, number)) if math.isfinite(number) else default
+
+        self.start_stop_off_below = _temperature(self.start_stop_off_below, 30, 80, 45.0)
+        self.start_stop_on_above = max(
+            self.start_stop_off_below + 2,
+            _temperature(self.start_stop_on_above, 35, 90, 50.0),
+        )
         if self.temp_smoothing not in (1, 2, 3, 5, 10):
             self.temp_smoothing = 3
         if self.learning_bias not in ('balanced', 'cooling', 'quiet'):
             self.learning_bias = 'balanced'
         if not isinstance(self.learning_offsets, list):
             self.learning_offsets = []
-        if not isinstance(self.scene_profiles, list):
-            self.scene_profiles = []
-        while len(self.scene_profiles) < 4:          # 固定 4 槽 (官方同款 配置A-D)
-            self.scene_profiles.append({
-                'name': f'配置{chr(65 + len(self.scene_profiles))}',
-                'enabled': False, 'rpm': 0, 'scheme': '', 'light_mode': -1,
-                'processes': []})
-        del self.scene_profiles[4:]
-        if not isinstance(self.scene_profiles, list):
-            self.scene_profiles = []
-        while len(self.scene_profiles) < 4:          # 固定 4 槽 (官方同款 配置A-D)
-            self.scene_profiles.append({
-                'name': f'配置{chr(65 + len(self.scene_profiles))}',
-                'enabled': False, 'rpm': 0, 'scheme': '', 'light_mode': -1,
-                'processes': []})
-        del self.scene_profiles[4:]
+        profiles = self.scene_profiles if isinstance(self.scene_profiles, list) else []
+        self.scene_profiles = []
+        for index in range(4):
+            if index < len(profiles) and isinstance(profiles[index], dict):
+                self.scene_profiles.append(profiles[index])
+            else:
+                self.scene_profiles.append({
+                    'name': f'配置{chr(65 + index)}',
+                    'enabled': False, 'rpm': 0, 'scheme': '', 'light_mode': -1,
+                    'processes': [],
+                })
         # 灯效模式语义迁移 (v0.1.9): 旧配置里 0x06/0x08 的"响应/刷新"标反了,
         # 场景方案存的 light_mode 若是 6 或 8 需互换一次 (仅此一次, 用版本号兜住)。
         try:
@@ -309,6 +359,12 @@ class Config:
             self.presets = {}
         if self.conn_type not in ('usb', 'ble'):
             self.conn_type = 'usb'
+        if str(getattr(self, 'gpu_read_mode', 'auto')).strip().lower() not in ('auto', 'always', 'never'):
+            self.gpu_read_mode = 'auto'
+        else:
+            self.gpu_read_mode = str(self.gpu_read_mode).strip().lower()
+        if self.gpu_read_mode == 'never' and self.curve_source == 'gpu':
+            self.curve_source = 'cpu'
         if self.image_fit not in ('stretch', 'cover'):
             self.image_fit = 'stretch'
         if self.screen_mode not in ('card', 'custom'):

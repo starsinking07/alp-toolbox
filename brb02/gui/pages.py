@@ -4,37 +4,39 @@ from __future__ import annotations
 
 import colorsys
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 
-from PySide6.QtCore import Qt, QTimer, QSize, Signal
+from PySide6.QtCore import QRectF, Qt, QTimer, QSize, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QIcon
 from PySide6.QtWidgets import QGraphicsOpacityEffect
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout,
+    QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
     QProgressBar, QPushButton, QApplication,
-    QDialog, QDialogButtonBox, QSlider, QSizePolicy, QSpinBox, QStackedWidget,
+    QDialog, QDialogButtonBox, QSlider, QSizePolicy, QSpinBox, QStackedLayout,
     QVBoxLayout, QWidget,
 )
 
 from .curve_editor import CurveEditor, TEMPS, DEFAULT_PCT
+from .gear_slider import GEAR_COLORS, GearSlider
+from .glass import GlassFrame
+from .brb03_page import Brb03Page
+from .brb03_curve import Brb03Curve, cooling_points
 from . import motion
 from brb02 import protocol
-from brb02.diagnostics import APP_VERSION
+from brb02.diagnostics import APP_VERSION, BUILD_LABEL
+from brb02.device_models import model_info
 from brb02.logbuf import LOGBUF
 from brb02.temps import (REASON_DRIVER, REASON_INIT, REASON_LHM, REASON_NO_ADMIN,
                          REASON_NO_PAWNIO)
 from .theme import chart_color, temp_color
 from .widgets import ConnPill, FanIcon, SemiGauge, Toggle, make_card
 
-GEARS = [
-    ('静音', '#10b981'), ('标准', '#3b82f6'),
-    ('强劲', '#a855f7'), ('超频', '#f97316'),
-    ('极限', '#ef4444'),
-]
+GEARS = list(zip(('静音', '标准', '强劲', '超频', '极限'), GEAR_COLORS))
 MAX_RPM = 4800
 # 档位基准转速的配置键 (⚠️ 与 GEARS 的**显示名**不同, 历史遗留两套命名; 2026-10-18 修正)
 GEAR_PRESET_KEYS = ['低噪', '平衡', '强效', '超频', '极限']
@@ -168,6 +170,35 @@ def _dim_widget(w: QWidget, dim: bool, tip: str = ''):
 
 
 # ================= 状态页 =================
+class _CoolerPhoto(QLabel):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName('CoolerProductPhoto')
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setMaximumWidth(268)
+        self.setFixedHeight(118)
+
+    def sizeHint(self):
+        return QSize(252, 118)
+
+    def minimumSizeHint(self):
+        return QSize(108, 118)
+
+    def paintEvent(self, event):
+        photo = self.pixmap()
+        if photo.isNull():
+            return
+        bounds = self.rect().adjusted(4, 6, -4, -6)
+        size = photo.size().scaled(bounds.size(), Qt.KeepAspectRatio)
+        target = QRectF(bounds.x() + (bounds.width() - size.width()) / 2,
+                        bounds.y() + (bounds.height() - size.height()) / 2,
+                        size.width(), size.height())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.drawPixmap(target, photo, QRectF(photo.rect()))
+        painter.end()
+
+
 class StatusPage(QWidget):
     def __init__(self, ctx, parent=None):
         super().__init__(parent)
@@ -180,7 +211,7 @@ class StatusPage(QWidget):
         # hero
         hero, _, hv = _card()
         row = QHBoxLayout()
-        row.setSpacing(14)
+        row.setSpacing(16)
         icon_wrap = QFrame()
         icon_wrap.setFixedSize(64, 64)
         self.icon_wrap = icon_wrap
@@ -193,12 +224,14 @@ class StatusPage(QWidget):
         il.addWidget(self.fan_icon, 0, Qt.AlignCenter)
         row.addWidget(icon_wrap, 0, Qt.AlignVCenter)
 
-        col = QVBoxLayout()
-        col.setSpacing(5)
+        details = QWidget()
+        col = QVBoxLayout(details)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(7)
         name_row = QHBoxLayout()
         name_row.setSpacing(10)
-        self.lbl_name = QLabel('黑鲨风神Pro')
-        self.lbl_name.setStyleSheet('font-size:18px; font-weight:800; background:transparent;')
+        self.lbl_name = QLabel('未识别散热器')
+        self.lbl_name.setStyleSheet('font-size:22px; font-weight:800; background:transparent;')
         name_row.addWidget(self.lbl_name)
         self.lbl_conn = ConnPill(self.dark)      # 呼吸圈连接胶囊 (§9 pulse-ring)
         name_row.addWidget(self.lbl_conn)
@@ -208,36 +241,49 @@ class StatusPage(QWidget):
         col.addLayout(name_row)
         self.lbl_mode = QLabel('手动模式')
         self.lbl_mode.setObjectName('CardHint')
+        self.lbl_mode.setWordWrap(True)
         col.addWidget(self.lbl_mode)
-        row.addLayout(col, 1)
+        row.addWidget(details, 1, Qt.AlignVCenter)
 
-        smart_wrap = QVBoxLayout()
-        smart_wrap.setSpacing(4)
+        self._hero_actions = QWidget()
+        self._hero_actions_layout = QHBoxLayout(self._hero_actions)
+        self._hero_actions_layout.setContentsMargins(0, 5, 0, 0)
+        self._hero_actions_layout.setSpacing(14)
+        self.smart_control = QWidget()
+        smart_wrap = QHBoxLayout(self.smart_control)
+        smart_wrap.setContentsMargins(0, 0, 0, 0)
+        smart_wrap.setSpacing(6)
         cap = QLabel('智能变频')
+        self.smart_caption = cap
         cap.setAlignment(Qt.AlignCenter)
         cap.setObjectName('StatCap')
         smart_wrap.addWidget(cap)
-        theme = self.ctx['theme']
         self.tgl_smart = Toggle(ctx['cfg'].curve_enabled,
                                 '#ff4b26' if self.dark else '#2f6df6')
         self.tgl_smart.toggled = self._smart_toggled
-        smart_wrap.addWidget(self.tgl_smart, 0, Qt.AlignHCenter)
-        row.addLayout(smart_wrap)
+        smart_wrap.addWidget(self.tgl_smart, 0, Qt.AlignCenter)
+        self._hero_actions_layout.addWidget(self.smart_control, 0, Qt.AlignVCenter)
 
-        col2 = QVBoxLayout()
         self.btn_disconnect = QPushButton('断开')
         self.btn_disconnect.setObjectName('Primary')
         self.btn_disconnect.setCursor(Qt.PointingHandCursor)
         self.btn_disconnect.clicked.connect(self._disconnect)
-        col2.addWidget(self.btn_disconnect)
-        row.addLayout(col2)
+        self._hero_actions_layout.insertWidget(0, self.btn_disconnect, 0, Qt.AlignVCenter)
+        col.addWidget(self._hero_actions, 0, Qt.AlignLeft)
+        self.product_photo = _CoolerPhoto()
+        self.product_photo.hide()
+        self._photo_model = None
+        self._follow_since = None
+        self._follow_readback = None
+        self._product_pixmaps = {}
+        row.addWidget(self.product_photo, 1, Qt.AlignVCenter)
         hv.addLayout(row)
         v.addWidget(hero)
         # 主题扫描线: 已下线 (2026-10-25) —— 常驻半透明大面积动画在真机上
         # 持续拖动整窗刷新 (perf_log 实证), 流畅度优先。attach_scan 保留未调用。
 
         # 三联仪表
-        gauges = QFrame()
+        gauges = GlassFrame()
         gauges.setProperty('card', True)
         g = QGridLayout(gauges)
         g.setContentsMargins(18, 14, 18, 14)
@@ -297,13 +343,17 @@ class StatusPage(QWidget):
         # 底部: 迷你曲线 (RPM 轴) + 迷你历史 两列
         bottom = QHBoxLayout()
         bottom.setSpacing(16)
-        mini, _, mv = _card('风扇速度曲线')
-        sub = QLabel('RPM')
-        sub.setObjectName('CardHint')
-        mv.addWidget(sub)
+        mini, self.lbl_curve_reference, mv = _card('风扇速度曲线')
+        self.curve_caption = QLabel('RPM')
+        self.curve_caption.setObjectName('CardHint')
+        self.curve_caption.setWordWrap(True)
+        mv.addWidget(self.curve_caption)
         self.mini_curve = CurveEditor(self.dark, rpm_axis=True, editable=False)
         self.mini_curve.setMinimumHeight(200)
         mv.addWidget(self.mini_curve)
+        self.standard_curve = Brb03Curve(self.dark)
+        self.standard_curve.hide()
+        mv.addWidget(self.standard_curve)
         # 2026-10-28: 曲线页改完立刻同步到这张卡片, 不再等下一次状态刷新 (原来最多差 1 拍)
         try:
             self.ctx['main'].curveChanged.connect(self._sync_mini_curve)
@@ -315,7 +365,7 @@ class StatusPage(QWidget):
         minh, _, mhv = _card('功耗统计')
         pgrid = QGridLayout()
         pgrid.setSpacing(12)
-        self.pw_cur, self.pw_avg = {}, {}
+        self.pw_cur, self.pw_avg, self.power_tiles = {}, {}, {}
         for i, (key, cap) in enumerate((('cpu', 'CPU 功耗'), ('gpu', 'GPU 功耗'),
                                         ('fan', '散热器风扇'))):
             tile = QFrame()
@@ -333,10 +383,12 @@ class StatusPage(QWidget):
             avg.setObjectName('StatCap')
             tv.addWidget(avg)
             pgrid.addWidget(tile, 0, i)
+            self.power_tiles[key] = tile
             self.pw_cur[key] = cur
             self.pw_avg[key] = avg
         mhv.addLayout(pgrid)
         mh_hint = QLabel('平均值为最近 30 分钟统计 · 散热器功耗为功耗计实测标定 (按转速插值)')
+        self.lbl_power_hint = mh_hint
         mh_hint.setObjectName('CardHint')
         mhv.addWidget(mh_hint)
         bottom.addWidget(minh, 3)
@@ -352,15 +404,38 @@ class StatusPage(QWidget):
         self.mini_curve.dark = dark          # 风扇速度曲线 (自绘, 颜色随 dark)
         for gw in (self.gauge_cpu, self.gauge_gpu, self.gauge_fan):
             gw.dark = dark
-        self._reapply_gauge_colors()         # 切主题立即重刷三仪表弧色 (自检③, 不等下一 tick)
+        self._sync_product_photo(model_info(self.ctx['worker'].device)['model'])
+        self._reapply_gauge_colors()
+
+    def _sync_product_photo(self, detected):
+        cfg = self.ctx['cfg']
+        model = next((value for value in (detected, cfg.last_device_model, cfg.device_model)
+                      if value in ('BRB02', 'BRB03')), 'BRB02')
+        if model == self._photo_model:
+            return
+        self._photo_model = model
+        if model not in self._product_pixmaps:
+            image = Path(__file__).with_name('product_images') / f'{model}.png'
+            self._product_pixmaps[model] = QPixmap(str(image))
+        pixmap = self._product_pixmaps[model]
+        self.product_photo.setVisible(not pixmap.isNull())
+        self.icon_wrap.setVisible(pixmap.isNull())
+        if not pixmap.isNull():
+            self.product_photo.setPixmap(pixmap)
+            self.product_photo.setAccessibleName(
+                '黑鲨风神 Pro 产品图' if model == 'BRB02' else '黑鲨风神产品图')
+
+    def _gauge_temperature_color(self, temperature):
+        if temperature and temperature <= 75:
+            return self.ctx['theme'].primary
+        return temp_color(temperature, self.dark)
 
     def _reapply_gauge_colors(self):
-        """主题切换后立即用当前值重算三仪表颜色 (修复切换瞬间弧色滞留旧主题)。"""
-        from .theme import DARK, LIGHT
-        prim = DARK['primary'] if self.dark else LIGHT['primary']
-        self.gauge_cpu.set_color(temp_color(self._last_cpu, self.dark)
+        """主题切换后立即用当前值重算三仪表颜色。"""
+        prim = self.ctx['theme'].primary
+        self.gauge_cpu.set_color(self._gauge_temperature_color(self._last_cpu)
                                  if self._last_cpu else prim)
-        self.gauge_gpu.set_color(temp_color(self._last_gpu, self.dark)
+        self.gauge_gpu.set_color(self._gauge_temperature_color(self._last_gpu)
                                  if self._last_gpu else prim)
         self.gauge_fan.set_color(prim)
 
@@ -374,7 +449,9 @@ class StatusPage(QWidget):
         self.tgl_smart.setChecked(bool(cfg.curve_enabled))
         self.tgl_smart.blockSignals(False)
         blocked, why = False, ''
-        if getattr(cfg, 'button_follow_enabled', False):
+        if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03':
+            blocked, why = True, 'BRB03 自动控制尚待验证，手动控制位于设置 → 设备设置'
+        elif getattr(cfg, 'button_follow_enabled', False):
             blocked, why = True, '已开启「物理按键控制」—— 智能变频开关已停用'
         elif getattr(cfg, 'tec_auto_enabled', False):
             blocked, why = True, '已开启「档位自动切换」—— 智能变频开关已停用'
@@ -387,14 +464,72 @@ class StatusPage(QWidget):
         self.tgl_smart.blockSignals(False)
         self.refresh_mode_labels()
 
+    def _follows_pro_button(self):
+        return (getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB02'
+                and self.ctx['cfg'].button_follow_enabled)
+
+    def _follow_target(self):
+        if not self.ctx['main'].is_connected:
+            return None
+        worker = self.ctx['worker']
+        target = getattr(worker, '_last_sent_rpm', None)
+        level = getattr(worker, '_last_dev_level', None)
+        if (target is not None and self._follow_since is not None
+                and getattr(worker, '_last_send_ts', 0) > self._follow_since
+                and level in (1, 2, 3, 4) and getattr(worker, '_last_tec_sent', None) == level):
+            return target
+        if self._follow_readback is None:
+            return None
+        observed_level, rpm = self._follow_readback
+        return rpm if level in (None, observed_level) else None
+
+    def _show_follow_status(self, measured=None):
+        target = self._follow_target()
+        self.stat_lbls['控制模式'].setText('物理按键跟随')
+        self.stat_lbls['工作模式'].setText('按键档位')
+        self.stat_lbls['目标转速'].setText(f'{target} RPM' if target is not None else '--')
+        self.lbl_mode.setText('物理按键跟随 · 目标待读取' if target is None
+                              else f'物理按键跟随 · 目标 {target} RPM')
+        gauge = self.gauge_fan
+        if measured is None:
+            measured = getattr(self.ctx['main'], 'last_rpm', 0)
+        connected = self.ctx['main'].is_connected
+        gauge.set_value(measured / MAX_RPM * 100 if connected else None,
+                        str(measured) if connected else '--',
+                        f'目标 {target}RPM' if target is not None else '',
+                        self.ctx['theme'].primary)
+
+    def on_follow_gear(self, level, rpm):
+        if self._follows_pro_button() and self.ctx['main'].is_connected:
+            self._follow_readback = level, rpm
+            self.refresh_mode_labels()
+
     def refresh_mode_labels(self):
+        was_following = self._follow_since is not None
+        if self._follows_pro_button():
+            if not was_following or not self.ctx['main'].is_connected:
+                self._follow_since = time.time()
+                self._follow_readback = None
+            self._show_follow_status()
+            return
+        if was_following:
+            self._follow_since = None
+            self._follow_readback = None
+            if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB02':
+                gauge = self.gauge_fan
+                target = self.ctx['cfg'].fixed_rpm if not self.ctx['cfg'].curve_enabled else None
+                gauge.status_word = f'目标 {target}RPM' if target is not None else ''
+                gauge.update()
+        if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03':
+            self.on_info(getattr(self.ctx['main'], '_info_cache', {}))
+            return
         """模式相关标签以 cfg.curve_enabled 为唯一数据源, 开关切换时立即刷新"""
         smart = self.ctx['cfg'].curve_enabled
         if smart:
             self.lbl_mode.setText('智能变频 · 根据实时温度自动调节转速')
             self.stat_lbls['控制模式'].setText('智能变频')
             self.stat_lbls['工作模式'].setText('曲线目标')
-            target = self.ctx['worker']._last_sent_rpm
+            target = getattr(self.ctx['worker'], '_last_sent_rpm', None)
             if target:
                 self.stat_lbls['目标转速'].setText(f'{target} RPM')
         else:
@@ -424,12 +559,22 @@ class StatusPage(QWidget):
     def on_status(self, st: dict):
         rpm = st.get('rpm', 0)
         self.fan_icon.set_rpm(rpm)
-        pct = rpm / MAX_RPM * 100
-        target = self.ctx['worker']._last_sent_rpm
+        if self._follows_pro_button():
+            if self._follow_since is None:
+                self._follow_since = time.time()
+            self._show_follow_status(rpm)
+            self.stat_lbls['当前转速'].setText(f'{rpm} RPM' if self.ctx['main'].is_connected else '--')
+            self.update_power(rpm)
+            return
+        pct = rpm / model_info(self.ctx['worker'].device)['max_rpm'] * 100
+        target = getattr(self.ctx['worker'], '_last_sent_rpm', None)
         word = (f'目标 {target}RPM' if target is not None
                 else ('过热' if pct > 90 else ('偏高' if pct > 75 else ('正常' if pct > 30 else '良好'))))
-        self.gauge_fan.set_value(pct, str(rpm), word, '#ff4b26' if self.dark else '#2f6df6')
+        accent = self.ctx['theme'].primary
+        self.gauge_fan.set_value(pct, str(rpm), word, accent)
         self.stat_lbls['当前转速'].setText(f'{rpm} RPM')
+        if self.ctx['cfg'].curve_enabled and getattr(self, '_display_model', '') == 'BRB02':
+            self.stat_lbls['目标转速'].setText(f'{target} RPM' if target is not None else '--')
         self.update_power(rpm)
 
     _POWER_CURVE = ((0, 1.5), (1200, 1.5), (2134, 3.0), (2800, 7.6), (2912, 7.6), (3534, 10.6), (4000, 12.5), (4800, 15.0))
@@ -456,7 +601,9 @@ class StatusPage(QWidget):
         gpu_now = t.gpu_power
         self.pw_cur['cpu'].setText(f'{cpu_now:.0f} W' if cpu_now and cpu_now > 0 else '- W')
         self.pw_cur['gpu'].setText(f'{gpu_now:.0f} W' if gpu_now and gpu_now > 0 else '- W')
-        self.pw_cur['fan'].setText(f'{self._est_cooler_power(rpm)} W')
+        standard = getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03'
+        self.power_tiles['fan'].setVisible(not standard)
+        self.pw_cur['fan'].setText('-- W' if standard else f'{self._est_cooler_power(rpm)} W')
         # 平均 (最近 30 分钟历史)
         hist = list(self.ctx['worker'].history)
         window = time.time() - 1800
@@ -465,7 +612,7 @@ class StatusPage(QWidget):
         fan_est = [self._est_cooler_power(r) for (tt, _c, _g, r, _cp, _gp) in hist if tt >= window]
         self.pw_avg['cpu'].setText(f'平均 {sum(cpu_ps)/len(cpu_ps):.0f} W' if cpu_ps else '平均 --')
         self.pw_avg['gpu'].setText(f'平均 {sum(gpu_ps)/len(gpu_ps):.0f} W' if gpu_ps else '平均 --')
-        self.pw_avg['fan'].setText(f'平均 {sum(fan_est)/len(fan_est):.0f} W (估算)'
+        self.pw_avg['fan'].setText('--' if standard else f'平均 {sum(fan_est)/len(fan_est):.0f} W (估算)'
                                    if fan_est else '平均 --')
 
     def _sync_mini_curve(self):
@@ -478,10 +625,13 @@ class StatusPage(QWidget):
     def on_temps(self, cpu, gpu):
         self._last_cpu, self._last_gpu = cpu, gpu
         for gauge, val in ((self.gauge_cpu, cpu), (self.gauge_gpu, gpu)):
-            c = temp_color(val, self.dark)
+            c = self._gauge_temperature_color(val)
             word = '过热' if val > 85 else ('偏高' if val > 75 else ('正常' if val else ''))
             gauge.set_value(val or 0, f'{val:.0f}' if val else '--', word, c)
-        self.mini_curve.set_current_temp(cpu or gpu or None)
+        source = self.ctx['cfg'].curve_source
+        graph_temp = {'cpu': cpu, 'gpu': gpu}.get(source, max(cpu or 0, gpu or 0))
+        self.mini_curve.set_current_temp(graph_temp or None)
+        self._sync_curve_caption()
         t = max(cpu or 0, gpu or 0)
         self.stat_lbls['温度状态'].setText(
             '过热' if t > 85 else ('偏高' if t > 75 else ('正常' if t else '--')))
@@ -491,14 +641,61 @@ class StatusPage(QWidget):
         if names.gpu_name:
             self.pill_gpu_model.setText(names.gpu_name)
 
+    def _sync_curve_caption(self):
+        cfg = self.ctx['cfg']
+        if getattr(self, '_display_model', '') == 'BRB03':
+            self.curve_caption.setText('设备回读 · RPM' if self.standard_curve.points else '等待设备回读')
+        else:
+            source = {'cpu': 'CPU', 'gpu': 'GPU'}.get(cfg.curve_source, 'CPU / GPU 较高值')
+            mode = '智能变频方案' if cfg.curve_enabled else '温控方案预览'
+            self.curve_caption.setText(f'{mode} · 标线 {source}')
+
     def on_info(self, info: dict):
+        identity = model_info(self.ctx['worker'].device)
+        self.lbl_name.setText(identity['device_name'])
+        self._sync_product_photo(identity['model'])
+        self.lbl_power_hint.setText('BRB03 暂无风扇功耗标定数据；CPU / GPU 功耗来自主机传感器' if identity['model'] == 'BRB03'
+                                   else '平均值为最近 30 分钟统计 · 散热器功耗为功耗计实测标定 (按转速插值)')
+        changed = getattr(self, '_display_model', None) != identity['model']
+        self._display_model = identity['model']
+        standard = identity['model'] == 'BRB03'
+        self.mini_curve.setVisible(not standard)
+        self.standard_curve.setVisible(standard)
+        self.standard_curve.set_points(cooling_points(info.get('cooling')) if standard else [])
+        self._sync_curve_caption()
+        if changed and identity['model'] != 'BRB03': self.refresh_mode_labels()
+        if identity['model'] == 'BRB03':
+            conn = self.ctx['main'].is_connected
+            self.btn_disconnect.setText('断开' if conn else '连接')
+            self.lbl_conn.set_state(conn, self.dark)
+            self.tgl_smart.setEnabled(False)
+            from brb02.device_models import gear_state
+            current=gear_state((info.get('cooling') or {}).get('level'))
+            from brb02.brb03_cooling import mode_text
+            self.lbl_mode.setText(mode_text(info.get('cooling'))+' · 机身按键换档自动同步')
+            self.stat_lbls['控制模式'].setText('设备曲线' if (info.get('cooling') or {}).get('mode')=='curve' else '手动设置')
+            self.stat_lbls['工作模式'].setText(current['name'])
+            cooling = info.get('cooling') or {}
+            self.stat_lbls['目标转速'].setText(f'{cooling["rpm"]} RPM' if cooling.get('rpm') else '--')
+            return
         conn = self.ctx['main'].is_connected
         theme = self.ctx['theme']
         # 断开/连接按钮文案跟随真实连接态 (连接状态变化都会走到这里), 防与 _paused 脱钩
         self.btn_disconnect.setText('断开' if conn else '连接')
         self.lbl_conn.set_state(conn, self.dark)
-        smart = self.ctx['cfg'].curve_enabled
         c = info.get('cooling')
+        if self._follows_pro_button():
+            if conn and self._follow_since is None:
+                self._follow_since = time.time()
+            if conn and c:
+                self._follow_readback = c.get('level'), c.get('rpm')
+            elif not conn:
+                self._follow_readback = None
+                self.stat_lbls['当前转速'].setText('--')
+            self.refresh_mode_labels()
+            self.mini_curve.set_curve(self.ctx['main'].curve_pct())
+            return
+        smart = self.ctx['cfg'].curve_enabled
         if smart:
             self.lbl_mode.setText('智能变频 · 根据实时温度自动调节转速')
         elif c:
@@ -510,59 +707,12 @@ class StatusPage(QWidget):
         if c:
             rpm_now = c.get('rpm') or self.ctx['cfg'].fixed_rpm
             self.stat_lbls['工作模式'].setText('曲线目标' if smart else '固定转速')
-            self.stat_lbls['目标转速'].setText(f'{rpm_now} RPM')
+            target = getattr(self.ctx['worker'], '_last_sent_rpm', None) if smart else rpm_now
+            self.stat_lbls['目标转速'].setText(f'{target} RPM' if target is not None else '--')
         self.mini_curve.set_curve(self.ctx['main'].curve_pct())
 
 
 # ================= 曲线页 =================
-class GearSlider(QWidget):
-    levelSelected = None
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.level = 4
-        self.n = len(GEARS) * 3
-        self.setMinimumHeight(72)
-
-    def paintEvent(self, ev):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
-        y = h / 2 - 10
-        track_l, track_r = 30, w - 30
-        p.setPen(QPen(QColor('#c8ced9'), 5, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(int(track_l), int(y), int(track_r), int(y))
-        f = QFont()
-        f.setPointSize(8)
-        p.setFont(f)
-        n = self.n
-        for k in range(n):
-            x = track_l + (track_r - track_l) * k / (n - 1)
-            color = GEARS[k // 3][1]
-            r = 10 if k == self.level else 7
-            p.setBrush(QColor(color))
-            p.setPen(QPen(QColor('white'), 2))
-            from PySide6.QtCore import QPointF
-            p.drawEllipse(QPointF(x, y), r, r)
-            p.setPen(QColor('#98a2b3'))
-            from PySide6.QtCore import QRectF
-            p.drawText(QRectF(x - 18, y + 16, 36, 14), Qt.AlignCenter, f'{k + 1}档')
-
-    def mousePressEvent(self, ev):
-        w = self.width()
-        track_l, track_r = 30, w - 30
-        k = round((ev.position().x() - track_l) / (track_r - track_l) * (self.n - 1))
-        self.level = max(0, min(self.n - 1, k))
-        self.update()
-        if self.levelSelected:
-            self.levelSelected(self.level)
-
-    def set_level(self, k: int):
-        """程序化设置选中点 (挡位卡 ↔ 滑条双向同步用)。"""
-        self.level = max(0, min(self.n - 1, int(k)))
-        self.update()
-
-
 class SeriesPill(QPushButton):
     def __init__(self, label: str, color: str):
         super().__init__(f'● {label}')
@@ -808,7 +958,7 @@ class CurvePage(QWidget):
         pv.addWidget(self.lbl_mode_hint)
 
         # 手动挡位
-        gears, _, gv = _card('手动挡位', '点击挡位或 15 点滑条立即下发固定转速')
+        gears, _, gv = _card('手动挡位', '点击挡位或松开 15 点滑条后下发固定转速')
         gear_row = QHBoxLayout()
         gear_row.setSpacing(12)
         self.gear_btns = []
@@ -980,6 +1130,10 @@ class CurvePage(QWidget):
         self.cmb_profile.addItems(names)
         self.cmb_profile.setCurrentText(cfg.curve_active)
         self.cmb_profile.blockSignals(False)
+        pages = getattr(self.ctx.get('main'), 'pages', None) or {}
+        control = pages.get('control')
+        if control is not None:
+            control.sync_scene_curve_choices()
 
     def _profile_switched(self, name: str):
         cfg = self.ctx['cfg']
@@ -997,7 +1151,10 @@ class CurvePage(QWidget):
 
     def _profile_new(self):
         cfg = self.ctx['cfg']
-        name = f'方案{len(cfg.curve_profiles) + 1}'
+        number = 1
+        while f'方案{number}' in cfg.curve_profiles:
+            number += 1
+        name = f'方案{number}'
         cfg.curve_profiles[name] = [list(x) for x in cfg.curve]
         cfg.curve_active = name
         cfg.save()
@@ -1010,9 +1167,9 @@ class CurvePage(QWidget):
         if name == '默认':
             return
         cfg.curve_profiles.pop(name, None)
-        cfg.curve_active = '默认'
-        cfg.save()
-        self._reload_profiles()
+        for scene in cfg.scene_profiles:
+            if scene.get('scheme') == name:
+                scene['scheme'] = ''
         self._profile_switched('默认')
 
     # ---- 挡位 ----
@@ -1045,26 +1202,26 @@ class CurvePage(QWidget):
         lo = int(cur * 0.70) if gear == 0 else self._gear_rpm(gear - 1)
         return int(lo + (cur - lo) * (sub + 1) / 3)
 
-    def _gear_clicked(self, gear: int):
-        rpm = self._gear_rpm(gear)
+    def _apply_manual_rpm(self, gear: int, rpm: int):
         self.ctx['worker'].apply_fixed_rpm(rpm)
         self.ctx['worker'].gear_light_hook(gear)
         self.ctx['cfg'].fixed_rpm = rpm
         self.ctx['cfg'].save()
-        self.slider12.set_level(gear * 3 + 2)        # 挡位卡 → 滑条同步 (预设满档点)
+
+    def _gear_clicked(self, gear: int):
+        self._apply_manual_rpm(gear, self._gear_rpm(gear))
+        self.slider12.set_level(gear * 3 + 2)  # 挡位卡 → 滑条同步 (预设满档点)
 
     def _level_selected(self, k: int):
-        gear, sub = k // 3, k % 3
-        rpm = self._level_rpm(k)          # 单调递增映射 (见 _level_rpm 注释)
-        self.ctx['worker'].apply_fixed_rpm(rpm)
-        self.ctx['worker'].gear_light_hook(gear)
-        self.ctx['cfg'].fixed_rpm = rpm
-        self.ctx['cfg'].save()
-        self.gear_btns[gear].setChecked(True)        # 滑条 → 挡位卡同步 (基础挡位)
+        gear = k // 3
+        self._apply_manual_rpm(gear, self._level_rpm(k))
+        self.gear_btns[gear].setChecked(True)  # 滑条 → 挡位卡同步 (基础挡位)
 
     def _mode_blocked_by(self):
         """本页的模式控件是否被别的控制方式顶掉; 返回 (是否禁用, 原因文案)。"""
         cfg = self.ctx['cfg']
+        if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03':
+            return True, 'BRB03 手动控制与配置读取位于设置 → 设备设置'
         if getattr(cfg, 'button_follow_enabled', False):
             return True, ('已开启「物理按键控制」—— 档位与目标转速改由「按键」页的各档配置决定，'
                           '本页的智能变频 / 手动挡位不再生效。')
@@ -1096,6 +1253,18 @@ class CurvePage(QWidget):
         for b in self.gear_btns:
             b.setEnabled(not on)
         self.slider12.setEnabled(not on)
+        follow = bool(self.ctx['cfg'].button_follow_enabled)
+        if self.slider12.show_selection == follow:
+            self.slider12.show_selection = not follow
+            self.slider12.update()
+            if follow:
+                selected = self.gear_group.checkedButton()
+                if selected is not None:
+                    self.gear_group.setExclusive(False)
+                    selected.setChecked(False)
+                    self.gear_group.setExclusive(True)
+            else:
+                self.gear_btns[self.slider12.level // 3].setChecked(True)
         self.lbl_manual_hint.setVisible(on)
         if on:
             self.lbl_manual_hint.setText(
@@ -1517,6 +1686,32 @@ class ButtonPage(QWidget):
         # 四档转速。只有用户主动改某一档时才写那一档 (见 _commit)。
 
 
+class _SettingsStack(QStackedLayout):
+    """Measure only the current tab vertically, including wrapped labels."""
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        current = self.currentWidget()
+        if current is not None:
+            hint.setHeight(current.sizeHint().height())
+        return hint
+
+    def minimumSize(self):
+        minimum = super().minimumSize()
+        current = self.currentWidget()
+        if current is not None:
+            minimum.setHeight(current.minimumSizeHint().height())
+        return minimum
+
+    def hasHeightForWidth(self):
+        current = self.currentWidget()
+        return current is not None and current.hasHeightForWidth()
+
+    def heightForWidth(self, width):
+        current = self.currentWidget()
+        return current.heightForWidth(width) if current is not None else -1
+
+
 class ControlPage(QWidget):
     _lightFetched = Signal(object, object)
     _fwFetched = Signal(str)
@@ -1589,7 +1784,7 @@ class ControlPage(QWidget):
         dv = QVBoxLayout(dev_card)
         dv.setContentsMargins(16, 12, 16, 12)
         dv.setSpacing(10)
-        self.lbl_dev_name = QLabel('黑鲨风神Pro (BRB02)')
+        self.lbl_dev_name = QLabel('未识别散热器')
         self.lbl_dev_name.setObjectName('RowTitle')
         self.lbl_dev_state = _pill('未连接', '#98a2b3')
         dev_head = QHBoxLayout()
@@ -1636,7 +1831,8 @@ class ControlPage(QWidget):
         sh.setSpacing(4)
         self.seg_group = QButtonGroup(self)
         self.seg_group.setExclusive(True)
-        self.stack = QStackedWidget()
+        tabs = QWidget()
+        self.stack = _SettingsStack(tabs)
         for i, (name, w) in enumerate(self._make_tabs()):
             b = QPushButton(name)
             b.setObjectName('Segment')
@@ -1647,8 +1843,9 @@ class ControlPage(QWidget):
             sh.addWidget(b, 1)
             self.stack.addWidget(w)
         self.seg_group.button(0).setChecked(True)
+        self.stack.currentChanged.connect(self.stack.invalidate)
         v.addWidget(segbar)
-        v.addWidget(self.stack, 1)
+        v.addWidget(tabs, 1)
 
     def _make_tabs(self):
         cfg = self.ctx['cfg']
@@ -1658,11 +1855,17 @@ class ControlPage(QWidget):
         dv.setContentsMargins(0, 0, 0, 0)
         dv.setSpacing(10)
         card1, _, cv1 = _card('设备设置')
+        self.cmb_model = QComboBox()
+        for label, identifier in [('自动识别风神 / 风神Pro', 'auto'), ('黑鲨风神Pro（BRB02）', 'BRB02'), ('黑鲨风神（BRB03）', 'BRB03')]:
+            self.cmb_model.addItem(label, identifier)
+        self.cmb_model.setCurrentIndex(max(0, self.cmb_model.findData(getattr(cfg, 'device_model', 'auto'))))
+        self.cmb_model.currentIndexChanged.connect(self._model_changed)
+        cv1.addWidget(_setting_row('设备型号', '默认自动识别；同时连接多台时可指定机型', '🏷️', self.cmb_model))
         self.cmb_conn = QComboBox()
         self.cmb_conn.addItems(['USB', '蓝牙 BLE'])
         self.cmb_conn.setCurrentIndex(1 if cfg.conn_type == 'ble' else 0)
         self.cmb_conn.currentIndexChanged.connect(self._conn_changed)
-        cv1.addWidget(_setting_row('连接方式', '蓝牙: 点"扫描设备"后 45 秒内长按散热器按键 3-5 秒', '🔌', self.cmb_conn))
+        cv1.addWidget(_setting_row('连接方式', '蓝牙：BRB03 开机自动进入配对模式；换电脑先断开原电脑蓝牙', '🔌', self.cmb_conn))
         b = QPushButton('扫描设备')
         b.setObjectName('Primary')
         b.clicked.connect(lambda: self.ctx['worker'].request_reconnect(cfg.conn_type))
@@ -1674,7 +1877,9 @@ class ControlPage(QWidget):
             '设备信息',
             'BRB02 笔记本散热器 · 固件随设备读写。两路开关为设备端行为, '
             '每次连接成功后自动下发 (0x02/0x03 回读确认)。')
-        iv.addWidget(_setting_row('设备名称', '', '🏷️', QLabel('BRB02 笔记本散热器')))
+        self.lbl_device_hint = iv.itemAt(1).widget()
+        self.lbl_device_identity = QLabel('未识别散热器')
+        iv.addWidget(_setting_row('设备名称', '', '🏷️', self.lbl_device_identity))
         self.tgl_dev_smart = Toggle(cfg.device_smart_startstop)
         self.tgl_dev_smart.toggled = self._dev_smart_toggled
         iv.addWidget(_setting_row(
@@ -1683,9 +1888,10 @@ class ControlPage(QWidget):
         self.tgl_dev_power.toggled = self._dev_power_toggled
         iv.addWidget(_setting_row(
             '通电自启', '散热器接入电源自动开机 (设备端行为)', '🔌', self.tgl_dev_power))
-        self.lbl_fw = QLabel(getattr(self.ctx['worker'], 'firmware_version', '') or '3.0.3')
+        self.lbl_fw = QLabel(getattr(self.ctx['worker'], 'firmware_version', '') or '--')
         self.lbl_fw.setObjectName('StatVal')
         iv.addWidget(_setting_row('固件版本', '', '🧬', self.lbl_fw))
+        self.device_info_card = info_card
         dv.addWidget(info_card)
 
         # 调试面板 (高级)
@@ -1706,7 +1912,13 @@ class ControlPage(QWidget):
         self.lbl_dbg.setWordWrap(True)
         self.lbl_dbg.setTextInteractionFlags(Qt.TextSelectableByMouse)
         dgv.addWidget(self.lbl_dbg)
+        self.raw_debug_card = dbg
         dv.addWidget(dbg)
+        self.brb03_panel = Brb03Page(self.ctx, shared_worker=self.ctx['worker'])
+        if self.ctx.get('simulated'):
+            self.brb03_panel.capture_button.setEnabled(False)
+        self.brb03_panel.hide()
+        dv.addWidget(self.brb03_panel)
         dv.addStretch(1)
 
         # --- 风扇控制 ---
@@ -1779,9 +1991,6 @@ class ControlPage(QWidget):
         self.row_wall = _setting_row('温度墙保护', '过热时无视一切设置强制拉满, 降温 3°C 解除', '🧱', wall_w)
         cv2.addWidget(self.row_wall)
         self._sync_setting_deps()
-        self.tgl_restore = Toggle(cfg.restore_on_start)
-        self.tgl_restore.toggled = self._restore_toggled
-        cv2.addWidget(_setting_row('启动时应用上次转速', '', '⚡', self.tgl_restore))
         self.tgl_gearlight = Toggle(cfg.gear_light)
         self.tgl_gearlight.toggled = self._gearlight_changed
         cv2.addWidget(_setting_row('挡位灯联动', '切挡位时同步灯色 (静音绿/标准蓝/强劲紫/超频橙)', '🎨', self.tgl_gearlight))
@@ -1813,8 +2022,6 @@ class ControlPage(QWidget):
             cap = QLabel(h)
             cap.setObjectName('StatVal')
             grid.addWidget(cap, 0, col)
-        scheme_names = ['(方案不变)'] + list((cfg.curve_profiles or {}).keys())
-        light_pairs = dict(light_opts)
         for row_i, prof in enumerate(cfg.scene_profiles or []):
             lab = QLabel(prof.get('name', f'配置{chr(65 + row_i)}'))
             grid.addWidget(lab, row_i + 1, 0)
@@ -1862,7 +2069,10 @@ class ControlPage(QWidget):
         lv = QVBoxLayout(light)
         lv.setContentsMargins(0, 0, 0, 0)
         lv.setSpacing(10)
-        card4, _, cv4 = _card('灯效设置', '与官方装备箱同款参数: 模式 / 颜色 / 亮度 / 速度')
+        card4, _, cv4 = _card('灯效设置', '灯效模式、颜色、亮度与速度')
+        self.lbl_light_connection = QLabel('连接风神 Pro 后可应用设备灯效。')
+        self.lbl_light_connection.setObjectName('RowDesc')
+        cv4.addWidget(self.lbl_light_connection)
         self.tgl_light_on = Toggle(True)
         self.tgl_light_on.toggled = self._light_switch_changed
         cv4.addWidget(_setting_row('灯光开关', '关闭后灯环熄灭; 挡位灯联动开启时会自动开灯', '🔆', self.tgl_light_on))
@@ -1915,8 +2125,9 @@ class ControlPage(QWidget):
             h.addWidget(lbl)
             row = _setting_row(title, hint, icon, w)
             w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-            s.sliderReleased.connect(self._light_apply)
-            s.valueChanged.connect(self._light_preview)
+            s.setTracking(False)
+            s.sliderMoved.connect(self._light_preview)
+            s.valueChanged.connect(self._light_apply)
             return row, s
 
         self.lbl_swatch = QLabel()
@@ -1937,13 +2148,15 @@ class ControlPage(QWidget):
         for txt, val in [('配色 0 · 彩虹', 0), ('配色 1 · 蓝紫追逐', 1), ('配色 2 · 黄绿', 2),
                          ('配色 3 · 红蓝', 3), ('配色 4 · 橙紫', 4)]:
             self.cmb_color_opt.addItem(txt, val)
-        self.cmb_color_opt.setToolTip('仅"彩色流动"模式的配色选项 (0x12 高 4 位)')
-        opt_row = _setting_row('配色选项', '', '🌈', self.cmb_color_opt)
-        cv4.addWidget(opt_row)
-        b_apply = QPushButton('应用到设备')
-        b_apply.setObjectName('Primary')
-        b_apply.clicked.connect(self._light_apply)
-        cv4.addWidget(b_apply)
+        self.cmb_color_opt.setToolTip('在彩色流动模式下选择配色')
+        self.cmb_color_opt.currentIndexChanged.connect(self._light_apply)
+        cv4.addWidget(_setting_row('配色选项', '彩色流动模式可用', '🌈', self.cmb_color_opt))
+        self.btn_light_apply = QPushButton('应用到设备')
+        self.btn_light_apply.setObjectName('Primary')
+        self.btn_light_apply.clicked.connect(self._light_apply)
+        cv4.addWidget(self.btn_light_apply)
+        self._light_preview()
+        self._sync_light_controls()
         lv.addWidget(card4)
         lv.addStretch(1)
         QTimer.singleShot(400, self._light_refresh_safe)
@@ -1954,11 +2167,30 @@ class ControlPage(QWidget):
         sv.setContentsMargins(0, 0, 0, 0)
         sv.setSpacing(10)
         card3, _, cv3 = _card('系统设置')
+        self.tgl_official = Toggle(getattr(cfg,'close_official_on_start',True))
+        def official_changed(on):
+            cfg.close_official_on_start=bool(on);cfg.save()
+        self.tgl_official.toggled=official_changed
+        cv3.addWidget(_setting_row('启动时关闭官方后台','关闭黑鲨装备箱及BRB02/BRB03后台，释放设备连接；下次启动生效','🛡',self.tgl_official))
         self.cmb_theme = QComboBox()
         self.cmb_theme.addItems(['浅色', '深色'])
         self.cmb_theme.setCurrentIndex(1 if cfg.dark else 0)
         self.cmb_theme.currentIndexChanged.connect(self._theme_changed)
         cv3.addWidget(_setting_row('界面主题', '默认浅色, 可切换深色', '🌓', self.cmb_theme))
+        from .appearance import AppearanceSettings
+        main = self.ctx['main']
+        self.appearance_settings = AppearanceSettings(
+            cfg, lambda: main.apply_theme(cfg.dark),
+            lambda **kwargs: main.apply_wallpaper(**kwargs), lambda: main.apply_surface_opacity())
+        cv3.addWidget(self.appearance_settings)
+        self.tgl_tray_close_notice = Toggle(getattr(cfg, 'tray_close_notice', False))
+        self.tgl_tray_close_notice.toggled = lambda on: self._save_display_option('tray_close_notice', on)
+        cv3.addWidget(_setting_row('关闭窗口时提示', '缩到托盘后提示一次，散热控制继续运行', '🔔',
+                                  self.tgl_tray_close_notice))
+        self.tgl_smooth_temperature = Toggle(getattr(cfg, 'smooth_temperature_display', True))
+        self.tgl_smooth_temperature.toggled = lambda on: self._save_display_option('smooth_temperature_display', on)
+        cv3.addWidget(_setting_row('温度显示平滑', '减小读数跳动，90°C及以上即时显示', '🌡',
+                                  self.tgl_smooth_temperature))
         self.cmb_btn_style = QComboBox()
         self.cmb_btn_style.addItems(['细档', '正常档'])
         self.cmb_btn_style.setCurrentIndex(
@@ -1970,7 +2202,7 @@ class ControlPage(QWidget):
         cv3.addWidget(_setting_row('流畅优先', '关闭切页、仪表追赶等动态效果；设备控制继续运行', '⚡', self.tgl_fast_motion))
         self.tgl_page_motion = Toggle(cfg.page_motion_preview)
         self.tgl_page_motion.toggled = lambda on: self.ctx['main']._set_page_preview(on)
-        cv3.addWidget(_setting_row('丝滑切页（实验）', '页面淡入淡出与轻微位移；流畅优先开启时暂停', '✨', self.tgl_page_motion))
+        cv3.addWidget(_setting_row('丝滑切页（实验）', '新页面立即显示，淡入时可操作。流畅优先开启时暂停。', '✨', self.tgl_page_motion))
         self.lbl_motion_state = QLabel()
         self.lbl_motion_state.setObjectName('RowDesc')
         self.lbl_motion_state.setWordWrap(True)
@@ -1978,16 +2210,29 @@ class ControlPage(QWidget):
         self.sync_motion_preferences()
         self.tgl_hotkey = Toggle(cfg.hotkeys_enabled)
         self.tgl_hotkey.toggled = self._hotkey_toggled
-        cv3.addWidget(_setting_row('全局快捷键', 'Ctrl+Alt+F1 循环挡位 · Ctrl+Alt+F2 智能变频 · Ctrl+Alt+F3 性能浮窗', '⌨️', self.tgl_hotkey))
+        if self.ctx.get('simulated'):
+            self.tgl_hotkey.setEnabled(False)
+        cv3.addWidget(_setting_row('全局快捷键', 'BRB02：Ctrl+Alt+F1 循环挡位 · Ctrl+Alt+F2 智能变频 · Ctrl+Alt+F3 性能浮窗（两机型）', '⌨️', self.tgl_hotkey))
         autostart_on = self._get_autostart()
-        self.tgl_autostart = Toggle(autostart_on)
+        self.tgl_autostart = Toggle(autostart_on is True)
         self.tgl_autostart.toggled = self._autostart_toggled
         cv3.addWidget(_setting_row('开机自启动', '任务计划最高权限开机静默启动 (免 UAC 弹窗, CPU 温度可用)', '🚀', self.tgl_autostart))
+        self.row_autostart_status = QWidget()
+        status_layout = QHBoxLayout(self.row_autostart_status)
+        status_layout.setContentsMargins(0, 0, 0, 0)
+        self.lbl_autostart_status = QLabel()
+        self.lbl_autostart_status.setObjectName('RowDesc')
+        self.lbl_autostart_status.setWordWrap(True)
+        status_layout.addWidget(self.lbl_autostart_status, 1)
+        self.btn_autostart_refresh = QPushButton('重新读取')
+        self.btn_autostart_refresh.clicked.connect(self._refresh_autostart)
+        status_layout.addWidget(self.btn_autostart_refresh)
+        cv3.addWidget(self.row_autostart_status)
         self.tgl_autostart_min = Toggle(getattr(cfg, 'autostart_minimized', False))
         self.tgl_autostart_min.toggled = self._autostart_min_toggled
         self.row_autostart_min = _setting_row('启动后最小化到托盘', '开机自启动时不弹主窗口, 静默驻留后台温控', '🛸', self.tgl_autostart_min)
         cv3.addWidget(self.row_autostart_min)
-        _dim_widget(self.row_autostart_min, not autostart_on, '先开启「开机自启动」')
+        self._sync_autostart_min_dim()
         sv.addWidget(card3)
         sv.addStretch(1)
 
@@ -2043,6 +2288,11 @@ class ControlPage(QWidget):
         return [('设备设置', dev), ('风扇控制', fan), ('灯效', light),
                 ('性能浮窗', ov_tab), ('系统设置', sysw), ('散热器屏幕', hint)]
 
+    def _model_changed(self, *_):
+        self.ctx['cfg'].device_model = self.cmb_model.currentData()
+        self.ctx['cfg'].save()
+        self.ctx['worker'].request_reconnect(self.ctx['cfg'].conn_type)
+
     # ---- 槽 ----
     def sync_smart(self, on):
         self.tgl_curve.blockSignals(True)
@@ -2079,6 +2329,8 @@ class ControlPage(QWidget):
                if follow else '')
         _dim_widget(self.row_curve, follow, why)
         _dim_widget(self.row_tec, follow, why)
+        if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB02':
+            self.lbl_mode2.setText('物理按键跟随' if follow else '智能变频' if cfg.curve_enabled else '手动')
         self._sync_setting_deps()
 
     def _sync_setting_deps(self):
@@ -2161,8 +2413,33 @@ class ControlPage(QWidget):
         motion.reveal_block(lbl, True)
 
     def on_info(self, info: dict):
+        identity = model_info(self.ctx['worker'].device)
+        standard = identity['model'] == 'BRB03'
+        if getattr(self, '_display_model', None) != identity['model']:
+            self.lbl_fw.setText('--')
+            self._light_synced = False
+            self._applied_light_mode = None
+        self._display_model = identity['model']
+        label = identity['device_name'] + (f' ({identity["model"]})' if identity['model'] else '')
+        self.lbl_dev_name.setText(label)
+        self.lbl_device_identity.setText(label)
+        self.lbl_device_hint.setText('黑鲨风神标准版 · 三颗档位指示灯与独立LOGO灯，无屏幕；在左侧打开风扇控制或灯效。' if standard
+                                     else '黑鲨风神Pro · 设备端智能启停与通电自启在连接后下发并回读确认。')
+        self.brb03_panel.setVisible(standard)
+        self.brb03_panel.set_shared_state(standard and self.ctx['main'].is_connected)
+        self.raw_debug_card.setVisible(not standard)
+        for control in (self.tgl_dev_smart, self.tgl_dev_power):
+            control.setEnabled(not standard);control.parentWidget().setVisible(not standard)
+        model_tabs = (1, 2, 5)
+        for index in model_tabs:
+            self.seg_group.button(index).setVisible(not standard)
+            self.seg_group.button(index).setEnabled(not standard)
+        if standard and self.stack.currentIndex() in model_tabs:
+            self.stack.setCurrentIndex(0)
+            self.seg_group.button(0).setChecked(True)
         """连接态 / 配置派生字段 (15s 周期 + 连接变化时立即触发)。实时转速见 on_status。"""
-        self.lbl_mode2.setText('智能变频' if self.ctx['cfg'].curve_enabled else '手动')
+        from brb02.brb03_cooling import mode_text
+        self.lbl_mode2.setText(mode_text(getattr(self.ctx['worker'].device, 'last_cooling', None)) if standard else '智能变频' if self.ctx['cfg'].curve_enabled else '手动')
         conn = self.ctx['main'].is_connected
         self.lbl_dev_state.setText('已连接' if conn else '未连接')
         if not conn:
@@ -2178,11 +2455,12 @@ class ControlPage(QWidget):
                 self.tgl_light_on.blockSignals(False)
         # 灯光开关初始态: 连接建立后用设备真实值刷新一次
         # (构造时设备多半还没连上, 开关停留在默认值)
-        if conn and not getattr(self, '_light_synced', False):
+        if conn and not standard and not getattr(self, '_light_synced', False):
             self._light_synced = True
             QTimer.singleShot(400, self._light_refresh_safe)
         elif not conn:
             self._light_synced = False
+        self._sync_light_controls()
         self._sync_setting_deps()
 
     def on_temps(self, cpu, gpu):
@@ -2355,12 +2633,23 @@ class ControlPage(QWidget):
         except Exception:
             pass
 
+    def sync_scene_curve_choices(self):
+        cfg = self.ctx['cfg']
+        for profile, controls in zip(cfg.scene_profiles, self.scene_edits):
+            combo = controls[3]
+            blocked = combo.blockSignals(True)
+            combo.clear()
+            combo.addItem('(方案不变)', '')
+            for name in cfg.curve_profiles:
+                combo.addItem(name, name)
+            combo.setCurrentIndex(max(0, combo.findData(profile.get('scheme', ''))))
+            combo.blockSignals(blocked)
+
     def _scene_toggled(self, on):
         self.ctx['cfg'].scene_enabled = bool(on)
         self.ctx['cfg'].save()
 
     def _scene_prof_changed(self, i: int, field: str, val):
-        from .logbuf import LOGBUF
         cfg = self.ctx['cfg']
         try:
             profs = cfg.scene_profiles
@@ -2460,10 +2749,6 @@ class ControlPage(QWidget):
         self.ctx['cfg'].temp_wall_temp = float(v)
         self.ctx['cfg'].save()
 
-    def _restore_toggled(self, on):
-        self.ctx['cfg'].restore_on_start = on
-        self.ctx['cfg'].save()
-
     def _gearlight_changed(self, on):
         self.ctx['cfg'].gear_light = on
         self.ctx['cfg'].save()
@@ -2471,26 +2756,47 @@ class ControlPage(QWidget):
             self.ctx['worker'].set_rgb(True)   # 先把灯打开, 联动才可见
 
     def _light_switch_changed(self, on):
-        self.ctx['worker'].set_rgb(on)
-        if on:
-            self._light_apply()
+        if not self._sync_light_controls():
+            return
+        worker = self.ctx['worker']
+        worker.set_rgb(on)
+        mode = getattr(self, '_applied_light_mode', None)
+        if not on or mode is not None:
+            worker.apply_light_mode_effects(mode if on else 0)
 
     # ---- 灯效面板 ----
-    def _light_ui_values(self):
+    def _light_ui_values(self, *, preview=False):
         mode = self._light_modes[max(0, self.cmb_light_mode.currentIndex())][1]
-        cm = protocol.RGB_COLOR_SINGLE if self.cmb_light_cm.currentIndex() == 0 else protocol.RGB_COLOR_MULTI
-        r, g, b = (int(c * 255) for c in colorsys.hsv_to_rgb(self.sld_hue.value() / 360.0, 1, 1))
-        speed = 5000 - self.sld_spd.value() * 40      # 左慢右快: 5000ms .. 1000ms
-        color_opt = (self.cmb_color_opt.currentData()
-                     if getattr(self, 'cmb_color_opt', None) and mode == protocol.RGB_MODE_FLOW
-                     else None)                        # 配色仅彩色流动生效 (其余模式低 4 位原样)
-        return mode, speed, self.sld_bri.value(), cm, (r, g, b), color_opt
+        color_mode = (protocol.RGB_COLOR_SINGLE if self.cmb_light_cm.currentIndex() == 0
+                      else protocol.RGB_COLOR_MULTI)
+
+        def slider_value(slider):
+            return slider.sliderPosition() if preview else slider.value()
+
+        hue = slider_value(self.sld_hue)
+        rgb = tuple(int(value * 255) for value in colorsys.hsv_to_rgb(hue / 360.0, 1, 1))
+        speed = 5000 - slider_value(self.sld_spd) * 40
+        palette = self.cmb_color_opt.currentData() if mode == protocol.RGB_MODE_FLOW else None
+        return mode, speed, slider_value(self.sld_bri), color_mode, rgb, palette
 
     def _light_preview(self, *_):
-        _, speed, _, _, (r, g, b), _co = self._light_ui_values()
-        self.lbl_swatch.setStyleSheet(f'background: rgb({r},{g},{b}); border-radius: 4px;')
-        self.lbl_bri.setText(str(self.sld_bri.value()))
+        _, speed, brightness, _, (red, green, blue), _ = self._light_ui_values(preview=True)
+        self.lbl_swatch.setStyleSheet(f'background: rgb({red},{green},{blue}); border-radius: 4px;')
+        self.lbl_bri.setText(str(brightness))
         self.lbl_spd.setText(f'{speed / 1000:.1f}s')
+
+    def _sync_light_controls(self):
+        connected = getattr(self.ctx.get('main'), 'is_connected', False)
+        ready = bool(connected and model_info(self.ctx['worker'].device)['model'] == 'BRB02')
+        mode = self._light_modes[max(0, self.cmb_light_mode.currentIndex())][1]
+        for control in (self.tgl_light_on, self.cmb_light_mode, self.cmb_light_cm,
+                        self.sld_bri, self.sld_spd, self.btn_light_apply):
+            control.setEnabled(ready)
+        self.cmb_color_opt.setEnabled(ready and mode == protocol.RGB_MODE_FLOW)
+        self.sld_hue.setEnabled(ready and self.cmb_light_cm.currentIndex() == 0)
+        self.cmb_audio_sens.setEnabled(ready and mode == protocol.RGB_MODE_AUDIO)
+        self.lbl_light_connection.setVisible(not ready)
+        return ready
 
     def showEvent(self, ev):
         """页面级重读 (2026-10-21): 官方 29 个 mission 没有任何串联, 靠"页面打开时再查" ——
@@ -2532,10 +2838,13 @@ class ControlPage(QWidget):
 
     def _light_apply(self, *_):
         self._light_preview()
-        mode, *_rest = self._light_ui_values()
-        self.ctx['worker'].set_lighting(*self._light_ui_values())
+        if not self._sync_light_controls():
+            return
+        values = self._light_ui_values()
+        self.ctx['worker'].set_lighting(*values)
+        self._applied_light_mode = values[0]
         try:
-            self.ctx['worker'].apply_light_mode_effects(mode)   # 音频 0x15 / 响应 0x16 联动流
+            self.ctx['worker'].apply_light_mode_effects(values[0])   # 音频 0x15 / 响应 0x16 联动流
         except Exception:
             pass
 
@@ -2546,15 +2855,18 @@ class ControlPage(QWidget):
             self.tgl_light_on.setChecked(bool(sw))
             self.tgl_light_on.blockSignals(False)
         if not eff:
+            self._sync_light_controls()
             return
-        ctrls = [self.cmb_light_mode, self.cmb_light_cm, self.sld_hue, self.sld_bri, self.sld_spd]
+        ctrls = [self.cmb_light_mode, self.cmb_light_cm, self.cmb_color_opt,
+                 self.sld_hue, self.sld_bri, self.sld_spd]
         for c in ctrls:
             c.blockSignals(True)
         try:
             mode_raw = eff['mode']
             # 回读按**槽位** (低 nibble) 匹配: 设备回读的是当前槽位 byte0 =
             # (颜色选项<<4)|槽位(1..8), 高 nibble 是配色选项, 不参与模式判定。
-            idx = {(m & 0x0F): i for i, (_, m) in enumerate(self._light_modes)}.get(mode_raw & 0x0F, 2)
+            known = {(mode & 0x0F): (i, mode) for i, (_, mode) in enumerate(self._light_modes)}
+            idx, self._applied_light_mode = known.get(mode_raw & 0x0F, (2, None))
             self.cmb_light_mode.setCurrentIndex(idx)
             if getattr(self, 'cmb_color_opt', None) is not None:
                 co = self.cmb_color_opt.findData((mode_raw >> 4) & 0x0F)
@@ -2570,6 +2882,7 @@ class ControlPage(QWidget):
             for c in ctrls:
                 c.blockSignals(False)
         self._light_preview()
+        self._sync_light_controls()
 
     def _light_refresh(self):
         sw = self.ctx['worker'].get_rgb_switch()
@@ -2577,6 +2890,7 @@ class ControlPage(QWidget):
         self._apply_light_ui(sw, eff)
 
     def _light_refresh_safe(self, *_):
+        if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03': return
         """异步刷新灯效状态: USB 查询在后台线程执行 (get_rgb_switch + get_lighting 各需 ~0.45s
         且需等 device._lock —— 旧版在 GUI 主线程同步调用导致切入设置页 200ms 时整窗冻结 ~2.0s)。"""
         if getattr(self, '_light_refreshing', False):
@@ -2612,10 +2926,18 @@ class ControlPage(QWidget):
         elif motion.reduced_motion():
             text = '当前：已遵循系统或启动时的减少动态效果设置。'
         elif cfg.page_motion_preview:
-            text = '当前：丝滑切页已开启；绘制繁忙时自动使用轻量切换。'
+            shell = getattr(self.ctx.get('main'), 'centralWidget', lambda: None)()
+            text = ('当前：原版 Lens 使用即时切页，保留实时折射。'
+                    if getattr(shell, 'lens_active', False)
+                    else '当前：新页面立即显示，并带有短暂淡入。')
         else:
             text = '当前：使用轻量切页。'
         self.lbl_motion_state.setText(text)
+
+    def _save_display_option(self, name, enabled):
+        cfg = self.ctx['cfg']
+        setattr(cfg, name, bool(enabled))
+        cfg.save()
 
     def _theme_changed(self, idx):
         self.ctx['cfg'].dark = (idx == 1)
@@ -2638,91 +2960,137 @@ class ControlPage(QWidget):
     def _autostart_exe(self) -> str:
         """要注册的自启动目标: 冻结 exe 直启; 源码模式 = python + main.py。"""
         if getattr(sys, 'frozen', False):
-            return subprocess.list2cmdline([sys.executable])
+            from brb02.runtime import main_executable
+            return subprocess.list2cmdline([main_executable()])
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         return subprocess.list2cmdline([sys.executable, os.path.join(root, 'main.py')])
 
-    def _get_autostart(self, force: bool = False) -> bool:
-        """任务计划 AlpToolbox 存在 (RL HIGHEST, 登录静默提权) 即视为开启。
-
-        旧版写 HKCU Run 的遗留值也算数 (切换时会顺手清理, 避免双启动 + 每次弹 UAC)。"""
+    def _get_autostart(self, force: bool = False) -> bool | None:
+        """Read effective startup state. None means the OS state could not be read."""
+        if self.ctx.get('simulated'):
+            return False
         if not force and hasattr(self, '_autostart_cache'):
-            return bool(self._autostart_cache)
+            return self._autostart_cache
+        legacy = False
         try:
             import winreg
-            winreg.QueryValueEx(winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Run'),
-                'Brb02Toolbox')
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r'Software\Microsoft\Windows\CurrentVersion\Run') as key:
+                command, _kind = winreg.QueryValueEx(key, 'Brb02Toolbox')
+            legacy = isinstance(command, str) and bool(command.strip())
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            legacy = None
+            LOGBUF.write(f'[自启动] 旧启动项查询失败: {error!r}')
+
+        if legacy is True:
             self._autostart_cache = True
             return True
-        except Exception:
-            pass
+
+        from brb02.autostart import decode_task_output, logon_task_enabled, task_missing
         try:
-            r = subprocess.run(f'schtasks /Query /TN "{self._AUTOSTART_TASK}"',
-                               capture_output=True, creationflags=0x08000000)
-            self._autostart_cache = (r.returncode == 0)
-            return self._autostart_cache
-        except Exception as e:
-            LOGBUF.write(f'[自启动] 查询失败: {e!r}')
-            self._autostart_cache = False
-            return False
+            result = subprocess.run(['schtasks', '/Query', '/TN', self._AUTOSTART_TASK, '/XML', '/HRESULT'],
+                                    capture_output=True, creationflags=0x08000000, timeout=8)
+            if result.returncode == 0:
+                enabled = logon_task_enabled(result.stdout)
+            elif task_missing(result.returncode):
+                enabled = False
+            else:
+                detail = decode_task_output(result.stderr or result.stdout).strip()
+                raise RuntimeError(f'HRESULT=0x{result.returncode & 0xffffffff:08X} {detail}')
+            self._autostart_cache = True if enabled else legacy
+        except Exception as error:
+            self._autostart_cache = None
+            LOGBUF.write(f'[自启动] 查询失败: {error!r}')
+        return self._autostart_cache
 
     def _autostart_legacy_run_clear(self):
         try:
             import winreg
-            k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                               r'Software\Microsoft\Windows\CurrentVersion\Run',
-                               0, winreg.KEY_SET_VALUE)
-            try:
-                winreg.DeleteValue(k, 'Brb02Toolbox')
-            except FileNotFoundError:
-                pass
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r'Software\Microsoft\Windows\CurrentVersion\Run',
+                                0, winreg.KEY_SET_VALUE) as key:
+                try:
+                    winreg.DeleteValue(key, 'Brb02Toolbox')
+                except FileNotFoundError:
+                    pass
+            return True
+        except FileNotFoundError:
+            return True
         except Exception as e:
             LOGBUF.write(f'[自启动] 清理旧 Run 键失败: {e!r}')
+            return False
 
-    def _autostart_toggled(self, on):
-        """任务计划 (schtasks, RL HIGHEST): 登录时以管理员身份静默运行, 不弹 UAC。
+    def _autostart_toggled(self, on, *, minimized: bool | None = None) -> bool:
+        if self.ctx.get('simulated'):
+            self._sync_autostart_min_dim()
+            return False
+        from brb02.autostart import decode_task_output, task_missing
 
-        失败必须可看见 —— 走 LOGBUF (无控制台 exe 里 print 是黑洞), 并回滚开关视觉。"""
+        self._autostart_message = ''
         try:
             if on:
-                exe = self._autostart_exe()
-                tray = ' --tray' if getattr(self.ctx['cfg'], 'autostart_minimized', False) else ''
-                # /TR is one argument containing a separately quoted command line.
-                # Let subprocess escape the outer argv; do not quote it twice.
+                if minimized is None:
+                    minimized = self.ctx['cfg'].autostart_minimized
+                target = self._autostart_exe() + (' --tray' if minimized else '')
+                # /TR contains a quoted command line as one subprocess argument.
                 cmd = ['schtasks', '/Create', '/F', '/TN', self._AUTOSTART_TASK,
-                       '/SC', 'ONLOGON', '/RL', 'HIGHEST', '/TR', exe + tray]
+                       '/SC', 'ONLOGON', '/RL', 'HIGHEST', '/TR', target]
             else:
-                cmd = ['schtasks', '/Delete', '/F', '/TN', self._AUTOSTART_TASK]
-            r = subprocess.run(cmd, capture_output=True, creationflags=0x08000000)
-            if r.returncode == 0:
-                self._autostart_cache = bool(on)
-                if on:
-                    self._autostart_legacy_run_clear()
-                LOGBUF.write(f'[自启动] {"已开启 (任务计划: 登录时管理员身份静默运行)" if on else "已关闭"}')
+                legacy_cleared = self._autostart_legacy_run_clear()
+                cmd = ['schtasks', '/Delete', '/F', '/TN', self._AUTOSTART_TASK, '/HRESULT']
+
+            result = subprocess.run(cmd, capture_output=True, creationflags=0x08000000, timeout=10)
+            if on and result.returncode == 0:
+                self._autostart_cache = True
+                self._autostart_legacy_run_clear()
+                LOGBUF.write('[自启动] 已开启 (任务计划: 登录时管理员身份静默运行)')
                 self._sync_autostart_min_dim()
-                return
-            err = (r.stderr or r.stdout or b'').decode('gbk', 'replace').strip() \
-                or f'exit={r.returncode}'
-            LOGBUF.write(f'[自启动] {"开启" if on else "关闭"}失败: {err}')
-            self.tgl_autostart.setChecked(self._get_autostart(force=True))   # 回滚开关视觉
-            self._sync_autostart_min_dim()
-        except Exception as e:
-            LOGBUF.write(f'[自启动] 操作异常: {e!r}')
-            self.tgl_autostart.setChecked(self._get_autostart(force=True))
-            self._sync_autostart_min_dim()
+                return True
+            if not on and legacy_cleared and (result.returncode == 0 or task_missing(result.returncode)):
+                self._autostart_cache = False
+                LOGBUF.write('[自启动] 已关闭（任务计划及旧启动入口均未启用）')
+                self._sync_autostart_min_dim()
+                return True
+
+            detail = decode_task_output(result.stderr or result.stdout).strip()
+            LOGBUF.write(f'[自启动] 更新失败: {detail or f"exit={result.returncode}"}')
+        except Exception as error:
+            LOGBUF.write(f'[自启动] 操作异常: {error!r}')
+
+        self._get_autostart(force=True)
+        self._autostart_message = '自启动设置更新失败，详情见运行日志。'
+        self._sync_autostart_min_dim()
+        return False
 
     def _autostart_min_toggled(self, on):
-        """「启动后最小化到托盘」: 仅当任务已注册时同步重注册任务命令 (加/去 --tray)。"""
         cfg = self.ctx['cfg']
-        cfg.autostart_minimized = on
-        cfg.save()
-        if self._get_autostart():
-            self._autostart_toggled(True)   # 任务在: 重注册以带上/去掉 --tray
+        if self._get_autostart() is True and self._autostart_toggled(True, minimized=on):
+            cfg.autostart_minimized = bool(on)
+            cfg.save()
+        else:
+            self.tgl_autostart_min.setChecked(cfg.autostart_minimized)
+
+    def _refresh_autostart(self):
+        self._autostart_message = ''
+        self._get_autostart(force=True)
+        self._sync_autostart_min_dim()
 
     def _sync_autostart_min_dim(self):
-        """最小化开关的可用性跟随任务计划实际状态。"""
-        _dim_widget(self.row_autostart_min, not self._get_autostart(), '先开启「开机自启动」')
+        state = self._get_autostart()
+        if state is not None:
+            self.tgl_autostart.setChecked(state)
+        simulated = self.ctx.get('simulated', False)
+        self.tgl_autostart.setEnabled(state is not None and not simulated)
+        message = '开发者模式不操作系统启动项。' if simulated else getattr(self, '_autostart_message', '')
+        if state is None:
+            message = '暂时无法读取开机自启动状态，请重新读取。'
+        self.lbl_autostart_status.setText(message)
+        self.btn_autostart_refresh.setVisible(state is None)
+        self.row_autostart_status.setVisible(bool(message))
+        tip = '先读取自启动状态' if state is None else '先开启「开机自启动」'
+        _dim_widget(self.row_autostart_min, state is not True, tip)
 
     # ---- 性能浮窗 (0.2.1, 对齐 NVIDIA 统计数据浮层) ----
     def _build_overlay_tab(self, cfg):
@@ -2806,6 +3174,8 @@ class ControlPage(QWidget):
             '把当时的窗口状态 + 全屏截图写成一份证据。真独占全屏会记录为 '
             '「游戏 band=1 但截不到浮窗」',
             '📷', btn_probe))
+        if self.ctx.get('simulated'):
+            card_fps.setEnabled(False)
         ov_lay.addWidget(card_fps)
 
         # 卡片 1: 浮窗总控 + 拖动解锁 + 样式预设 + 全屏独占边界说明
@@ -2900,6 +3270,10 @@ class ControlPage(QWidget):
         ov_note.setObjectName('CardHint')
         ov_note.setWordWrap(True)
         c_main.addWidget(ov_note)
+        if self.ctx.get('simulated'):
+            for control in (self.tgl_overlay, self.tgl_ov_drag, self.btn_ov_game_processes,
+                            self.btn_fps_game_processes, self.tgl_ov_game_only, self.tgl_fps_game_only):
+                control.setEnabled(False)
         ov_lay.addWidget(card_main)
 
         # 卡片 2: 浮窗信息设置 (严格对齐 N 卡截图 7 项)
@@ -3475,6 +3849,8 @@ class ControlPage(QWidget):
         return f'{names[0]}, {names[1]} 等 {len(names)} 个程序'
 
     def _choose_overlay_processes(self, kind: str):
+        if self.ctx.get('simulated'):
+            return
         import ctypes
         import os
         import subprocess
@@ -3522,8 +3898,9 @@ class ControlPage(QWidget):
             listing.addItem(item)
         layout.addWidget(listing)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
+        fader = motion.dialog_fade(dlg)
+        buttons.accepted.connect(lambda: fader.close(QDialog.Accepted))
+        buttons.rejected.connect(lambda: fader.close(QDialog.Rejected))
         layout.addWidget(buttons)
         if dlg.exec() != QDialog.Accepted:
             return
@@ -3783,7 +4160,41 @@ class DevicePage(QWidget):
         row.addLayout(col, 1)
         cv.addLayout(row)
         v.addWidget(card)
+        experimental, _, ev = _card(None)
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        row.addWidget(_icon_box('❄'), 0, Qt.AlignVCenter)
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        from brb02.brb03_protocol import DISPLAY_NAME
+        name = QLabel(f'{DISPLAY_NAME} (BRB03)')
+        name.setObjectName('RowTitle')
+        name_row.addWidget(name)
+        name_row.addWidget(_pill('标准版', '#2f6df6'))
+        name_row.addWidget(_pill('USB / 蓝牙 BLE', '#10b981'))
+        name_row.addStretch(1)
+        col.addLayout(name_row)
+        description = QLabel('风神 Pro 的标准版 · 无小屏幕 · 无扩展坞\n'
+                             '工具箱适配进度：USB / 蓝牙实验适配；已对照补充抓包，本工具箱尚待真机验证。')
+        description.setObjectName('RowDesc')
+        description.setWordWrap(True)
+        col.addWidget(description)
+        row.addLayout(col, 1)
+        ev.addLayout(row)
+        hint = QLabel('与风神 Pro 共用首页连接与设置入口，默认自动识别 USB / 蓝牙机型。')
+        hint.setObjectName('RowDesc')
+        hint.setWordWrap(True)
+        ev.addWidget(hint)
+        v.addWidget(experimental)
         v.addStretch(1)
+
+    def shutdown(self):
+        pass
+
+    def is_busy(self):
+        return False
 
 
 # ================= 关于页 =================
@@ -3799,10 +4210,16 @@ class AboutPage(QWidget):
          'CPU 温度需要管理员权限 + PawnIO 驱动 (setup 版安装时已自动装好)。'
          'v0.1.16 起若驱动缺失, 页面顶部会显示橙色提示条, 点一下即可安装, '
          '装完重新打开工具箱生效 (无需重启电脑)。'
-         'GPU 温度不依赖驱动, 始终可用。'),
-        ('找不到散热器 / 连不上?',
-         '优先插 USB 线; 无线使用请长按设备按键 3-5 秒进入蓝牙配对模式, 两个通道会自动切换。'
-         '官方装备箱运行时会独占设备, 请先完全退出官方软件。'),
+         'GPU 温度由显卡传感器或驱动提供，缺少有效读数时显示为 —。'),
+        ('找不到散热器 / 连不上？',
+         '先退出黑鲨装备箱。优先使用支持数据传输的 USB 线，有线与无线同时连接时优先 USB。'
+         '蓝牙扫描不到时，先在 Windows「蓝牙和设备」中移除这台散热器的旧配对，再回工具箱点击连接。'),
+        ('风神 Pro（BRB02）怎样重新连接蓝牙？',
+         'BRB02 在可连接状态下一般会持续广播。退出官方软件并移除旧配对后，在工具箱选择蓝牙并重新扫描。'
+         '如提示记忆地址与机型不符，重新扫描识别风神 Pro。'),
+        ('风神（BRB03）开机后什么时候扫描蓝牙？',
+         'BRB03 的新连接广播在刚通电或重启后出现。重新通电或重启散热器，看到灯效闪烁后立即在工具箱扫描。'
+         '换电脑前先断开原电脑的蓝牙连接。如需清除散热器的配对记录，可按说明书长按按键 7 秒。'),
         ('图片上传按钮是灰的?',
          '图片上传仅支持 USB 连接 (蓝牙通道已禁用图传), 且需要先连接设备并选择图片。'),
         ('升级会丢失配置吗?',
@@ -3846,10 +4263,13 @@ class AboutPage(QWidget):
         name = QLabel('Alp 工具箱')
         name.setStyleSheet('font-size:22px; font-weight:800; background:transparent;')
         hcol.addWidget(name)
-        desc = QLabel('BRB02 压风式散热器第三方控制工具 · USB / 蓝牙 BLE 双通道 · 协议全部实机逆向验证')
+        desc = QLabel('风神 Pro（BRB02）与风神（BRB03） · USB / 蓝牙 BLE')
         desc.setWordWrap(True)
         desc.setObjectName('CardHint')
         hcol.addWidget(desc)
+        build_label = QLabel(BUILD_LABEL)
+        build_label.setObjectName('CardHint')
+        hcol.addWidget(build_label)
         head.addLayout(hcol, 1)
         cv.addLayout(head)
 
@@ -3859,12 +4279,16 @@ class AboutPage(QWidget):
         self.pill_latest = _pill('最新 —', self._PILL_NEUTRAL)
         chips.addWidget(self.pill_latest)
         chips.addStretch(1)
-        chips.addWidget(QLabel('更新通道'))
+        cv.addLayout(chips)
+
+        channel = QHBoxLayout()
+        channel.addWidget(QLabel('更新通道'))
         self.cmb_channel = QComboBox()
         self.cmb_channel.addItems(['正式版', '预发布'])
         self.cmb_channel.currentIndexChanged.connect(self._on_channel_changed)
-        chips.addWidget(self.cmb_channel)
-        cv.addLayout(chips)
+        channel.addWidget(self.cmb_channel)
+        channel.addStretch(1)
+        cv.addLayout(channel)
 
         btns = QHBoxLayout()
         btns.setSpacing(8)
@@ -3875,6 +4299,9 @@ class AboutPage(QWidget):
         self.b_check.clicked.connect(self._check_update)
         self.b_open = QPushButton('打开发布页')
         self.b_open.clicked.connect(self._open_releases)
+        if ctx.get('simulated'):
+            for control in (self.b_check, self.b_open, self.cmb_channel):
+                control.setEnabled(False)
         btns.addWidget(self.b_install)
         btns.addWidget(self.b_check)
         btns.addWidget(self.b_open)
@@ -3897,7 +4324,7 @@ class AboutPage(QWidget):
         links, _, lv2 = _card('项目链接')
         self._add_link_row(
             lv2, '🚀', '开源仓库',
-            f'<a href="{_uc.REPO_URL}">github.com/{_uc.REPO_OWNER}/{_uc.REPO_NAME}</a>')
+            _uc.REPO_URL)
         self._add_copy_row(lv2, '💬', 'QQ 交流群', '1071985211', '点击复制群号')
         self._add_copy_row(lv2, '👤', '作者', '苏晓沉 (StarSinking)', '点击复制')
         links_hint = QLabel('新版本发布与问题反馈都在 GitHub; 本页底部可复制运行日志 / 导出诊断包。')
@@ -3906,6 +4333,56 @@ class AboutPage(QWidget):
         lv2.addWidget(links_hint)
         row1.addWidget(links, 2)
         v.addLayout(row1)
+
+        # --- 运行架构与后台进程 (Beta v7 低内存三角色架构) ---
+        proc_card, _, pv = _card(
+            '运行架构与后台进程',
+            '任务管理器显示三个英文角色名 · 浮窗关闭时，关窗释放控制面板内存',
+        )
+        self._runtime_role_labels = {}
+        role_specs = (
+            ('engine', 'Alp Cooler Engine', '散热器主引擎 · 独占 USB/BLE 会话、风扇曲线、灯效与原生托盘'),
+            ('sensor', 'Alp Sensor Monitor', '独立硬件遥测 · 隔离 LHM/.NET CLR 与独显休眠保护'),
+            ('panel', 'Alp Control Panel', '按需图形控制面板 · 使用浮窗时关窗会保留面板进程'),
+        )
+        for role_key, role_title, role_desc in role_specs:
+            rrow = QHBoxLayout()
+            rrow.setSpacing(10)
+            left = QVBoxLayout()
+            left.setSpacing(2)
+            t_lbl = QLabel(role_title)
+            t_lbl.setStyleSheet('font-size:13px; font-weight:700; background:transparent;')
+            d_lbl = QLabel(role_desc)
+            d_lbl.setObjectName('CardHint')
+            d_lbl.setWordWrap(True)
+            left.addWidget(t_lbl)
+            left.addWidget(d_lbl)
+            rrow.addLayout(left, 1)
+            stat_lbl = _pill('单进程兼容', self._PILL_NEUTRAL)
+            rrow.addWidget(stat_lbl)
+            self._runtime_role_labels[role_key] = stat_lbl
+            pv.addLayout(rrow)
+
+        gpu_row = QHBoxLayout()
+        gpu_row.setSpacing(10)
+        gpu_row.addWidget(QLabel('独显休眠保护 (dGPU Sleep Guard)'))
+        self.cmb_gpu_guard = QComboBox()
+        self.cmb_gpu_guard.addItem('自动休眠保护（推荐）', 'auto')
+        self.cmb_gpu_guard.addItem('始终读取独显温度', 'always')
+        self.cmb_gpu_guard.addItem('不读取独显（曲线自动回退 CPU）', 'never')
+        self._syncing_gpu_guard = False
+        cfg_obj = ctx.get('cfg')
+        cur_mode = str(getattr(cfg_obj, 'gpu_read_mode', 'auto') or 'auto')
+        idx = max(0, self.cmb_gpu_guard.findData(cur_mode))
+        self.cmb_gpu_guard.setCurrentIndex(idx)
+        self.cmb_gpu_guard.currentIndexChanged.connect(self._on_gpu_guard_changed)
+        gpu_row.addWidget(self.cmb_gpu_guard)
+        self.lbl_gpu_guard_state = QLabel('策略就绪')
+        self.lbl_gpu_guard_state.setObjectName('CardHint')
+        gpu_row.addWidget(self.lbl_gpu_guard_state)
+        gpu_row.addStretch(1)
+        pv.addLayout(gpu_row)
+        v.addWidget(proc_card)
 
         # --- 常见问题 ---
         faq, _, fv = _card('常见问题解答')
@@ -3934,6 +4411,9 @@ class AboutPage(QWidget):
         b_copy.clicked.connect(self._copy_log)
         b_diag = QPushButton('导出诊断包')
         b_diag.clicked.connect(self._export_diag)
+        if ctx.get('simulated'):
+            b_diag.setEnabled(False)
+            b_diag.setToolTip('模拟记录可通过「复制全部」复制。')
         b_clear = QPushButton('清空')
         b_clear.clicked.connect(self._clear_log)
         brow.addWidget(b_copy)
@@ -3956,6 +4436,60 @@ class AboutPage(QWidget):
         self._downloader.progress.connect(self._on_dl_progress)
         self._downloader.done.connect(self._on_dl_done)
         self._downloader.fail.connect(self._on_dl_fail)
+
+        worker_obj = ctx.get('worker')
+        if worker_obj is not None and getattr(worker_obj, 'runtime_status', None):
+            self.update_runtime_status(worker_obj.runtime_status)
+
+    def _on_gpu_guard_changed(self):
+        if getattr(self, '_syncing_gpu_guard', False):
+            return
+        mode = self.cmb_gpu_guard.currentData() or 'auto'
+        worker = self.ctx.get('worker')
+        cfg = self.ctx.get('cfg')
+        if cfg is not None:
+            cfg.gpu_read_mode = mode
+            if hasattr(cfg, '_normalize'):
+                cfg._normalize()
+            if hasattr(cfg, 'save'):
+                cfg.save()
+        if worker is not None and hasattr(worker, 'set_gpu_read_mode'):
+            worker.set_gpu_read_mode(mode)
+
+    def update_runtime_status(self, status: dict):
+        if not isinstance(status, dict):
+            return
+        metrics = status.get('process_metrics') or {}
+        state_map = {
+            'active': '活跃读取中',
+            'not_polled': '已跳过独显轮询（保护休眠）',
+            'unavailable': '未检测到独显',
+        }
+        for key in ('engine', 'sensor', 'panel'):
+            lbl = self._runtime_role_labels.get(key)
+            if lbl is None:
+                continue
+            info = metrics.get(key) or {}
+            pid = info.get('pid') or status.get(f'{key}_pid') or 0
+            mem = info.get('mem') or {}
+            if pid:
+                mem_text = f' · WS {mem["working_mb"]:.1f} MB' if 'working_mb' in mem else ''
+                extra = ''
+                if key == 'sensor' and status.get('sensor_interval_ms'):
+                    extra = f' · {status["sensor_interval_ms"] / 1000:.0f}s'
+                self._set_pill(lbl, f'PID {pid}{mem_text}{extra}', self._PILL_NEW)
+            else:
+                self._set_pill(lbl, '未启动', self._PILL_NEUTRAL)
+        mode = str(status.get('gpu_read_mode', 'auto') or 'auto')
+        idx = self.cmb_gpu_guard.findData(mode)
+        if idx >= 0 and self.cmb_gpu_guard.currentIndex() != idx:
+            self._syncing_gpu_guard = True
+            try:
+                self.cmb_gpu_guard.setCurrentIndex(idx)
+            finally:
+                self._syncing_gpu_guard = False
+        g_state = str(status.get('gpu_read_state', 'active') or 'active')
+        self.lbl_gpu_guard_state.setText(state_map.get(g_state, g_state))
 
     # ---- 外观 ----
     def _app_icon_pixmap(self) -> QPixmap:
@@ -3983,13 +4517,14 @@ class AboutPage(QWidget):
             f'{int(color[5:7],16)},{bg_alpha}); border-radius:11px; padding:3px 12px;')
 
     @staticmethod
-    def _add_link_row(lay, icon: str, title: str, value_html: str):
+    def _add_link_row(lay, icon: str, title: str, url: str):
         row = QHBoxLayout()
         cap = QLabel(f'{icon}  {title}')
         row.addWidget(cap)
         row.addStretch(1)
-        val = QLabel(value_html)
+        val = QLabel(f'<a href="{url}">打开 GitHub</a>')
         val.setOpenExternalLinks(True)
+        val.setToolTip(url)
         row.addWidget(val)
         lay.addLayout(row)
 
@@ -4141,6 +4676,12 @@ class AboutPage(QWidget):
             from brb02.diagnostics import export_diagnostics
             extra = {}
             main = self.ctx.get('main')
+            control = (getattr(main, 'pages', None) or {}).get('control')
+            if control is not None:
+                extra['autostart'] = {
+                    'enabled': getattr(control, '_autostart_cache', None),
+                    'minimizedPreference': self.ctx['cfg'].autostart_minimized,
+                }
             ov = getattr(main, 'overlay', None) or self.ctx.get('overlay')
             if ov is not None:
                 mon = getattr(ov, 'fps_monitor', None)
@@ -4174,8 +4715,12 @@ class AboutPage(QWidget):
                     }
                 except Exception as e:
                     extra['overlay'] = {'error': repr(e)}
-            out = export_diagnostics(self.ctx['cfg'], self.ctx['worker'],
-                                     LOGBUF.text(), path, extra=extra)
+            worker_obj = self.ctx['worker']
+            if hasattr(worker_obj, 'export_diagnostics') and getattr(worker_obj, '_send_fn', None) is not None:
+                out = worker_obj.export_diagnostics(path, extra=extra)
+            else:
+                out = export_diagnostics(self.ctx['cfg'], worker_obj,
+                                         LOGBUF.text(), path, extra=extra)
             LOGBUF.write(f'[诊断] 已导出: {out}')
         except Exception as e:
             LOGBUF.write(f'[诊断] 导出失败: {e!r}')
@@ -4183,6 +4728,9 @@ class AboutPage(QWidget):
     def _clear_log(self):
         from brb02.logbuf import LOGBUF as _LB
         _LB.clear()
+        worker_obj = self.ctx.get('worker')
+        if worker_obj is not None and hasattr(worker_obj, 'clear_engine_logs'):
+            worker_obj.clear_engine_logs()
 
 
 # ================= 屏幕图片页 =================
@@ -4388,7 +4936,7 @@ class ScreenPage(QWidget):
 
         # --- 官方历史图片 (0.1.9): 读官方软件的画布缓存, 零转换直传 ---
         self.hist_list = None
-        hist_bins = self._scan_history_bins()
+        hist_bins = [] if ctx.get('simulated') else self._scan_history_bins()
         if hist_bins:
             card2, _, hv2 = _card(
                 '历史图片',
@@ -4502,7 +5050,8 @@ class ScreenPage(QWidget):
 
         ⚠️ Format_RGB16 是小端解读 —— 必须先 byteswap, 否则每像素通道错乱 (花屏)。"""
         try:
-            data = open(path, 'rb').read()
+            with open(path, 'rb') as stream:
+                data = stream.read()
         except Exception:
             return QImage()
         if len(data) != SCREEN_W * SCREEN_H * 2:
@@ -4581,7 +5130,8 @@ class ScreenPage(QWidget):
         """按钮态统一计算: 上传按钮要求 已连接 + USB 通道 + 已选图有效 + 非上传中
         (自动上屏执行/排队时也算忙, 防忙态击穿)。"""
         w = self.ctx['worker']
-        usb_ok = bool(getattr(w.device, 'connected', False)) \
+        has_screen = getattr(w.device, 'model_id', '') != 'BRB03'
+        usb_ok = has_screen and bool(getattr(w.device, 'connected', False)) \
             and getattr(w.device, 'conn_type', 'usb') == 'usb'
         screen_busy = bool(getattr(w, 'screen_active', False))
         self.btn_up.setEnabled(usb_ok and self._path is not None and self._img_valid

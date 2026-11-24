@@ -33,4 +33,6 @@ BRB02_protocol_for_FanControl.md
 !tools/build_release.py
 !tools/qt_bundle_guard.py
 !tools/check_packaged_qt.py
+!tools/build_v8_release.py
+!tools/check_syntax.py
 !tools/test_about_page.py
