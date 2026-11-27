@@ -6,13 +6,13 @@
 
 本项目由作者 (苏晓沉) 与 AI 结对开发: 作者负责需求定义、硬件实验 (抓包、真机验证、
 功耗实测) 与产品决策; AI 负责代码实现、抓包分析与文档整理。所有协议结论均以
-USBPcap 抓包 + 真机实测双重验证, 详见 [PROTOCOL.md](../PROTOCOL.md)。
+USBPcap 抓包 + 真机实测双重验证, 详见 [PROTOCOL.md](protocol/PROTOCOL.md)。
 
 ## 2026-10-02 — 协议逆向与第一版
 
 - USBPcap 抓官方"装备箱"流量, 破解帧格式 `[A5][LEN][CMD][params][CK]` 与全部温控命令
   (0x24 固定转速 / 4 锚点曲线、0x25 状态、0x26 曲线槽位), 出厂曲线实测标定
-- RGB 灯效 0x10–0x15 全量破解 (7 种模式 + 参数字段), 独立成 [LIGHTING.md](../LIGHTING.md)
+- RGB 灯效 0x10–0x15 全量破解 (7 种模式 + 参数字段), 独立成 [LIGHTING.md](protocol/LIGHTING.md)
 - 转速物理上限实测 ~4700 RPM (固件钳 100% PWM); 功耗计实测四档功耗曲线 (1.5W→10.6W)
 - USB (libusb) / 蓝牙 BLE (bleak) 双通道 + 自动切换; PyInstaller 打包
 

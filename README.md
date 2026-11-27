@@ -11,7 +11,7 @@ Alp 是黑鲨风神 Pro（BRB02）和黑鲨风神（BRB03）的第三方 Windows
 | **黑鲨风神 Pro（BRB02）** | **v0.2.1 正式版**，2026-11-06 发布。[下载安装包](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.1/Alp-toolbox-setup-v0.2.1-release.exe) | 固定转速、智能变频、物理按键跟随、RGB 灯效、USB 屏幕图传 |
 | **黑鲨风神（BRB03）** | **0.2.2 Beta 系列测试中**，安装包由测试渠道分发 | 低噪、平衡、强效固定档，智享四点曲线，机身灯带、标志灯和档位灯。设备无屏幕 |
 
-正式版适用于 Windows 10 / 11。下载安装包后双击运行，可在「关于」页检查更新。公开发布和安装包校验值见 [GitHub Releases](https://github.com/starsinking07/alp-toolbox/releases) · [v0.2.1 发布说明](RELEASE-NOTES-v0.2.1.md) · [v0.2.1 SHA256](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.1/SHA256SUMS-v0.2.1.txt)。
+正式版适用于 Windows 10 / 11。下载安装包后双击运行，可在「关于」页检查更新。公开发布和安装包校验值见 [GitHub Releases](https://github.com/starsinking07/alp-toolbox/releases) · [v0.2.1 发布说明](docs/releases/RELEASE-NOTES-v0.2.1.md) · [v0.2.1 SHA256](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.1/SHA256SUMS-v0.2.1.txt)。
 
 ## 界面预览
 
@@ -37,7 +37,7 @@ Alp 是黑鲨风神 Pro（BRB02）和黑鲨风神（BRB03）的第三方 Windows
 - **后台与界面** 分为散热器控制、传感器与按需打开的控制面板。开机托盘注册失败时会自动重试。BRB03 连接后再打开面板时会补齐读回，遭拒的调速请求会解除界面忙碌。
 - **开发者模拟** 可在无设备环境查看两种机型。本地源码运行示例见下文。
 
-[Beta v8 说明](RELEASE-NOTES-v0.2.2-beta-v8.md) · [BRB03 已整理的协议证据](docs/protocol/brb03-20261109/README.md)
+[Beta v8 说明](docs/releases/RELEASE-NOTES-v0.2.2-beta-v8.md) · [BRB03 已整理的协议证据](docs/protocol/brb03-20261109/README.md)
 
 ## 连接与故障排查
 
@@ -59,7 +59,10 @@ py -3.14 -B alp_main_entry.py --simulate --model BRB03 --channel usb
 
 有散热器时，运行 `py -3.14 -B alp_main_entry.py` 进入真实设备模式。传感器读取使用 LibreHardwareMonitor 和相应驱动。检出 `v0.2.1` 可查看稳定版的对应源码。
 
-[BRB02 通信协议](PROTOCOL.md) · [灯效协议](LIGHTING.md) · [开发历程](docs/DEVLOG.md)
+## 仓库导航
+
+- [程序源码](brb02/) · [安装器](installer/) · [构建工具](tools/) · [测试](tests/)
+- [发布档案与校验值](docs/releases/) · [BRB02 通信协议](docs/protocol/PROTOCOL.md) · [灯效协议](docs/protocol/LIGHTING.md) · [开发历程](docs/DEVLOG.md)
 
 ## 关于项目
 
