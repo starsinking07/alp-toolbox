@@ -1,4 +1,5 @@
 """BRB03 controls with device readback and explicit user changes."""
+import time
 from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QCheckBox,QSpinBox,QComboBox,QColorDialog,QSlider,QDialog
 from PySide6.QtGui import QColor
 from PySide6.QtCore import QSignalBlocker, Qt
@@ -10,6 +11,7 @@ from brb02.device_models import GEAR_NAMES,gear_state
 from brb02.brb03_protocol import DECORATIVE_MODES, MAX_RPM, MIN_RPM
 from brb02.brb03_cooling import CURVE_TEMPERATURE_SOURCES, estimate_rpm, recognized
 from brb02.logbuf import LOGBUF
+from brb02.runtime.dgpu_guard import GPU_STATE_NOT_POLLED
 
 # Display order follows the official panel. The IDs are the device's 1-based presets.
 RGB_PRESETS = (
@@ -25,6 +27,8 @@ class Brb03Controls(QWidget):
     def __init__(self,worker,parent=None,integrated=False):
         super().__init__(parent);self.integrated=integrated;self.worker=worker;self.connected=False;self.busy=False;self.loaded=False;self._observed_cooling=None;self._cooling_known=False;self._curve_loaded=False
         self._fixed_preset_gear = None
+        self._usb_high_gear_ts = 0.0
+        self._usb_high_gear_pending = False
         box=QVBoxLayout(self);box.setContentsMargins(0,0,0,8);box.setSpacing(10)
         title=QLabel('设备控制');title.setObjectName('RowTitle');box.addWidget(title)
         hint=QLabel('连接后自动读取当前配置；点击应用后写入，并自动核对设备回读。' if integrated else '先读取当前配置，再启用本次连接的控制；每次写入后自动回读。');hint.setWordWrap(True);box.addWidget(hint)
@@ -78,6 +82,16 @@ class Brb03Controls(QWidget):
                     self.preset.addItem(name, preset_id)
                 self.preset.currentIndexChanged.connect(self.read_rgb_preset)
                 row.addWidget(self.preset)
+                self.audio_sens = QComboBox()
+                self.audio_sens.setAccessibleName('律动灵敏度')
+                self.audio_sens.setToolTip('仅在预设为「律动」时生效，用于调节声音升档阈值')
+                for label, level_key in (('灵敏度: 高', 'high'), ('灵敏度: 中', 'medium'), ('灵敏度: 低', 'low')):
+                    self.audio_sens.addItem(label, level_key)
+                current_sens = str(getattr(getattr(worker, 'config', None), 'audio_sens', 'medium') or 'medium').lower()
+                sens_idx = self.audio_sens.findData(current_sens)
+                self.audio_sens.setCurrentIndex(sens_idx if sens_idx >= 0 else 1)
+                self.audio_sens.currentIndexChanged.connect(self._audio_sens_changed)
+                row.addWidget(self.audio_sens)
             if key=='decorative':
                 self.logo_group=QComboBox();self.logo_group.addItem('随电脑温度变色',0);self.logo_group.addItem('随风扇档位变色',2);self.logo_group.setCurrentIndex(1)
                 self.logo_slot=QComboBox()
@@ -187,7 +201,7 @@ class Brb03Controls(QWidget):
         self.curve_actions.addWidget(self.fan_actions)
         box.addWidget(self.fan_section)
         self.light_section,_,lights=make_card('RGB、LOGO 与档位指示灯');lights.setAlignment(Qt.AlignTop)
-        light_hint=QLabel('总开关点击即写入并回读。灯效预设、标志灯和档位灯分别编辑，点击应用后写入。三颗指示灯随档位点亮。低噪亮一颗，平衡亮两颗，强效亮三颗，智享三颗彩色循环。');light_hint.setWordWrap(True);lights.addWidget(light_hint)
+        light_hint=QLabel('总开关点击即写入并回读。灯效预设、标志灯和档位灯分别编辑，点击应用后写入。三颗指示灯随档位点亮（低噪 1 颗 / 平衡 2 颗 / 强效 3 颗 / 智享三灯彩色循环）；切换至「响应（0x16）」或「律动（0x15）」并开启总开关后，后台自动推送按键/系统音频电平流（律动灵敏度可在上方下拉框实时调整）。');light_hint.setWordWrap(True);lights.addWidget(light_hint)
         box.removeItem(self.rgb_switch_row)
         self.rgb_switch_row.setParent(None)
         lights.addLayout(self.rgb_switch_row)
@@ -304,7 +318,20 @@ class Brb03Controls(QWidget):
     def _enabled(self,on):
         self.worker.set_brb03_controls(on);self.sync()
 
+    def _audio_sens_changed(self, _index: int):
+        if not hasattr(self, 'audio_sens'):
+            return
+        val = str(self.audio_sens.currentData() or 'medium')
+        cfg = getattr(self.worker, 'config', None)
+        if cfg is not None:
+            cfg.audio_sens = val
+            if hasattr(cfg, 'save'):
+                cfg.save()
+        if hasattr(self.worker, 'set_audio_sensitivity'):
+            self.worker.set_audio_sensitivity(val)
+
     def read_rgb_preset(self,*_):
+        self.sync()
         if self.connected and self.loaded and not self.busy:self.submit('read_rgb_preset',preset=self.preset.currentData())
 
     def _reset_fan_drafts(self):
@@ -410,11 +437,23 @@ class Brb03Controls(QWidget):
                 self.load_fixed_preset(level, rpm)
             self.refresh_graph()
             self.sync()
+        if self._usb_high_gear_pending and not self.busy:
+            elapsed = time.monotonic() - self._usb_high_gear_ts
+            conn = str(getattr(self.worker.device, 'conn_type', '') or '').lower()
+            if elapsed <= 8.0 and conn == 'usb' and level == 1:
+                self._usb_high_gear_pending = False
+                notice = '检测到 USB 切入强效/智享后自动回落低噪档，通常为电脑 USB 口供电不足；高档位请改接独立供电或使用蓝牙。'
+                self._usb_power_drop_notice = notice
+                self.fan_status.setText(notice)
+            elif elapsed > 8.0 or level in (3, 4):
+                self._usb_high_gear_pending = False
         led_text = '三灯彩色循环' if state['rainbow'] else f"亮{state['led_count']}颗"
         description = f"当前机身档位：{state['name']} · {led_text}"
         if state['level'] is not None and mode in ('fixed', 'curve'):
             description += ' · 设备回读：' + (f'固定转速 {rpm} RPM' if mode == 'fixed' else '温控曲线')
-            if not matching:
+            if level == 4 and mode == 'fixed':
+                description += '（物理按键切入智享默认走固定高速档；点「应用智享曲线」可恢复曲线控速）'
+            elif not matching:
                 description += '。档位与回读类型不一致；请选择要编辑的档位，读取预设。'
         self.gear_state_label.setText(description)
         self.indicator.setText('BLACKSHARK  ' + ' '.join('●' if i < state['led_count'] else '○' for i in range(3)))
@@ -427,9 +466,15 @@ class Brb03Controls(QWidget):
     def _update_telemetry(self, cooling, status):
         cpu, gpu = self.worker.temps.snapshot()
         rpm = status.get('rpm') if self.connected and not status.get('stale') else None
+        gpu_source = getattr(self.worker.temps, 'gpu_temp_source', None)
         cpu_text=f'{cpu:.0f}' if isinstance(cpu,(int,float)) and cpu>0 else '--'
-        gpu_text=f'{gpu:.0f}' if isinstance(gpu,(int,float)) and gpu>0 else '--'
-        self.live_temperatures.setText(f'电脑温度：CPU {cpu_text} °C / GPU {gpu_text} °C · 实际转速 {rpm if rpm is not None else "--"} RPM')
+        if isinstance(gpu,(int,float)) and gpu>0:
+            gpu_text = f'{gpu:.0f} °C'
+        elif gpu_source == GPU_STATE_NOT_POLLED:
+            gpu_text = '休眠中'
+        else:
+            gpu_text = '-- °C'
+        self.live_temperatures.setText(f'电脑温度：CPU {cpu_text} °C / GPU {gpu_text} · 实际转速 {rpm if rpm is not None else "--"} RPM')
         c = cooling or {}
         points = c.get('curve') if c.get('mode') == 'curve' else None
         if points:
@@ -437,9 +482,12 @@ class Brb03Controls(QWidget):
             gpu_rpm = estimate_rpm(points, gpu)
             source = c.get('temperature_source')
             source_text = f'设备回读温源：{source or "未知"}'
+            extra = ''
+            if source == 'GPU' and gpu_source == GPU_STATE_NOT_POLLED:
+                extra = '（独显休眠保护中，GPU 唤醒后自动恢复或在「关于」页切始终读取）'
             self.curve_estimate.setText(
                 f'{source_text} · 曲线估算：CPU {cpu_rpm if cpu_rpm is not None else "—"} RPM'
-                f' / GPU {gpu_rpm if gpu_rpm is not None else "—"} RPM')
+                f' / GPU {gpu_rpm if gpu_rpm is not None else "—"} RPM{extra}')
         self.curve_estimate.setVisible(bool(points))
         self.fan_graph.set_readback(cooling, cpu, gpu)
 
@@ -448,6 +496,7 @@ class Brb03Controls(QWidget):
             self.loaded = False
             self._observed_cooling = None
             self._cooling_known = False
+            self._usb_high_gear_pending = False
             self._reset_fan_drafts()
             previous = self.gear.blockSignals(True)
             self.gear.setCurrentIndex(-1)
@@ -479,6 +528,8 @@ class Brb03Controls(QWidget):
         self.buttons[3].setEnabled(diagnostics.BRB03_LOGO_WRITES_ENABLED and ready and self.loaded
                                    and self.enable.isChecked() and self.logo_mode.currentData() is not None)
         for w in (self.gear,self.rpm,self.preset,self.slot,self.logo_group,self.logo_slot,self.logo_mode,*self.brightness.values(),*self.color_buttons.values(),self.smart,self.power):w.setEnabled(ready and self.loaded)
+        if hasattr(self, 'audio_sens'):
+            self.audio_sens.setEnabled(ready and self.loaded and self.preset.currentData() == 7)
         if not diagnostics.BRB03_LOGO_WRITES_ENABLED:
             self.logo_mode.setEnabled(False)
             self.brightness['decorative'].setEnabled(False)
@@ -506,6 +557,12 @@ class Brb03Controls(QWidget):
         if self.busy:
             return False
         if self.worker.request_brb03_control(action, values):
+            conn = str(getattr(self.worker.device, 'conn_type', '') or '').lower()
+            if conn == 'usb' and ((action == 'fixed' and values.get('gear') == 3) or action == 'curve'):
+                self._usb_high_gear_ts = time.monotonic()
+                self._usb_high_gear_pending = True
+            elif action in ('fixed', 'curve'):
+                self._usb_high_gear_pending = False
             self.busy = True
             self.set_status('读取或设置中…')
             self.sync()
@@ -562,6 +619,9 @@ class Brb03Controls(QWidget):
         if result.get('action') == 'curve':
             LOGBUF.write(f'[BRB03 智享] {message}')
         self.set_status(message)
+        if getattr(self, '_usb_power_drop_notice', ''):
+            self.fan_status.setText(self._usb_power_drop_notice)
+            self._usb_power_drop_notice = ''
         self.sync()
         if cooling and not self._cooling_known:
             self.fan_status.setText('散热配置格式尚未解析，风扇写入已禁用；原始应答保留在诊断中，灯光仍可设置。')

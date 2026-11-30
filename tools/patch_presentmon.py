@@ -29,7 +29,8 @@ import pefile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE_PATH = os.path.join(ROOT, 'assets', 'PresentMon.exe')
-BAK_PATH = os.path.join(ROOT, 'assets', 'PresentMon.exe.orig')
+BAK_PATH = os.path.join(os.path.dirname(ROOT), 'brb02-toolbox-backups',
+                        '05-零散备份', 'PresentMon', 'PresentMon.exe.orig')
 
 # 原版 sha256 (Intel PresentMon HEAD ef495aee, 396552 B) —— 用于确认目标二进制版本匹配
 ORIG_SHA256 = 'C7E7420AD7F5EE40E7A41EFCAAA9EA213F6F9954858CA46DA4DF97F50E0302F3'
@@ -77,6 +78,7 @@ def apply_patch(path: str = EXE_PATH) -> bool:
 
     # 备份原版
     if not os.path.exists(BAK_PATH):
+        os.makedirs(os.path.dirname(BAK_PATH), exist_ok=True)
         shutil.copyfile(path, BAK_PATH)
         print(f'[INFO] 已备份原版至: {BAK_PATH}')
 

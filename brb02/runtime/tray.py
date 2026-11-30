@@ -18,6 +18,8 @@ import win32api
 import win32con
 import win32gui
 
+from .dgpu_guard import GPU_STATE_NOT_POLLED
+
 
 def _default_icon_path() -> Path | None:
     base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[2]))
@@ -42,12 +44,20 @@ def _tray_dpi_context():
             set_context(previous)
 
 
-def _fmt_value(value, unit: str) -> str:
-    return f'{value:.0f}{unit}' if value and value > 0 else '无数据'
+def _fmt_value(value, unit: str, *, sleeping: bool = False) -> str:
+    if value and value > 0:
+        return f'{value:.0f}{unit}'
+    return '休眠中' if sleeping else '无数据'
 
 
 class NativeTray:
     ICON_HEALTH_INTERVAL_S = 15.0
+    LEFT_OPEN_DEBOUNCE_S = 0.35
+    RESUME_DEBOUNCE_S = 2.0
+    WM_POWERBROADCAST = getattr(win32con, 'WM_POWERBROADCAST', 0x0218)
+    PBT_APMSUSPEND = 0x0004
+    PBT_APMRESUMESUSPEND = 0x0007
+    PBT_APMRESUMEAUTOMATIC = 0x0012
     EVENT = win32con.WM_APP + 42
     OPEN = 1001
     EXIT = 1002
@@ -81,6 +91,8 @@ class NativeTray:
         on_toggle_fast_mode=None,
         on_toggle_page_preview=None,
         menu_state_fn=None,
+        on_power_suspend=None,
+        on_power_resume=None,
         icon_path: Path | None = None,
         **_legacy_kwargs,
     ):
@@ -106,6 +118,8 @@ class NativeTray:
         self._on_select_curve_profile = on_select_curve_profile
         self._overlay_enabled_fn = overlay_enabled_fn
         self._menu_state_fn = menu_state_fn
+        self._on_power_suspend = on_power_suspend
+        self._on_power_resume = on_power_resume
         self.taskbar_created = win32gui.RegisterWindowMessage('TaskbarCreated')
         self.inst = win32api.GetModuleHandle(None)
         self.name = f'AlpToolboxTray-{os.getpid()}'
@@ -119,6 +133,8 @@ class NativeTray:
         self._owns_icon = False
         self._tray_added = False
         self._last_icon_update = 0.0
+        self._last_left_open_ts = 0.0
+        self._last_power_resume_ts = 0.0
         self.icon = self._load_icon(icon_path or _default_icon_path())
         try:
             # Windows dispatches tray callbacks in the owning window's DPI context.
@@ -226,6 +242,8 @@ class NativeTray:
         if curve_active not in profiles:
             curve_active = '默认'
 
+        gpu_sleeping = (st.get('gpu_source') == GPU_STATE_NOT_POLLED)
+
         items: list[dict] = [
             {'kind': 'item', 'id': self.OPEN, 'label': '打开 Alp 工具箱', 'checked': False, 'enabled': True},
             {'kind': 'separator'},
@@ -234,11 +252,11 @@ class NativeTray:
             {'kind': 'info', 'id': self.INFO_BASE + 1,
              'label': f'CPU 温度: {_fmt_value(st.get("cpu"), "°C")}'},
             {'kind': 'info', 'id': self.INFO_BASE + 2,
-             'label': f'GPU 温度: {_fmt_value(st.get("gpu"), "°C")}'},
+             'label': f'GPU 温度: {_fmt_value(st.get("gpu"), "°C", sleeping=gpu_sleeping)}'},
             {'kind': 'info', 'id': self.INFO_BASE + 3,
              'label': f'CPU 功耗: {_fmt_value(st.get("cpu_power"), " W")}'},
             {'kind': 'info', 'id': self.INFO_BASE + 4,
-             'label': f'GPU 功耗: {_fmt_value(st.get("gpu_power"), " W")}'},
+             'label': f'GPU 功耗: {_fmt_value(st.get("gpu_power"), " W", sleeping=gpu_sleeping)}'},
             {'kind': 'info', 'id': self.INFO_BASE + 5,
              'label': f'风扇转速: {rpm} RPM' if rpm else '风扇转速: 无数据'},
             {'kind': 'separator'},
@@ -281,15 +299,8 @@ class NativeTray:
             {'kind': 'separator'},
             {
                 'kind': 'item',
-                'id': self.TOGGLE_OVERLAY,
-                'label': '性能浮窗 (Ctrl+Alt+F3)',
-                'checked': bool(st.get('overlay_enabled', False)),
-                'enabled': self.TOGGLE_OVERLAY in self.actions,
-            },
-            {
-                'kind': 'item',
                 'id': self.RESTART_ADMIN,
-                'label': '以管理员身份重启 (开启 FPS 采集)',
+                'label': '以管理员身份重启',
                 'checked': False,
                 'enabled': self.RESTART_ADMIN in self.actions,
             },
@@ -310,6 +321,16 @@ class NativeTray:
             },
             {'kind': 'separator'},
         ]
+        if self.TOGGLE_OVERLAY in self.actions:
+            admin_index = next(index for index, item in enumerate(items)
+                               if item.get('id') == self.RESTART_ADMIN)
+            items.insert(admin_index, {
+                'kind': 'item',
+                'id': self.TOGGLE_OVERLAY,
+                'label': '性能浮窗 (Ctrl+Alt+F3)',
+                'checked': bool(st.get('overlay_enabled', False)),
+                'enabled': True,
+            })
         if self.DEV_PREVIEW in self.actions:
             items.append({
                 'kind': 'item',
@@ -327,10 +348,30 @@ class NativeTray:
         })
         return items
 
+    def set_overlay_action(self, callback):
+        """Dynamically attach or detach the Performance Overlay tray menu item."""
+        if callback is not None:
+            self.actions[self.TOGGLE_OVERLAY] = callback
+        else:
+            self.actions.pop(self.TOGGLE_OVERLAY, None)
+
+    def _run_action(self, fn, *args):
+        try:
+            fn(*args)
+        except Exception as exc:
+            try:
+                from brb02.logbuf import LOGBUF
+                LOGBUF.write(f'[托盘] 菜单动作异常: {exc!r}')
+            except Exception:
+                pass
+
     def _message(self, hwnd, msg, wp, lp):
         if msg == self.EVENT:
             if lp in (win32con.WM_LBUTTONUP, win32con.WM_LBUTTONDBLCLK):
-                self.actions[self.OPEN]()
+                now = time.monotonic()
+                if now - getattr(self, '_last_left_open_ts', 0.0) >= self.LEFT_OPEN_DEBOUNCE_S:
+                    self._last_left_open_ts = now
+                    self._run_action(self.actions[self.OPEN])
             elif lp in (win32con.WM_RBUTTONUP, win32con.WM_CONTEXTMENU):
                 self._menu()
             return 0
@@ -339,8 +380,26 @@ class NativeTray:
             return 0
         if msg == win32con.WM_COMMAND:
             if action := self.actions.get(wp & 0xffff):
-                action()
+                self._run_action(action)
             return 0
+        if msg == self.WM_POWERBROADCAST:
+            if wp == self.PBT_APMSUSPEND:
+                if callable(self._on_power_suspend):
+                    try:
+                        self._on_power_suspend()
+                    except Exception:
+                        pass
+                return 1
+            if wp in (self.PBT_APMRESUMEAUTOMATIC, self.PBT_APMRESUMESUSPEND):
+                now = time.monotonic()
+                if now - getattr(self, '_last_power_resume_ts', 0.0) >= self.RESUME_DEBOUNCE_S:
+                    self._last_power_resume_ts = now
+                    if callable(self._on_power_resume):
+                        try:
+                            self._on_power_resume()
+                        except Exception:
+                            pass
+                return 1
         return win32gui.DefWindowProc(hwnd, msg, wp, lp)
 
     def _menu(self):
@@ -382,9 +441,9 @@ class NativeTray:
             )
             if action in profile_map:
                 if callable(self._on_select_curve_profile):
-                    self._on_select_curve_profile(profile_map[action])
+                    self._run_action(self._on_select_curve_profile, profile_map[action])
             elif action in self.actions:
-                self.actions[action]()
+                self._run_action(self.actions[action])
         finally:
             for sub in submenus:
                 try:

@@ -39,8 +39,10 @@ BINDINGS = [
 class HotkeyManager(QObject):
     triggered = Signal(int)           # hotkey id
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, overlay: bool = False):
         super().__init__(parent)
+        self._bindings = tuple(binding for binding in BINDINGS
+                               if overlay or binding[0] not in (HK_TOGGLE_OVERLAY, HK_PROBE_FULLSCREEN))
         self._thread: threading.Thread | None = None
         self._thread_id = None
         self._stop_evt = threading.Event()
@@ -70,7 +72,7 @@ class HotkeyManager(QObject):
         # before entering GetMessage, including a rapid enable/disable.
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
         registered = []
-        for hk_id, mod, vk, keys, _desc in BINDINGS:
+        for hk_id, mod, vk, keys, _desc in self._bindings:
             if user32.RegisterHotKey(None, hk_id, mod, vk):
                 registered.append(hk_id)
             else:

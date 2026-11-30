@@ -15,6 +15,7 @@ import os
 import re
 import time
 import urllib.parse
+from .github_mirror import rewrite_github_url
 from .release_naming import setup_filename
 from typing import Optional
 
@@ -82,17 +83,49 @@ def parse_tag_from_url(url: str) -> Optional[str]:
     return tag or None
 
 
+def _is_excluded_setup_name(name: str) -> bool:
+    low = (name or '').lower()
+    return any(token in low for token in ('overlay', 'extension', 'pawnio'))
+
+
+def _main_setup_rank(name: str) -> tuple[int, int]:
+    low = (name or '').lower()
+    if any(token in low for token in ('alp-toolbox-setup', 'alp工具箱-setup', 'alp.-setup')):
+        tier = 0
+    elif 'setup' in low:
+        tier = 1
+    else:
+        tier = 2
+    preview_penalty = 1 if 'preview' in low else 0
+    return tier, preview_penalty
+
+
 def setup_url_from_assets_html(html: str) -> Optional[str]:
     """从 releases/expanded_assets 碎片页解析 setup 安装包真实直链。
 
     GitHub 会把中文附件名改写 (工具箱 → .), 按命名规则拼 URL 会 404 (v0.1.6 实测);
-    碎片页里的 href 是真实直链, 彻底绕开命名问题。优先含 'setup' 的 exe。"""
+    碎片页里的 href 是真实直链, 彻底绕开命名问题。优先主程序 setup, 排除扩展安装器。"""
     hrefs = re.findall(r'href="(/[^"]*?/releases/download/[^"]+?\.exe)"', html or '')
     if not hrefs:
         return None
-    hrefs = [h.replace('&amp;', '&') for h in hrefs]
-    setup = [h for h in hrefs if 'setup' in h.lower()]
-    return 'https://github.com' + (setup or hrefs)[0]
+    hrefs = [
+        h.replace('&amp;', '&')
+        for h in hrefs
+        if not _is_excluded_setup_name(urllib.parse.unquote(h.rsplit('/', 1)[-1]))
+    ]
+    if not hrefs:
+        return None
+    setup = [
+        h for h in hrefs
+        if 'setup' in urllib.parse.unquote(h.rsplit('/', 1)[-1]).lower()
+    ]
+    if setup:
+        best = min(
+            setup,
+            key=lambda h: _main_setup_rank(urllib.parse.unquote(h.rsplit('/', 1)[-1])),
+        )
+        return 'https://github.com' + best
+    return 'https://github.com' + hrefs[0]
 
 
 def pick_release(releases: list[dict], channel: str = 'stable') -> Optional[dict]:
@@ -110,14 +143,19 @@ def pick_release(releases: list[dict], channel: str = 'stable') -> Optional[dict
 
 
 def pick_setup_asset(release: dict) -> Optional[dict]:
-    """挑 setup 安装包附件 (名字含 setup 的 exe; 中文文件名可能被 GitHub 改写)。"""
+    """挑主程序 setup 安装包附件 (排除扩展/驱动安装器并优先正式版主包)。"""
+    candidates = []
     for asset in release.get('assets') or []:
         name = asset.get('name') or ''
-        if 'setup' in name.lower() and name.lower().endswith('.exe'):
-            return {'name': name,
-                    'url': asset.get('browser_download_url') or '',
-                    'size': asset.get('size') or 0}
-    return None
+        low = name.lower()
+        if 'setup' in low and low.endswith('.exe') and not _is_excluded_setup_name(name):
+            candidates.append(asset)
+    if not candidates:
+        return None
+    best = min(candidates, key=lambda asset: _main_setup_rank(asset.get('name') or ''))
+    return {'name': best.get('name') or '',
+            'url': best.get('browser_download_url') or '',
+            'size': best.get('size') or 0}
 
 
 def summarize(release: dict) -> Optional[dict]:
@@ -152,26 +190,52 @@ class UpdateChecker(QObject):
         self._nam.setTransferTimeout(15000)
         self._reply: Optional[QNetworkReply] = None
         self._seq = 0                        # 请求代次: 发新请求后旧回调一律作废
+        self._mirror = 'direct'
+        self._mirror_custom = ''
+        self._html_fallback_pending = False
+        self._assets_fallback_pending = False
+        self._pending_stage: tuple[str, str] = ('', '')
 
-    def check(self, channel: str = 'stable'):
+    def check(self, channel: str = 'stable', *, mirror: str = 'direct', mirror_custom: str = ''):
         self._seq += 1                       # 先升代次再 abort, 旧请求的取消回调不会误发 fail
         seq = self._seq
         self.abort()
-        req = QNetworkRequest(QUrl(LATEST_URL if channel == 'stable' else API_RELEASES_URL))
-        if channel != 'stable':
-            req.setRawHeader(b'Accept', b'application/vnd.github+json')
+        self._mirror = str(mirror or 'direct').strip().lower() or 'direct'
+        self._mirror_custom = str(mirror_custom or '')
+        if channel == 'stable':
+            target = rewrite_github_url(LATEST_URL, self._mirror, self._mirror_custom)
+            self._html_fallback_pending = (target != LATEST_URL)
+            self._start_html_request(target, seq)
+            return
+        self._html_fallback_pending = False
+        self._assets_fallback_pending = False
+        self._pending_stage = ('api', '')
+        req = QNetworkRequest(QUrl(API_RELEASES_URL))
+        req.setRawHeader(b'Accept', b'application/vnd.github+json')
         req.setRawHeader(b'User-Agent', USER_AGENT.encode('ascii'))
-        # stable 端点要读 302 的 Location → 手动重定向; pre 列表允许跟随
         req.setAttribute(QNetworkRequest.RedirectPolicyAttribute,
-                         QNetworkRequest.ManualRedirectPolicy if channel == 'stable'
-                         else QNetworkRequest.NoLessSafeRedirectPolicy)
+                         QNetworkRequest.NoLessSafeRedirectPolicy)
         reply = self._nam.get(req)
         self._reply = reply
-        finisher = self._on_html_finished if channel == 'stable' else self._on_api_finished
-        reply.finished.connect(lambda r=reply, s=seq: finisher(r, s))
+        reply.finished.connect(lambda r=reply, s=seq: self._on_api_finished(r, s))
+        reply.errorOccurred.connect(lambda code, r=reply, s=seq: self._on_error(r, code, s))
+
+    def _start_html_request(self, url: str, seq: int):
+        self._pending_stage = ('html', '')
+        req = QNetworkRequest(QUrl(url))
+        req.setRawHeader(b'User-Agent', USER_AGENT.encode('ascii'))
+        # stable 端点要读 302 的 Location → 手动重定向
+        req.setAttribute(QNetworkRequest.RedirectPolicyAttribute,
+                         QNetworkRequest.ManualRedirectPolicy)
+        reply = self._nam.get(req)
+        self._reply = reply
+        reply.finished.connect(lambda r=reply, s=seq: self._on_html_finished(r, s))
         reply.errorOccurred.connect(lambda code, r=reply, s=seq: self._on_error(r, code, s))
 
     def abort(self):
+        self._html_fallback_pending = False
+        self._assets_fallback_pending = False
+        self._pending_stage = ('', '')
         if self._reply is not None:
             self._reply.abort()
             self._reply.deleteLater()
@@ -201,6 +265,7 @@ class UpdateChecker(QObject):
     def _handle_html(self, reply: QNetworkReply):
         status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
         if status == 404:
+            self._html_fallback_pending = False
             reply.deleteLater()
             self.done.emit(None)               # 仓库还没有发布
             return
@@ -208,12 +273,21 @@ class UpdateChecker(QObject):
             location = bytes(reply.rawHeader('Location')).decode('utf-8', 'replace')
             tag_raw = parse_tag_from_url(location)
             reply.deleteLater()
-            if not tag_raw:
-                self.fail.emit(f'跳转地址无法解析版本: {location[:120]}')
+            if tag_raw:
+                self._html_fallback_pending = False
+                self._fetch_assets(tag_raw)   # 解析真实附件直链 (中文文件名被 GitHub 改写)
                 return
-            self._fetch_assets(tag_raw)   # 解析真实附件直链 (中文文件名被 GitHub 改写)
+            if self._html_fallback_pending:
+                self._html_fallback_pending = False
+                self._start_html_request(LATEST_URL, self._seq)
+                return
+            self.fail.emit(f'跳转地址无法解析版本: {location[:120]}')
             return
         reply.deleteLater()
+        if self._html_fallback_pending:
+            self._html_fallback_pending = False
+            self._start_html_request(LATEST_URL, self._seq)
+            return
         if status is None:
             return
         self.fail.emit(f'HTTP {status} ({LATEST_URL})')
@@ -223,13 +297,19 @@ class UpdateChecker(QObject):
 
         GitHub 会把中文附件名改写 (工具箱 → .), 按命名规则拼 URL 会 404 (v0.1.6 实测);
         碎片页里的 href 是真实直链, 彻底绕开命名问题。"""
-        req = QNetworkRequest(QUrl(EXPANDED_ASSETS_URL + tag_raw))
+        direct_url = EXPANDED_ASSETS_URL + tag_raw
+        target = rewrite_github_url(direct_url, self._mirror, self._mirror_custom)
+        self._assets_fallback_pending = (target != direct_url)
+        self._start_assets_request(target, tag_raw, self._seq)
+
+    def _start_assets_request(self, url: str, tag_raw: str, seq: int):
+        self._pending_stage = ('assets', tag_raw)
+        req = QNetworkRequest(QUrl(url))
         req.setRawHeader(b'User-Agent', USER_AGENT.encode('ascii'))
         req.setAttribute(QNetworkRequest.RedirectPolicyAttribute,
                          QNetworkRequest.NoLessSafeRedirectPolicy)
         reply = self._nam.get(req)
         self._reply = reply
-        seq = self._seq
         reply.finished.connect(lambda r=reply, s=seq: self._on_assets_finished(r, tag_raw, s))
         reply.errorOccurred.connect(lambda code, r=reply, s=seq: self._on_error(r, code, s))
 
@@ -250,8 +330,13 @@ class UpdateChecker(QObject):
         status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
         html = bytes(reply.readAll()).decode('utf-8', 'replace')
         reply.deleteLater()
-        ver = tag_raw.lstrip('vV')
         url = setup_url_from_assets_html(html) if status == 200 else None
+        if not url and self._assets_fallback_pending:
+            self._assets_fallback_pending = False
+            self._start_assets_request(EXPANDED_ASSETS_URL + tag_raw, tag_raw, self._seq)
+            return
+        self._assets_fallback_pending = False
+        ver = tag_raw.lstrip('vV')
         if not url:
             # 碎片不可得 (失败/无附件): 回退按命名规则拼直链 (ASCII 附件名时可用)
             url = setup_download_url(ver)
@@ -315,6 +400,17 @@ class UpdateChecker(QObject):
         if self._reply is not reply:     # 已被更新的请求取代
             return
         self._reply = None
+        stage, tag_raw = self._pending_stage
+        if stage == 'html' and self._html_fallback_pending:
+            self._html_fallback_pending = False
+            reply.deleteLater()
+            self._start_html_request(LATEST_URL, seq)
+            return
+        if stage == 'assets' and self._assets_fallback_pending:
+            self._assets_fallback_pending = False
+            reply.deleteLater()
+            self._start_assets_request(EXPANDED_ASSETS_URL + tag_raw, tag_raw, seq)
+            return
         self.fail.emit(reply.errorString() or f'网络错误 {code}')
 
 
@@ -343,22 +439,30 @@ class AssetDownloader(QObject):
         self._seq = 0                        # 请求代次: 重新下载后旧回调一律作废
         self._failed = False                 # 本代次是否已发过 fail (防重复上报)
         self._last_progress_ts = 0.0
+        self._origin_url = ''
+        self._can_fallback_direct = False
         self._watchdog = QTimer(self)        # 下载停滞看门狗
         self._watchdog.setInterval(self.STALL_CHECK_MS)
         self._watchdog.timeout.connect(self._check_stall)
 
-    def download(self, url: str, dest: str, expect_size: int = 0):
+    def download(self, url: str, dest: str, expect_size: int = 0, *, mirror: str = 'direct', mirror_custom: str = ''):
         """开始下载; expect_size 传 asset['size'], >0 时完成后校验文件大小。"""
-        self._seq += 1                       # 先升代次再 abort, 旧请求回调全部作废
-        seq = self._seq
         self.abort()
+        seq = self._seq
         self._dest = dest
         self._expect_size = max(0, int(expect_size or 0))
+        self._origin_url = url
+        effective_url = rewrite_github_url(url, mirror, mirror_custom)
+        self._can_fallback_direct = (effective_url != url)
+        self._open_and_send(effective_url, seq)
+
+    def _open_and_send(self, url: str, seq: int):
         self._failed = False
         self._last_progress_ts = time.time()
         try:
-            self._file = open(dest, 'wb')
+            self._file = open(self._dest, 'wb')
         except OSError as e:                 # 磁盘满/路径无效等 → 显式报错, 不在槽内静默吞掉
+            self._can_fallback_direct = False
             self.fail.emit(f'无法创建本地文件: {e}')
             return
         req = QNetworkRequest(QUrl(url))
@@ -372,7 +476,34 @@ class AssetDownloader(QObject):
         self._reply.finished.connect(lambda s=seq: self._on_finished(s))
         self._watchdog.start()
 
+    def _retry_direct_fallback(self, seq: int, reason: str = '') -> bool:
+        if seq != self._seq or not self._can_fallback_direct or not self._origin_url:
+            return False
+        self._can_fallback_direct = False
+        self._watchdog.stop()
+        reply, self._reply = self._reply, None
+        if reply is not None:
+            reply.abort()
+            reply.deleteLater()
+        f, self._file = self._file, None
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+        self._remove_partial()
+        try:
+            from .logbuf import LOGBUF
+            suffix = f' ({reason})' if reason else ''
+            LOGBUF.write(f'[下载] 镜像加速源失败{suffix}，已自动回退 GitHub 直连重试')
+        except Exception:
+            pass
+        self._open_and_send(self._origin_url, seq)
+        return True
+
     def abort(self):
+        self._seq += 1
+        self._can_fallback_direct = False
         self._watchdog.stop()
         if self._reply is not None:
             self._reply.abort()
@@ -391,6 +522,8 @@ class AssetDownloader(QObject):
             self._watchdog.stop()
             return
         if time.time() - self._last_progress_ts > self.STALL_TIMEOUT_SECS:
+            if self._retry_direct_fallback(self._seq, '下载停滞'):
+                return
             self._fail_download('下载停滞, 请重试')
 
     def _fail_download(self, msg: str):
@@ -457,8 +590,11 @@ class AssetDownloader(QObject):
         if self._failed:                     # 写盘失败/看门狗路径已发过 fail, 这里只做清理
             return
         if err is not None and err != QNetworkReply.NoError:
+            err_msg = reply.errorString() if reply is not None else '下载失败'
+            if self._retry_direct_fallback(seq, err_msg):
+                return
             self._remove_partial()
-            self.fail.emit(reply.errorString() if reply is not None else '下载失败')
+            self.fail.emit(err_msg)
             return
         # 完整性校验: 防止磁盘满等产出截断安装包被直接执行
         try:
@@ -466,11 +602,16 @@ class AssetDownloader(QObject):
         except OSError:
             actual = 0
         if self._expect_size > 0 and actual != self._expect_size:
+            if self._retry_direct_fallback(seq, f'大小不符 {actual}/{self._expect_size}'):
+                return
             self._remove_partial()
             self.fail.emit(f'安装包大小不符 (期望 {self._expect_size} 字节, 实际 {actual} 字节)')
             return
         if self._expect_size == 0 and actual <= 0:
+            if self._retry_direct_fallback(seq, '下载内容为空'):
+                return
             self._remove_partial()
             self.fail.emit('安装包大小不符 (下载内容为空)')
             return
+        self._can_fallback_direct = False
         self.done.emit(self._dest)

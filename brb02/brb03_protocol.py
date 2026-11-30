@@ -201,7 +201,12 @@ def rgb_switch_get(zone):
     return build(0x11, bytes((byte(zone, 'zone'),)))
 
 
-def keypress(zone):
+def audio_level(level):
+    """Build 0x15 audio reactive tier frame (0..3)."""
+    return build(0x15, bytes((integer(level, 0, 3, 'level'),)))
+
+
+def keypress(zone=0):
     return build(0x16, bytes((byte(zone, 'zone'),)))
 
 

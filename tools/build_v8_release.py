@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 import win32api
 
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))
 from brb02.diagnostics import APP_VERSION, IS_PREVIEW_BUILD
+from brb02.overlay_extension import FILES as OVERLAY_FILES, INSTALLER_NAME, PRESENTMON_SHA256
 from brb02.release_naming import setup_filename
 from brb02.runtime import ENGINE_EXE, ROLE_DESCRIPTIONS
 from qt_bundle_guard import clean_build_path, is_os_runtime
@@ -31,7 +33,10 @@ def digest(path: Path) -> str:
 
 
 def _numeric_file_version(version: str) -> tuple[int, int, int, int]:
-    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-beta(?:-v(\d+))?(?:-Preview)?)?', version)
+    match = re.fullmatch(
+        r'(\d+)\.(\d+)\.(\d+)(?:-(?:beta(?:-v(\d+))?|release)(?:-Preview)?|-Preview)?',
+        version,
+    )
     if match is None:
         raise ValueError(f'Unexpected onedir version: {version!r}')
     major, minor, patch, beta = match.groups()
@@ -102,6 +107,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 ROOT = Path({str(ROOT)!r})
+OVERLAY_FILES = {OVERLAY_FILES!r}
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tools'))
 from qt_bundle_guard import sanitize_binaries
@@ -168,8 +174,11 @@ a = Analysis(
 def is_qml_resource(entry):
     return entry[0].replace(chr(92), '/').lower().startswith('pyside6/qml/')
 
-a.datas = [entry for entry in a.datas if not is_qml_resource(entry)]
-a.binaries = sanitize_binaries(entry for entry in a.binaries if not is_qml_resource(entry))
+a.datas = [entry for entry in a.datas if not is_qml_resource(entry)
+           and Path(entry[0]).name not in OVERLAY_FILES]
+# Analysis reclassifies executable data files as binaries.
+a.binaries = sanitize_binaries(entry for entry in a.binaries
+                               if not is_qml_resource(entry) and Path(entry[0]).name not in OVERLAY_FILES)
 
 pyz = PYZ(a.pure)
 executables = [
@@ -207,6 +216,7 @@ def verify_bundle(bundle: Path, report_path: Path, expected_version: str) -> dic
     exe = bundle / EXE_NAME
     all_rel = [str(p.relative_to(bundle)) for p in bundle.rglob('*') if p.is_file()]
     forbidden = [name for name in all_rel if is_os_runtime(name)]
+    bundled_overlay = [name for name in all_rel if Path(name).name in OVERLAY_FILES]
     missing_exes = [name for name in ROLE_DESCRIPTIONS if not (bundle / name).is_file()]
     required_qt = ['PySide6/Qt6Core.dll', 'PySide6/QtCore.pyd', 'PySide6/Qt6Widgets.dll']
     missing_qt = [rel for rel in required_qt if not (internal / rel).is_file()]
@@ -238,12 +248,13 @@ def verify_bundle(bundle: Path, report_path: Path, expected_version: str) -> dic
             if strings.get(key) != expected:
                 pe_errors.append(f'{filename}: {key}={strings.get(key)!r}, expected {expected!r}')
     result = {
-        'ok': not (forbidden or missing_exes or missing_qt or missing_runtime or pe_errors),
+        'ok': not (forbidden or bundled_overlay or missing_exes or missing_qt or missing_runtime or pe_errors),
         'layout': 'onedir-unified-lowmem',
         'version': expected_version,
         'preview': IS_PREVIEW_BUILD,
         'file_count': len(all_rel),
         'forbidden_os_dlls': forbidden,
+        'unexpected_overlay_files': bundled_overlay,
         'missing_exes': missing_exes,
         'missing_qt_modules': missing_qt,
         'missing_runtime_files': missing_runtime,
@@ -299,8 +310,13 @@ def main():
     dest.mkdir(parents=True, exist_ok=True)
     bundle = dest / BUNDLE_DIR
     setup = dest / setup_filename(APP_VERSION)
-    if setup.exists():
-        raise FileExistsError(f'Refusing to overwrite {setup}')
+    extension_setup = dest / INSTALLER_NAME
+    portable_zip = dest / f'Alp-toolbox-portable-v{APP_VERSION}.zip'
+    for output in (setup, extension_setup, portable_zip):
+        if output.exists():
+            raise FileExistsError(f'Refusing to overwrite {output}')
+    if digest(ROOT / 'assets' / OVERLAY_FILES[0]) != PRESENTMON_SHA256:
+        raise RuntimeError('PresentMon differs from the supported extension version')
 
     env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONDONTWRITEBYTECODE='1')
     clean_build_path(env, Path(sys.executable).parent)
@@ -330,7 +346,17 @@ def main():
         f'/DAPP_BUNDLE_DIR={bundle}', f'/DSETUP_OUT={setup}', 'Alp-v8-setup.nsi',
         cwd=ROOT / 'installer')
 
+    run(compiler, '/INPUTCHARSET', 'UTF8', f'/DSETUP_OUT={extension_setup}',
+        'Alp-performance-overlay.nsi', cwd=ROOT / 'installer')
+
     seven = shutil.which('7z') or Path(os.environ['ProgramFiles']) / '7-Zip/7z.exe'
+    with tempfile.TemporaryDirectory(prefix='alp-extension-payload-') as extension_extract:
+        run(seven, 't', extension_setup, timeout=30)
+        run(seven, 'x', '-y', f'-o{extension_extract}', extension_setup, timeout=30)
+        for name in OVERLAY_FILES:
+            matches = list(Path(extension_extract).rglob(name))
+            if len(matches) != 1 or digest(matches[0]) != digest(ROOT / 'assets' / name):
+                raise RuntimeError(f'Extension payload mismatch for {name}')
     extract = dest / 'verified-payload'
     if extract.exists():
         shutil.rmtree(extract)
@@ -342,9 +368,29 @@ def main():
         if len(matches) != 1 or digest(file) != digest(matches[0]):
             raise RuntimeError(f'Setup payload mismatch for {file.name}')
 
+    portable_root = f'Alp-toolbox-portable-v{APP_VERSION}'
+    doc_inputs = [
+        (ROOT / 'README.md', 'README.md'),
+        (ROOT / 'PRIVACY.md', 'PRIVACY.md'),
+        (ROOT / 'LICENSE', 'LICENSE'),
+        (ROOT / 'docs' / 'releases' / f'RELEASE-NOTES-v{APP_VERSION}.md', 'RELEASE-NOTES.md'),
+    ]
+    with zipfile.ZipFile(portable_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for file_path in sorted(bundle.rglob('*')):
+            if file_path.is_file():
+                arcname = f'{portable_root}/{file_path.relative_to(bundle).as_posix()}'
+                zf.write(file_path, arcname)
+        for src_path, arc_rel in doc_inputs:
+            if not src_path.is_file():
+                raise FileNotFoundError(src_path)
+            zf.write(src_path, f'{portable_root}/{arc_rel}')
+    run(seven, 't', portable_zip, timeout=120)
+
     (dest / 'SHA256SUMS.txt').write_text(
-        ''.join(f'{digest(p)}  {p.name}\n' for p in [setup, *role_files]), encoding='utf-8')
-    print(f'{APP_VERSION} Setup 构建与核验通过：{setup}', flush=True)
+        ''.join(f'{digest(p)}  {p.name}\n' for p in [setup, extension_setup, portable_zip, *role_files]),
+        encoding='utf-8',
+    )
+    print(f'{APP_VERSION} Setup 与便携包构建核验通过：{setup} / {portable_zip}', flush=True)
 
 
 if __name__ == '__main__':

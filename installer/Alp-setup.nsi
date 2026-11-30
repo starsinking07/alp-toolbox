@@ -5,13 +5,17 @@ ManifestDPIAware true
 !define APP_NAME "Alp 工具箱"
 ; 发布构建经 tools/build_release.py 注入版本、通道及规范安装包名称。
 !ifndef APP_VERSION
-!define APP_VERSION "0.2.1"
+!define APP_VERSION "0.2.2-beta-v2"
+!endif
+!ifndef DEVELOPER_PREVIEW
+!define DEVELOPER_PREVIEW "0"
 !endif
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Alp Toolbox"
 
 Name "${APP_NAME} ${APP_VERSION}"
 !ifndef SETUP_OUT
-!define SETUP_OUT "..\dist\Alp-toolbox-setup-v${APP_VERSION}-release.exe"
+; 默认值对应当前 Beta；正式发布和其他通道由 build_release.py 注入规范文件名。
+!define SETUP_OUT "..\dist\Alp-toolbox-setup-v${APP_VERSION}.exe"
 !endif
 !ifndef APP_BINARY_PATH
 !define APP_BINARY_PATH "..\dist\Alp工具箱.exe"
@@ -27,6 +31,9 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+; MUI runs the selected application only after a successful interactive install.
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Alp工具箱.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "打开 Alp Toolbox"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -67,6 +74,10 @@ Section "Install"
   File /oname=Alp工具箱.exe "${APP_BINARY_PATH}"
   File "..\README.md"
   File "..\LICENSE"
+  File "..\scripts\Alp-Protocol-Capture.cmd"
+  File "..\scripts\Alp-Protocol-Capture.ps1"
+  File "..\scripts\通信采集-使用说明.txt"
+  File /oname=RELEASE-NOTES.md "..\docs\releases\RELEASE-NOTES-v${APP_VERSION}.md"
   ; PawnIO (CPU 温度驱动): 服务已存在则跳过
   ClearErrors
   ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\PawnIO" "DisplayName"
@@ -93,6 +104,12 @@ Section "Install"
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\Alp工具箱.exe"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载 Alp 工具箱.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\一键通信采集.lnk" "$INSTDIR\Alp工具箱.exe" "--protocol-capture"
+  !if "${DEVELOPER_PREVIEW}" == "1"
+    CreateShortCut "$SMPROGRAMS\${APP_NAME}\开发者模式（设备模拟）.lnk" "$INSTDIR\Alp工具箱.exe" "--developer-preview"
+  !else
+    Delete "$SMPROGRAMS\${APP_NAME}\开发者模式（设备模拟）.lnk"
+  !endif
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
@@ -114,8 +131,12 @@ Section "un.Install"
   Delete "$DESKTOP\${APP_NAME}.lnk"
   RMDir /r "$SMPROGRAMS\${APP_NAME}"
   Delete "$INSTDIR\Alp工具箱.exe"
+  Delete "$INSTDIR\Alp-Protocol-Capture.cmd"
+  Delete "$INSTDIR\Alp-Protocol-Capture.ps1"
+  Delete "$INSTDIR\通信采集-使用说明.txt"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\RELEASE-NOTES.md"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKLM "${UNINST_KEY}"

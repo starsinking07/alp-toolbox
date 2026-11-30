@@ -336,9 +336,11 @@ class PanelWorkerProxy(PreviewWorker):
 
         if identity != self._identity:
             self._identity = identity
-            conn_text = row.get('connection_text') or (
-                f'{"模拟" if row.get("simulated") else "已连接"} · {device.model_id} / {device.conn_type.upper()}'
-            )
+            conn_text = str(row.get('connection_text') or '')
+            if not conn_text and device.connected:
+                prefix = '模拟' if row.get('simulated') else '已连接'
+                suffix = ' / '.join(part for part in (device.model_id, (device.conn_type or '').upper()) if part)
+                conn_text = f'{prefix} · {suffix}' if suffix else prefix
             self.connectionChanged.emit(device.connected, conn_text)
         info = {**model_info(device), 'firmware': device.firmware, 'rgb_on': device.rgb_on,
                 'cooling': device.last_cooling}
@@ -474,6 +476,9 @@ class PanelWorkerProxy(PreviewWorker):
     def request_engine_exit(self):
         self._send('request_exit')
 
+    def request_app_restart(self):
+        self._send('restart_as_admin')
+
     def set_rgb(self, on: bool):
         self.device.rgb_on = bool(on)
         self._send('set_rgb', on=bool(on))
@@ -550,6 +555,12 @@ class PanelWorkerProxy(PreviewWorker):
     def request_admin_restart(self):
         self._send('restart_as_admin')
 
+    def reload_extensions(self):
+        if self._send_fn is not None:
+            ok, data, _err = self._call('reload_extensions', timeout_ms=3000)
+            return data if ok and isinstance(data, dict) else None
+        return None
+
 
 class PanelWindow(MainWindow):
     """MainWindow hosted inside the on-demand Alp Control Panel process."""
@@ -558,9 +569,8 @@ class PanelWindow(MainWindow):
         self._on_flush = on_flush
         self._force_exit = False
         self._waiting_for_capture = False
-        super().__init__(cfg, worker, simulated=simulated)
+        super().__init__(cfg, worker, simulated=simulated, own_tray=False)
         self.setWindowTitle(PANEL_TITLE)
-        self.tray.hide()
         self.tray.showMessage = self._forward_tray_message
         if hasattr(self, '_tray_timer'):
             self._tray_timer.stop()
@@ -639,7 +649,7 @@ class PanelWindow(MainWindow):
                             curve_page._reload_profiles()
                         except Exception:
                             pass
-                if self.cfg.overlay_enabled != prev_overlay and not self.simulated:
+                if self.overlay is not None and self.cfg.overlay_enabled != prev_overlay and not self.simulated:
                     self.overlay.set_overlay_enabled(self.cfg.overlay_enabled, persist=False)
                     self._sync_overlay_ui(self.cfg.overlay_enabled)
                     if not self.cfg.overlay_enabled and not self.isVisible():
@@ -666,7 +676,7 @@ class PanelWindow(MainWindow):
         if not self._force_exit and not self.simulated and getattr(self.cfg, 'tray_close_notice', False):
             if hasattr(self.worker, 'notify_tray_close'):
                 self.worker.notify_tray_close()
-        if self.cfg.overlay_enabled and not self._force_exit and not self.simulated:
+        if self.overlay is not None and self.cfg.overlay_enabled and not self._force_exit and not self.simulated:
             self.hide()
             self._set_ui_suspended(True)
             event.ignore()
@@ -684,7 +694,7 @@ class PanelWindow(MainWindow):
                 ctrl_page.brb03_panel.shutdown()
             except Exception:
                 pass
-        if not self.simulated and hasattr(self, 'overlay'):
+        if not self.simulated and self.overlay is not None:
             try:
                 self.overlay.shutdown(wait=False)
             except Exception:
@@ -788,9 +798,11 @@ def run_panel(endpoint: str) -> int:
             window.open_protocol_collection()
         elif kind == 'panel_exit':
             window.exit_panel()
+        elif kind == 'extensions_reloaded':
+            window.reload_extensions(notify_engine=False)
         elif kind == 'fullscreen_probe':
             window.pages['control']._ov_fullscreen_probe(quiet=True)
-            if not window.isVisible() and not cfg.overlay_enabled:
+            if not window.isVisible() and not (window.overlay is not None and cfg.overlay_enabled):
                 window.close()
         elif kind == 'hotkey_gear':
             gear = int(msg['gear'])

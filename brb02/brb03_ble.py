@@ -29,6 +29,7 @@ class Brb03BLE:
         self._disconnect_requested = False
         self._client = None
         self._write_char = None
+        self._notify_char = None
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop_main, name='BRB03-BLE', daemon=True)
         self._thread.start()
@@ -140,6 +141,7 @@ class Brb03BLE:
             if len(writes) != 1 or len(notifies) != 1:
                 raise ConnectionError('BRB03 AE10/AE04 特征属性不匹配，未发送命令')
             self._write_char = writes[0]
+            self._notify_char = notifies[0]
             self.info = {'mtu': getattr(self._client, 'mtu_size', None),
                          'write_properties': list(writes[0].properties),
                          'notify_properties': list(notifies[0].properties), 'pairing_requested': pair}
@@ -163,6 +165,9 @@ class Brb03BLE:
                     # Preserve only its latest report; never fill the reply queue.
                     self.last_heartbeat = frame
                     self.last_heartbeat_at = time.monotonic()
+                    continue
+                if frame.command in (0x15, 0x16):
+                    # High-frequency stream ACKs are ignored so _rx never overflows.
                     continue
                 self._rx.put_nowait(frame.raw)
         except (queue.Full, ValueError):
@@ -194,7 +199,7 @@ class Brb03BLE:
     def write(self, data):
         self._check_connection()
         data = bytes(data)
-        # Runtime whitelist currently only permits small A5 queries/fixed frames.
+        # Normal write frames are <= 20B (queries, fixed cooling, RGB/gear lights, 0x15/0x16 streams).
         if len(data) > 20:
             raise ValueError('BRB03 蓝牙实验入口不发送长帧')
         self._run(self._write(data), 5)
@@ -219,9 +224,20 @@ class Brb03BLE:
     async def _disconnect(self):
         self._disconnect_requested = True
         client, self._client = self._client, None
+        notify_char, self._notify_char = self._notify_char, None
         self._write_char = None
         if client is not None and client.is_connected:
-            await client.disconnect()
+            if notify_char is not None:
+                try:
+                    await client.stop_notify(notify_char)
+                except Exception as err:
+                    if self.trace is not None:
+                        self.trace.error('ble_stop_notify', err, phase=self.phase)
+            try:
+                await client.disconnect()
+            except Exception as err:
+                if self.trace is not None:
+                    self.trace.error('ble_disconnect', err, phase=self.phase)
 
     def close(self):
         if self._closed:

@@ -8,7 +8,6 @@ from pathlib import Path
 import sys
 import threading
 import tempfile
-import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -152,23 +151,32 @@ class BetaRegressions(unittest.TestCase):
         self.assertEqual(done, [downloader._dest])
 
     def test_idle_frames_do_not_restart_but_explicit_error_can_recover(self):
-        monitor = self.monitor()
+        monitor = Mock(spec=FpsMonitor, is_running=True, status='running')
+        monitor.snapshot.return_value = {}
+        monitor.diagnose.return_value = {'raw_lines': 1, 'status': 'running', 'last_error': ''}
         cfg = Config(overlay_game_only=True)
         overlay = PerformanceOverlay(cfg, fps_monitor=monitor)
-        monitor.diagnose = Mock(return_value={
-            'raw_lines':1, 'status':'running', 'last_error':''})
-        monitor.request_running = Mock()
         overlay._raw_seen = 1
-        overlay._raw_ts = time.monotonic() - 31
+        overlay._raw_ts = 69.0
         overlay._ever_rows = True
         try:
-            overlay.refresh_metrics()
-            monitor.request_running.assert_not_called()
-            self.assertEqual(getattr(overlay, '_selfheal_n', 0), 0)
-            monitor.diagnose.return_value.update(status='error',last_error='capture failure')
-            overlay.refresh_metrics()
-            monitor.request_running.assert_called_once_with(True, restart=True)
-            self.assertEqual(overlay._selfheal_n, 1)
+            with patch('brb02.overlay.time.monotonic', return_value=100.0) as clock:
+                overlay.refresh_metrics()
+                monitor.diagnose.assert_not_called()
+                monitor.request_running.assert_not_called()
+
+                cfg.overlay_enabled = True
+                overlay.refresh_metrics()
+                monitor.diagnose.assert_called_once()
+                monitor.request_running.assert_not_called()
+                self.assertEqual(getattr(overlay, '_selfheal_n', 0), 0)
+
+                clock.return_value = 101.01
+                monitor.diagnose.return_value = {
+                    'raw_lines': 1, 'status': 'error', 'last_error': 'capture failure'}
+                overlay.refresh_metrics()
+                monitor.request_running.assert_called_once_with(True, restart=True)
+                self.assertEqual(overlay._selfheal_n, 1)
         finally:
             overlay.shutdown()
             overlay.close()
@@ -240,7 +248,7 @@ class BetaRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='alp-patch-test-') as folder:
             target = Path(folder)/'PresentMon.exe'
             backup = Path(folder)/'PresentMon.exe.orig'
-            original = (root/'assets/PresentMon.exe.orig').read_bytes()
+            original = Path(PM.BAK_PATH).read_bytes()
             target.write_bytes(original)
             with patch.object(PM,'BAK_PATH',str(backup)),contextlib.redirect_stdout(io.StringIO()):
                 self.assertTrue(PM.apply_patch(str(target)))

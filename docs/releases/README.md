@@ -4,6 +4,7 @@
 
 | 版本 | 发布说明 |
 | --- | --- |
+| v0.2.2 | [查看说明](RELEASE-NOTES-v0.2.2.md) |
 | v0.2.2-beta-v8-Preview | [查看说明](RELEASE-NOTES-v0.2.2-beta-v8-Preview.md) |
 | v0.2.2-beta-v8 | [查看说明](RELEASE-NOTES-v0.2.2-beta-v8.md) |
 | v0.2.1 | [查看说明](RELEASE-NOTES-v0.2.1.md) |

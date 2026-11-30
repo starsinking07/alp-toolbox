@@ -103,8 +103,17 @@ class UnifiedDevice(Brb02Device):
             self.last_ble_scan = deepcopy(observations)
             self.trace.event('ble_scan_result', **deepcopy(observations))
         self._candidate_ble = candidate
-        self.last_connection_hint = ('' if candidate else
-            '未发现广播中或 Windows 已连接的散热器，请确认设备蓝牙状态后重试')
+        target_model = ((self.model_id if same_model else None)
+                        or (self.preferred_model if self.preferred_model in MODELS else self.last_model))
+        if candidate:
+            self.last_connection_hint = ''
+        elif target_model == 'BRB03':
+            self.last_connection_hint = (
+                '未发现广播中或 Windows 已连接的散热器；BRB03 断开后通常不会自动重新广播，'
+                '请重新通电/开关散热器（或长按 7 秒重进配对）后再试'
+            )
+        else:
+            self.last_connection_hint = '未发现广播中或 Windows 已连接的散热器，请确认设备蓝牙状态后重试'
         self.trace.event('ble_discovery', found_model=candidate[0] if candidate else None)
         return candidate
 
@@ -303,6 +312,17 @@ class UnifiedDevice(Brb02Device):
             # A timed-out reply has no sequence id; do not reuse this session.
             self.disconnect()
             raise
+
+    def send_brb03_stream(self, packet) -> bool:
+        """Send 0x15/0x16 stream packet non-blockingly without breaking the active session."""
+        session = self._session
+        if (self.model_id != 'BRB03' or not self._connection_live
+                or session is None or not self.allow_controls):
+            return False
+        try:
+            return bool(session.try_send_stream(packet))
+        except Exception:
+            return False
 
     def _send(self, frame, wait_s=0.45, max_rx=6):
         if self.model_id != 'BRB03': return super()._send(frame, wait_s, max_rx)

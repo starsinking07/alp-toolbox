@@ -24,6 +24,17 @@ MODELS = {
 
 GEAR_NAMES=('低噪','平衡','强效','智享')
 
+_MANUAL_DISCONNECT_CANCEL_TOKENS = (
+    'BRB03 蓝牙操作已取消',
+    'BRB03 operation cancelled',
+)
+
+
+def is_manual_disconnect_cancel_error(text: str) -> bool:
+    """Return True for expected cancellation noise raised when closing a live BRB03 session."""
+    msg = str(text or '')
+    return '连接异常' in msg and any(token in msg for token in _MANUAL_DISCONNECT_CANCEL_TOKENS)
+
 def capabilities(model):
     return {'screen':model=='BRB02','fan_curve':model in MODELS,'pro_button_profiles':model=='BRB02',
             'manual_fan':model in MODELS,'rgb':model in MODELS,'logo':model=='BRB03','gear_leds':model=='BRB03'}

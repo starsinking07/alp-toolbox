@@ -17,7 +17,10 @@ from brb02.hotkeys import (HK_CYCLE_GEAR, HK_PROBE_FULLSCREEN, HK_TOGGLE_OVERLAY
                            HK_TOGGLE_SMART, HotkeyManager)
 from brb02.logbuf import LOGBUF
 from brb02.device_models import model_info
-from brb02.overlay import PerformanceOverlay
+from brb02 import overlay_extension
+from brb02.overlay_extension import overlay_extension_binary
+
+_ORIG_OVERLAY_EXTENSION_BINARY = overlay_extension_binary
 
 from .theme import appearance_colors, build_palette, build_qss, temp_color, theme_colors
 from .appearance import AppearanceShell
@@ -314,10 +317,16 @@ class MainWindow(QMainWindow):
     # 2026-10-28: 风扇曲线一改就广播, 让状态页那张「风扇速度曲线」卡片立刻跟上,
     # 而不是等下一次状态刷新 (原来最多差一拍, 用户感知为"同步有延迟")。
     curveChanged = Signal()
-    def __init__(self, cfg, worker, *, simulated=False):
+
+    def _owns_tray(self):
+        """Return whether this window owns and shows a Qt tray icon."""
+        return bool(getattr(self, '_own_tray', not getattr(self, 'simulated', False)))
+
+    def __init__(self, cfg, worker, *, simulated=False, own_tray=True):
         super().__init__()
         self.cfg = cfg
         self.simulated = simulated
+        self._own_tray = bool(own_tray) and not bool(simulated)
         motion.set_fast_mode(cfg.motion_fast_mode)
         self.worker = worker
         self.last_temp = 0.0
@@ -364,9 +373,12 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(shell)
 
         # 页面 + 滚动容器 (切换时用 wrapper 查找!)
-        self.overlay = PerformanceOverlay(cfg, worker)
+        self.overlay = None
         self.ctx = {'cfg': cfg, 'worker': worker, 'main': self, 'dark': cfg.dark,
-                    'theme': self.theme_tokens(), 'overlay': self.overlay, 'simulated': simulated}
+                    'theme': self.theme_tokens(), 'overlay': None, 'simulated': simulated}
+        extension = self._resolve_overlay_binary()
+        if extension:
+            self._attach_overlay(extension, sync_tray=False)
         self._page_factories = {'screen': ScreenPage, 'devices': DevicePage, ABOUT_KEY: AboutPage}
         self.pages = {
             'status': StatusPage(self.ctx),
@@ -427,15 +439,15 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
 
         # 性能浮窗 (0.2.1): 类 NVIDIA 统计浮层, 托盘一键开关 + Ctrl+Alt+F3 全局快捷键
-        a_overlay = QAction('性能浮窗 (Ctrl+Alt+F3)', self)
-        a_overlay.setCheckable(True)
-        a_overlay.setChecked(bool(cfg.overlay_enabled))
-        a_overlay.toggled.connect(self.toggle_overlay)
-        menu.addAction(a_overlay)
+        self._tray_menu = menu
+        self._tray_overlay_action = None
 
         # FPS 采集 (PresentMon/ETW) 需要管理员权限; 非管理员时给出可执行的一键入口
-        a_elevate = QAction('以管理员身份重启 (开启 FPS 采集)', self)
+        a_elevate = QAction('以管理员身份重启', self)
         a_elevate.triggered.connect(self.relaunch_as_admin)
+        self._tray_elevate_action = a_elevate
+        if self.overlay is not None:
+            self._ensure_tray_overlay_action()
         menu.addAction(a_elevate)
         menu.addSeparator()
 
@@ -461,27 +473,18 @@ class MainWindow(QMainWindow):
         menu.addAction(a_quit)
 
         self.tray.setContextMenu(menu)
-        self.tray.setToolTip(APP_NAME)
+        if self._owns_tray():
+            self.tray.setToolTip(APP_NAME)
         self.tray.activated.connect(self._tray_activated)
         self._tray_curve_action = a_curve
         self._tray_tec_action = a_tec
         self._tray_follow_action = a_follow
-        self._tray_overlay_action = a_overlay
-        self.overlay.enabledChanged.connect(self._sync_overlay_ui)
-        try:
-            self.overlay.metricsUpdated.connect(self._on_overlay_metrics)
-        except Exception:
-            pass
-        try:
-            self.overlay.occlusionChanged.connect(self._on_overlay_occlusion)
-            self.overlay.exclusiveFullscreenChanged.connect(self._on_exclusive_fullscreen_changed)
-        except Exception:
-            pass
         self._fps_admin_hint_shown = False
         if not simulated:
-            QTimer.singleShot(4000, self._fps_startup_verify)
-            self.tray.show()
-            if cfg.overlay_enabled:
+            if self._owns_tray():
+                self.tray.show()
+            if self.overlay is not None and cfg.overlay_enabled:
+                QTimer.singleShot(4000, self._fps_startup_verify)
                 QTimer.singleShot(150, lambda: self.overlay.set_overlay_enabled(True, persist=False))
 
         self._tray_timer = QTimer(self)
@@ -646,9 +649,12 @@ class MainWindow(QMainWindow):
         QApplication.instance().setPalette(build_palette(dark, accent, liquid=liquid))   # 裸 QLabel 文字兜底
         QApplication.instance().setStyleSheet(build_qss(dark, accent, soft_cards, liquid=liquid, soft_opacity=self.cfg.appearance_soft_opacity))   # 运行时切主题: 整份 QSS 重建
         from .brb03_curve import Brb03Curve
+        from .extensions_ui import ExtensionCard
         for graph in self.findChildren(Brb03Curve):
             graph.set_dark(dark)
             graph.set_accent(colors['primary'])
+        for card in self.findChildren(ExtensionCard):
+            card.set_accent(colors['primary'])
         for combo in self.findChildren(QComboBox):
             style_combo_popup(combo, colors)
         for tg in self.findChildren(Toggle):
@@ -733,7 +739,7 @@ class MainWindow(QMainWindow):
         if on:
             # 重复开启: 先彻底停掉旧实例再新建, 防旧线程残留导致注册失败
             self._hotkey_join()
-            self.hotkeys = HotkeyManager()
+            self.hotkeys = HotkeyManager(overlay=self.overlay is not None)
             self.hotkeys.triggered.connect(self._on_hotkey)
             self.hotkeys.start()
         elif not on and self.hotkeys is not None:
@@ -766,7 +772,7 @@ class MainWindow(QMainWindow):
             self.set_exclusive_mode('manual' if self.cfg.curve_enabled else 'curve')
         elif hk_id == HK_TOGGLE_OVERLAY:
             self.toggle_overlay(not bool(self.cfg.overlay_enabled))
-        elif hk_id == HK_PROBE_FULLSCREEN:
+        elif hk_id == HK_PROBE_FULLSCREEN and self.overlay is not None:
             # 在游戏里直接按 Ctrl+Alt+F4 取证 —— 不切前台, 现场才不会被破坏。
             try:
                 ctrl = self.pages.get('control')
@@ -778,10 +784,124 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 LOGBUF.write(f'[全屏排障] 热键取证失败: {e!r}')
 
+    def _ensure_tray_overlay_action(self):
+        menu = getattr(self, '_tray_menu', None)
+        elev = getattr(self, '_tray_elevate_action', None)
+        act = getattr(self, '_tray_overlay_action', None)
+        if act is None and menu is not None:
+            act = QAction('性能浮窗 (Ctrl+Alt+F3)', self)
+            act.setCheckable(True)
+            act.setChecked(bool(getattr(self.cfg, 'overlay_enabled', False)))
+            act.toggled.connect(self.toggle_overlay)
+            self._tray_overlay_action = act
+        if menu is not None and act is not None and act not in menu.actions():
+            if elev is not None and elev in menu.actions():
+                menu.insertAction(elev, act)
+            else:
+                menu.addAction(act)
+        return act
+
+    def _attach_overlay(self, binary_path: str, *, sync_tray: bool = True) -> None:
+        from brb02.fps_monitor import FpsMonitor
+        from brb02.overlay import PerformanceOverlay
+
+        ov = PerformanceOverlay(self.cfg, self.worker, fps_monitor=FpsMonitor(binary_path=binary_path))
+        ov.enabledChanged.connect(self._sync_overlay_ui)
+        ov.metricsUpdated.connect(self._on_overlay_metrics)
+        ov.occlusionChanged.connect(self._on_overlay_occlusion)
+        ov.exclusiveFullscreenChanged.connect(self._on_exclusive_fullscreen_changed)
+        self.overlay = ov
+        self.ctx['overlay'] = ov
+        if sync_tray:
+            self._ensure_tray_overlay_action()
+            self._sync_overlay_ui(bool(getattr(self.cfg, 'overlay_enabled', False)))
+            if hasattr(self, 'hotkeys'):
+                self.apply_hotkey_setting(self.cfg.hotkeys_enabled)
+
+    def unload_overlay(self, *, persist: bool = True) -> None:
+        """Synchronously stop and detach the Performance Overlay so PresentMon files are unlocked."""
+        ov = getattr(self, 'overlay', None)
+        self.overlay = None
+        if isinstance(getattr(self, 'ctx', None), dict):
+            self.ctx['overlay'] = None
+        if ov is not None:
+            for sig_name, slot in (
+                ('enabledChanged', self._sync_overlay_ui),
+                ('metricsUpdated', self._on_overlay_metrics),
+                ('occlusionChanged', self._on_overlay_occlusion),
+                ('exclusiveFullscreenChanged', self._on_exclusive_fullscreen_changed),
+            ):
+                try:
+                    getattr(ov, sig_name).disconnect(slot)
+                except Exception:
+                    pass
+            try:
+                ov.set_overlay_enabled(False, persist=False)
+            except Exception:
+                pass
+            try:
+                ov.shutdown(wait=True)
+            except Exception:
+                pass
+            try:
+                ov.deleteLater()
+            except Exception:
+                pass
+        if persist and getattr(self.cfg, 'overlay_enabled', False):
+            self.cfg.overlay_enabled = False
+            self.cfg.save()
+        menu = getattr(self, '_tray_menu', None)
+        act = getattr(self, '_tray_overlay_action', None)
+        if menu is not None and act is not None and act in menu.actions():
+            menu.removeAction(act)
+        if act is not None:
+            try:
+                act.deleteLater()
+            except Exception:
+                pass
+        self._tray_overlay_action = None
+        self._sync_overlay_ui(False)
+        if hasattr(self, 'hotkeys'):
+            self.apply_hotkey_setting(self.cfg.hotkeys_enabled)
+
+    @staticmethod
+    def _resolve_overlay_binary() -> str | None:
+        if overlay_extension_binary is not _ORIG_OVERLAY_EXTENSION_BINARY:
+            return overlay_extension_binary()
+        return overlay_extension.overlay_extension_binary()
+
+    def reload_extensions(self, *, notify_engine: bool = True) -> bool:
+        """Hot-load or hot-unload extensions without restarting the toolbox."""
+        if getattr(self, 'simulated', False):
+            return False
+        binary = self._resolve_overlay_binary()
+        if binary:
+            current_bin = getattr(getattr(self.overlay, 'fps_monitor', None), 'binary_path', None) if self.overlay is not None else None
+            if self.overlay is None or str(current_bin or '') != str(binary):
+                if self.overlay is not None:
+                    self.unload_overlay(persist=False)
+                self._attach_overlay(binary, sync_tray=True)
+        elif self.overlay is not None:
+            self.unload_overlay(persist=True)
+        if notify_engine and hasattr(self.worker, 'reload_extensions'):
+            try:
+                self.worker.reload_extensions()
+            except Exception as exc:
+                LOGBUF.write(f'[扩展] 通知后台刷新扩展失败: {exc!r}')
+        ctrl = self.pages.get('control')
+        if ctrl is not None and hasattr(ctrl, 'rebuild_extensions_tab'):
+            try:
+                ctrl.rebuild_extensions_tab()
+            except Exception as exc:
+                LOGBUF.write(f'[扩展] 刷新扩展页失败: {exc!r}')
+        return self.overlay is not None
+
     def toggle_overlay(self, on: bool):
         """切换性能浮窗开关 (托盘 / 快捷键 / 设置页共用入口, 绝不抢夺前台游戏焦点)。"""
         if getattr(self, 'simulated', False):
             self._sync_overlay_ui(False)
+            return
+        if self.overlay is None:
             return
         on = bool(on)
         self.overlay.set_overlay_enabled(on, persist=True)
@@ -854,26 +974,19 @@ class MainWindow(QMainWindow):
         threading.Thread(target=_work, name='FpsStartupVerify', daemon=True).start()
 
     def _on_overlay_metrics(self, metrics: dict):
-        """浮窗每次 1Hz 采样后检查 FPS 采集器状态。
-
-        每次**状态跃迁**都落一行 app.log —— 这样用户导出的诊断包里能直接看到
-        PresentMon 到底卡在哪一步 (权限 / 无 binary / 无呈现事件 / 已在出帧)。
-        """
-        mon = getattr(self.overlay, 'fps_monitor', None)
-        if mon is None:
+        """使用浮窗已采集的 FPS 诊断快照记录状态跃迁和心跳。"""
+        diag = metrics.get('fps_diagnostics')
+        if not diag:
+            self._fps_log_key = None
             return
-        try:
-            diag = mon.diagnose()
-        except Exception:
-            return
-        st = diag.get('status')
-        fps = (metrics or {}).get('fps')
+        st = metrics.get('fps_status')
+        fps = metrics.get('fps')
         # 状态跃迁 或 首次拿到 FPS 时记一次日志
         key = (st, 'fps' if fps else ('rows' if diag.get('frame_rows') else 'silent'))
         if key != getattr(self, '_fps_log_key', None):
             self._fps_log_key = key
             LOGBUF.write(
-                f'[浮窗] FPS 采集: status={st}({diag.get("status_text")}) '
+                f'[浮窗] FPS 采集: status={st} '
                 f'fps={fps} 原始行={diag.get("raw_lines")} 帧行={diag.get("frame_rows")} '
                 f'活动进程={diag.get("active_procs")} bin={os.path.basename(diag.get("binary") or "-")}'
                 + (f' err={diag.get("last_error")[:200]}' if diag.get('last_error') else '')
@@ -892,8 +1005,8 @@ class MainWindow(QMainWindow):
                 f'呈现进程={diag.get("top_apps")} 交换链={diag.get("chains")} '
                 f'被滤={diag.get("filtered")}'
             )
-        self._trace_fps(fps, (metrics or {}).get('fps1low'),
-                        (metrics or {}).get('app') or '')
+        if 'fps' in (self.cfg.overlay_items or []):
+            self._trace_fps(fps, metrics.get('fps1low'), metrics.get('app') or '')
         if st == 'no_admin' and not self._fps_admin_hint_shown:
             self._fps_admin_hint_shown = True
             self.tray.showMessage(
@@ -1095,14 +1208,18 @@ class MainWindow(QMainWindow):
         conn = bool(self.is_connected)
         rpm = self.last_rpm or 0
 
-        def fmt(v, unit):
-            return f'{v:.0f}{unit}' if v and v > 0 else '无数据'
+        def fmt(v, unit, *, gpu_sleeping=False):
+            if v and v > 0:
+                return f'{v:.0f}{unit}'
+            return '休眠中' if gpu_sleeping else '无数据'
 
+        from brb02.runtime.dgpu_guard import GPU_STATE_NOT_POLLED
+        gpu_sleeping = (getattr(t, 'gpu_temp_source', None) == GPU_STATE_NOT_POLLED)
         self.tray_info['device'].setText(f'{model_info(self.worker.device)["device_name"]}: {"已连接" if conn else "未连接"}')
         self.tray_info['cpu_t'].setText(f'CPU 温度: {fmt(t.cpu, "°C")}')
-        self.tray_info['gpu_t'].setText(f'GPU 温度: {fmt(t.gpu, "°C")}')
+        self.tray_info['gpu_t'].setText(f'GPU 温度: {fmt(t.gpu, "°C", gpu_sleeping=gpu_sleeping)}')
         self.tray_info['cpu_p'].setText(f'CPU 功耗: {fmt(t.cpu_power, " W")}')
-        self.tray_info['gpu_p'].setText(f'GPU 功耗: {fmt(t.gpu_power, " W")}')
+        self.tray_info['gpu_p'].setText(f'GPU 功耗: {fmt(t.gpu_power, " W", gpu_sleeping=gpu_sleeping)}')
         self.tray_info['rpm'].setText(f'风扇转速: {rpm} RPM' if rpm else '风扇转速: 无数据')
 
     def _rebuild_curve_menu(self):
@@ -1244,10 +1361,11 @@ class MainWindow(QMainWindow):
         gpu_text = f'{gpu:.0f}°C' if gpu else '—'
         follow = getattr(self.worker.device, 'model_id', '') == 'BRB02' and self.cfg.button_follow_enabled
         mode = '物理按键跟随' if follow else '智能变频' if self.cfg.curve_enabled else '手动模式'
-        self.tray.setToolTip(
-            f'{APP_NAME} {mode}\n'
-            f'风扇 {self.last_rpm} RPM\n'
-            f'CPU {cpu_text} · GPU {gpu_text}')
+        if self._owns_tray():
+            self.tray.setToolTip(
+                f'{APP_NAME} {mode}\n'
+                f'风扇 {self.last_rpm} RPM\n'
+                f'CPU {cpu_text} · GPU {gpu_text}')
         if self._ui_suspended:
             return
         self.titlebar.on_mode(self.cfg.curve_enabled)
@@ -1279,17 +1397,9 @@ class MainWindow(QMainWindow):
         if isinstance(raw_gpu, (int, float)) and 90 <= raw_gpu < 120:
             gpu = raw_gpu
         gpu_source = getattr(reader, 'gpu_temp_source', None)
-        if gpu_source == 'unavailable':
+        from brb02.runtime.dgpu_guard import GPU_STATE_UNAVAILABLE
+        if gpu_source == GPU_STATE_UNAVAILABLE:
             gpu = 0.0
-        if isinstance(gpu_source, str):
-            hint = {
-                'unavailable': '当前驱动未提供可用的 GPU 温度',
-                'lhm': '温度来源为 LibreHardwareMonitor',
-                'wddm': '温度来源为 Windows 显卡驱动',
-                'init': '正在读取 GPU 温度',
-            }.get(gpu_source, '')
-            self.pages['status'].gauge_gpu.setToolTip(hint)
-            self.pages['control'].lbl_gpu_val.setToolTip(hint)
         if getattr(self.cfg, 'smooth_temperature_display', True):
             previous_cpu, previous_gpu = getattr(self, '_display_temperatures', (0.0, 0.0))
             cpu = display_temperature(previous_cpu, cpu)
@@ -1314,7 +1424,8 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.Information, 1500)
         except Exception:
             pass
-        self.tray.setToolTip(f'{APP_NAME} — L{level} · {rpm} RPM')
+        if self._owns_tray():
+            self.tray.setToolTip(f'{APP_NAME} — L{level} · {rpm} RPM')
         try:
             if follow:
                 self.pages['status'].on_follow_gear(level, rpm)
@@ -1352,6 +1463,20 @@ class MainWindow(QMainWindow):
         self.pages['status'].on_info(_info)
         self.pages['control'].on_info(_info)
         self._update_tray_info()
+        if not msg:
+            return
+        from brb02.device_models import is_manual_disconnect_cancel_error
+        now_mono = _t.monotonic()
+        if ok:
+            self._manual_disconnect_ts = None
+        elif msg.startswith('已断开'):
+            self._manual_disconnect_ts = now_mono
+        elif (
+            getattr(self, '_manual_disconnect_ts', None) is not None
+            and (now_mono - self._manual_disconnect_ts) <= 3.0
+            and is_manual_disconnect_cancel_error(msg)
+        ):
+            return
         # 相同消息节流: 5 秒内不重复写日志 (只节流日志, 不再影响界面刷新)
         if msg == getattr(self, '_last_conn_msg', None) and \
                 _t.time() - getattr(self, '_last_conn_msg_ts', 0) < 5.0:
@@ -1425,13 +1550,15 @@ class MainWindow(QMainWindow):
         self._tray_timer.stop()
         if self.hotkeys:
             self.hotkeys.stop()
-        self.overlay.shutdown(wait=False)
+        if self.overlay is not None:
+            self.overlay.shutdown(wait=False)
 
         # Keep Qt objects alive while native threads/PresentMon are being released.
         # Only the final poll is allowed to close the window and stop the event loop.
         def cleanup():
             try:
-                self.overlay.fps_monitor.shutdown()
+                if self.overlay is not None:
+                    self.overlay.fps_monitor.shutdown()
                 if self.hotkeys:
                     self.hotkeys.join()
             except Exception as exc:
@@ -1458,7 +1585,8 @@ class MainWindow(QMainWindow):
             return
         self._shutdown_timer.stop()
         self._shutdown_ready = True
-        self.tray.hide()
+        if self._owns_tray():
+            self.tray.hide()
         self.close()
         if self._really_quit:
             QApplication.quit()

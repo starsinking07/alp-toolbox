@@ -15,26 +15,38 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QIcon
 from PySide6.QtWidgets import QGraphicsOpacityEffect
 from PySide6.QtWidgets import (
     QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
-    QProgressBar, QPushButton, QApplication,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QApplication,
     QDialog, QDialogButtonBox, QSlider, QSizePolicy, QSpinBox, QStackedLayout,
     QVBoxLayout, QWidget,
 )
 
 from .curve_editor import CurveEditor, TEMPS, DEFAULT_PCT
+from .extensions_ui import ExtensionCard, ExtensionsPanel, make_extension_subcard
 from .gear_slider import GEAR_COLORS, GearSlider
 from .glass import GlassFrame
 from .brb03_page import Brb03Page
 from .brb03_curve import Brb03Curve, cooling_points
 from . import motion
 from brb02 import protocol
+from brb02.curve_share import avoid_resonance_band, decode_curve_code, encode_curve_code
 from brb02.diagnostics import APP_VERSION, BUILD_LABEL
 from brb02.device_models import model_info
+from brb02.github_mirror import MIRROR_OPTIONS, resolve_mirror_prefix, rewrite_github_url, validate_mirror_prefix
+from brb02 import overlay_extension
+from brb02.overlay_extension import INSTALLER_NAME, overlay_extension_info
 from brb02.logbuf import LOGBUF
 from brb02.temps import (REASON_DRIVER, REASON_INIT, REASON_LHM, REASON_NO_ADMIN,
                          REASON_NO_PAWNIO)
+from brb02.runtime.dgpu_guard import GPU_STATE_NOT_POLLED, GPU_STATE_UNAVAILABLE
 from .theme import chart_color, temp_color
-from .widgets import ConnPill, FanIcon, SemiGauge, Toggle, make_card
+from .widgets import ConnPill, FanIcon, SemiGauge, Toggle, make_card, style_combo_popup
+
+try:
+    from shiboken6 import isValid as _qt_valid
+except ImportError:
+    def _qt_valid(obj) -> bool:
+        return obj is not None
 
 GEARS = list(zip(('静音', '标准', '强劲', '超频', '极限'), GEAR_COLORS))
 MAX_RPM = 4800
@@ -197,6 +209,31 @@ class _CoolerPhoto(QLabel):
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         painter.drawPixmap(target, photo, QRectF(photo.rect()))
         painter.end()
+
+
+_GPU_SLEEP_TOOLTIP = '独显休眠保护中（独显唤醒时自动读取，也可在「关于」页切换为始终读取）'
+
+
+def _gpu_source_hint(gpu_source: str | None) -> str:
+    """Return consistent tooltip describing the current GPU temperature source."""
+    if not isinstance(gpu_source, str):
+        return ''
+    return {
+        GPU_STATE_UNAVAILABLE: '当前驱动未提供可用的 GPU 温度',
+        GPU_STATE_NOT_POLLED: _GPU_SLEEP_TOOLTIP,
+        'lhm': '温度来源为 LibreHardwareMonitor',
+        'wddm': '温度来源为 Windows 显卡驱动',
+        'init': '正在读取 GPU 温度',
+    }.get(gpu_source, '')
+
+
+def _gpu_model_display(gpu_name: str, gpu_source: str | None) -> tuple[str, str]:
+    """Return display pill/label text and tooltip for GPU model and sleep state."""
+    if gpu_name:
+        return gpu_name, (_GPU_SLEEP_TOOLTIP if gpu_source == GPU_STATE_NOT_POLLED else '')
+    if gpu_source == GPU_STATE_NOT_POLLED:
+        return '独显休眠中', _GPU_SLEEP_TOOLTIP
+    return '未识别', ''
 
 
 class StatusPage(QWidget):
@@ -601,6 +638,11 @@ class StatusPage(QWidget):
         gpu_now = t.gpu_power
         self.pw_cur['cpu'].setText(f'{cpu_now:.0f} W' if cpu_now and cpu_now > 0 else '- W')
         self.pw_cur['gpu'].setText(f'{gpu_now:.0f} W' if gpu_now and gpu_now > 0 else '- W')
+        self.pw_cur['gpu'].setToolTip(
+            _GPU_SLEEP_TOOLTIP
+            if (not (gpu_now and gpu_now > 0) and getattr(t, 'gpu_temp_source', None) == GPU_STATE_NOT_POLLED)
+            else ''
+        )
         standard = getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03'
         self.power_tiles['fan'].setVisible(not standard)
         self.pw_cur['fan'].setText('-- W' if standard else f'{self._est_cooler_power(rpm)} W')
@@ -624,9 +666,17 @@ class StatusPage(QWidget):
 
     def on_temps(self, cpu, gpu):
         self._last_cpu, self._last_gpu = cpu, gpu
+        names = self.ctx['worker'].temps
+        gpu_source = getattr(names, 'gpu_temp_source', None)
+        gpu_hint = _gpu_source_hint(gpu_source)
         for gauge, val in ((self.gauge_cpu, cpu), (self.gauge_gpu, gpu)):
             c = self._gauge_temperature_color(val)
-            word = '过热' if val > 85 else ('偏高' if val > 75 else ('正常' if val else ''))
+            if gauge is self.gauge_gpu and not val and gpu_source == GPU_STATE_NOT_POLLED:
+                word = '休眠'
+            else:
+                word = '过热' if val > 85 else ('偏高' if val > 75 else ('正常' if val else ''))
+            if gauge is self.gauge_gpu:
+                gauge.setToolTip(gpu_hint)
             gauge.set_value(val or 0, f'{val:.0f}' if val else '--', word, c)
         source = self.ctx['cfg'].curve_source
         graph_temp = {'cpu': cpu, 'gpu': gpu}.get(source, max(cpu or 0, gpu or 0))
@@ -635,11 +685,11 @@ class StatusPage(QWidget):
         t = max(cpu or 0, gpu or 0)
         self.stat_lbls['温度状态'].setText(
             '过热' if t > 85 else ('偏高' if t > 75 else ('正常' if t else '--')))
-        names = self.ctx['worker'].temps
         if names.cpu_name:
             self.pill_cpu_model.setText(names.cpu_name)
-        if names.gpu_name:
-            self.pill_gpu_model.setText(names.gpu_name)
+        gpu_label, gpu_tip = _gpu_model_display(names.gpu_name, gpu_source)
+        self.pill_gpu_model.setText(gpu_label)
+        self.pill_gpu_model.setToolTip(gpu_tip)
 
     def _sync_curve_caption(self):
         cfg = self.ctx['cfg']
@@ -949,6 +999,25 @@ class CurvePage(QWidget):
         btn_reset.clicked.connect(self._reset)
         prow.addWidget(btn_reset)
         pv.addLayout(prow)
+        prow_tools = QHBoxLayout()
+        prow_tools.setSpacing(8)
+        self.b_share_code = QPushButton('分享码')
+        self.b_share_code.setToolTip('将当前曲线编码为紧凑 ALP1 分享码并复制到剪贴板')
+        self.b_share_code.clicked.connect(self._curve_share_code)
+        self.b_import_code = QPushButton('导入码')
+        self.b_import_code.setToolTip('粘贴 ALP1 分享码并创建为新曲线方案')
+        self.b_import_code.clicked.connect(lambda: self._curve_import_code())
+        self.b_resonance = QPushButton('共振避让…')
+        self.b_resonance.setToolTip('一键将落入共振转速区间的曲线点位向两侧安全移出')
+        self.b_resonance.clicked.connect(self._curve_resonance_dialog)
+        self.lbl_curve_tool_hint = QLabel('')
+        self.lbl_curve_tool_hint.setObjectName('CardHint')
+        self.lbl_curve_tool_hint.setWordWrap(True)
+        prow_tools.addWidget(self.b_share_code)
+        prow_tools.addWidget(self.b_import_code)
+        prow_tools.addWidget(self.b_resonance)
+        prow_tools.addWidget(self.lbl_curve_tool_hint, 1)
+        pv.addLayout(prow_tools)
         v.addWidget(prof)
         self.card_prof = prof
         # 控制方式互斥提示 (2026-10-11): 被别的模式顶掉时在这里说明原因
@@ -1171,6 +1240,140 @@ class CurvePage(QWidget):
             if scene.get('scheme') == name:
                 scene['scheme'] = ''
         self._profile_switched('默认')
+
+    def _unique_profile_name(self, base: str, existing: dict) -> str:
+        clean = (base or '导入方案').strip() or '导入方案'
+        if clean != '默认' and clean not in existing:
+            return clean
+        idx = 1
+        while True:
+            suffix = '(导入)' if idx == 1 else f'(导入{idx})'
+            cand = f'{clean[: max(1, 24 - len(suffix))]}{suffix}'
+            if cand != '默认' and cand not in existing:
+                return cand
+            idx += 1
+
+    def _curve_share_code(self) -> str:
+        cfg = self.ctx['cfg']
+        try:
+            code = encode_curve_code(
+                cfg.curve_active,
+                cfg.curve,
+                source=getattr(cfg, 'curve_source', 'auto'),
+                model='BRB02',
+            )
+        except ValueError as exc:
+            self.lbl_curve_tool_hint.setText(f'生成分享码失败：{exc}')
+            return ''
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(code)
+        self.lbl_curve_tool_hint.setText(f'已复制「{cfg.curve_active}」分享码（共 {len(cfg.curve)} 点），可直接粘贴分享')
+        LOGBUF.write(f'[曲线] 已复制方案「{cfg.curve_active}」分享码')
+        return code
+
+    def _curve_import_code(self, raw_code: str | None = None) -> bool:
+        cfg = self.ctx['cfg']
+        text = raw_code
+        if text is None:
+            prefill = ''
+            cb = QApplication.clipboard()
+            if cb is not None:
+                clip = (cb.text() or '').strip()
+                if clip.startswith('ALP1:'):
+                    prefill = clip
+            value, ok = QInputDialog.getText(
+                self,
+                '导入风扇曲线分享码',
+                '请粘贴 ALP1: 开头的曲线分享码：',
+                QLineEdit.Normal,
+                prefill,
+            )
+            if not ok:
+                return False
+            text = value
+        try:
+            decoded = decode_curve_code(text)
+        except ValueError as exc:
+            self.lbl_curve_tool_hint.setText(f'导入失败：{exc}')
+            if raw_code is None:
+                QMessageBox.warning(self, '导入分享码失败', str(exc))
+            return False
+        pcts = CurveEditor.resample_pairs(decoded['points'], MAX_RPM)
+        pts19 = [[t, int(p / 100 * MAX_RPM)] for t, p in zip(TEMPS, pcts)]
+        name = self._unique_profile_name(decoded['name'], cfg.curve_profiles)
+        cfg.curve_profiles[name] = [list(x) for x in pts19]
+        cfg.curve_active = name
+        cfg.curve = [list(x) for x in pts19]
+        cfg.save()
+        self.curve.set_curve(cfg.curve)
+        main = self.ctx.get('main')
+        if main is not None and hasattr(main, 'refresh_curve_cache'):
+            main.refresh_curve_cache()
+        self._reload_profiles()
+        self.cmb_profile.setCurrentText(name)
+        self.lbl_curve_tool_hint.setText(
+            f'已导入方案「{name}」（来自 {decoded["model"]} / {len(decoded["points"])} 点）')
+        LOGBUF.write(f'[曲线] 已导入分享方案「{name}」')
+        return True
+
+    def _apply_resonance_band(self, low_rpm: int, high_rpm: int) -> int:
+        cfg = self.ctx['cfg']
+        low, high = sorted((int(low_rpm), int(high_rpm)))
+        low = max(1000, min(4750, low))
+        high = max(low + 50, min(MAX_RPM, high))
+        cfg.resonance_avoid_min = low
+        cfg.resonance_avoid_max = high
+        new_pts, changed = avoid_resonance_band(
+            cfg.curve, low, high, min_rpm=0, max_rpm=MAX_RPM, margin=50, step=50,
+        )
+        cfg.curve = new_pts
+        if cfg.curve_active != '默认':
+            cfg.curve_profiles[cfg.curve_active] = [list(x) for x in cfg.curve]
+        cfg.save()
+        self.curve.set_curve(cfg.curve)
+        main = self.ctx.get('main')
+        if main is not None and hasattr(main, 'refresh_curve_cache'):
+            main.refresh_curve_cache()
+        self.lbl_curve_tool_hint.setText(
+            f'已避开 {low}–{high} RPM 共振区间（调整 {changed} 个温度点）')
+        LOGBUF.write(f'[曲线] 共振避让 {low}-{high} RPM，调整 {changed} 个点位')
+        return changed
+
+    def _curve_resonance_dialog(self):
+        cfg = self.ctx['cfg']
+        dlg = QDialog(self)
+        dlg.setWindowTitle('风扇共振区间避让')
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+        desc = QLabel(
+            '设置设备发生异响或明显振动的转速区间，点击确定后将当前曲线中落入该区间的点位向两侧安全移出。')
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+        form = QHBoxLayout()
+        sp_min = QSpinBox()
+        sp_min.setRange(1000, 4750)
+        sp_min.setSingleStep(50)
+        sp_min.setSuffix(' RPM')
+        cur_min = int(getattr(cfg, 'resonance_avoid_min', 0) or 0)
+        sp_min.setValue(cur_min if cur_min >= 1000 else 2400)
+        sp_max = QSpinBox()
+        sp_max.setRange(1050, MAX_RPM)
+        sp_max.setSingleStep(50)
+        sp_max.setSuffix(' RPM')
+        cur_max = int(getattr(cfg, 'resonance_avoid_max', 0) or 0)
+        sp_max.setValue(cur_max if cur_max >= 1050 else 2700)
+        form.addWidget(QLabel('下限'))
+        form.addWidget(sp_min)
+        form.addWidget(QLabel('上限'))
+        form.addWidget(sp_max)
+        lay.addLayout(form)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec() == QDialog.Accepted:
+            self._apply_resonance_band(sp_min.value(), sp_max.value())
 
     # ---- 挡位 ----
     def _gear_rpm(self, gear: int) -> int:
@@ -2212,7 +2415,10 @@ class ControlPage(QWidget):
         self.tgl_hotkey.toggled = self._hotkey_toggled
         if self.ctx.get('simulated'):
             self.tgl_hotkey.setEnabled(False)
-        cv3.addWidget(_setting_row('全局快捷键', 'BRB02：Ctrl+Alt+F1 循环挡位 · Ctrl+Alt+F2 智能变频 · Ctrl+Alt+F3 性能浮窗（两机型）', '⌨️', self.tgl_hotkey))
+        hotkey_hint = 'BRB02：Ctrl+Alt+F1 循环挡位 · Ctrl+Alt+F2 智能变频'
+        if self._overlay_obj() is not None:
+            hotkey_hint += ' · Ctrl+Alt+F3 性能浮窗（两机型）'
+        cv3.addWidget(_setting_row('全局快捷键', hotkey_hint, '⌨️', self.tgl_hotkey))
         autostart_on = self._get_autostart()
         self.tgl_autostart = Toggle(autostart_on is True)
         self.tgl_autostart.toggled = self._autostart_toggled
@@ -2233,6 +2439,61 @@ class ControlPage(QWidget):
         self.row_autostart_min = _setting_row('启动后最小化到托盘', '开机自启动时不弹主窗口, 静默驻留后台温控', '🛸', self.tgl_autostart_min)
         cv3.addWidget(self.row_autostart_min)
         self._sync_autostart_min_dim()
+
+        self.tgl_sleep_quiet = Toggle(bool(getattr(cfg, 'sleep_quiet_enabled', True)))
+        self.tgl_sleep_quiet.toggled = self._sleep_quiet_toggled
+        cv3.addWidget(_setting_row(
+            '系统睡眠/休眠自动静音与断开',
+            'Windows 睡眠/休眠前自动释放设备连接（Pro 同步降速），唤醒后自动重连恢复',
+            '🌙',
+            self.tgl_sleep_quiet,
+        ))
+        self.tgl_sleep_rgb_off = Toggle(bool(getattr(cfg, 'sleep_rgb_off', True)))
+        self.tgl_sleep_rgb_off.toggled = self._sleep_rgb_toggled
+        self.tgl_sleep_rgb_off.setEnabled(bool(getattr(cfg, 'sleep_quiet_enabled', True)))
+        cv3.addWidget(_setting_row(
+            '睡眠前自动关闭灯效（Pro）',
+            '仅黑鲨风神 Pro 生效；若睡前灯效开启，唤醒重连后自动恢复亮灯',
+            '💡',
+            self.tgl_sleep_rgb_off,
+        ))
+
+        self.cmb_github_mirror = QComboBox()
+        for mode, label, _prefix in MIRROR_OPTIONS:
+            self.cmb_github_mirror.addItem(label, mode)
+        cur_mirror = str(getattr(cfg, 'github_mirror', 'direct') or 'direct')
+        m_idx = max(0, self.cmb_github_mirror.findData(cur_mirror))
+        self.cmb_github_mirror.setCurrentIndex(m_idx)
+        self.cmb_github_mirror.currentIndexChanged.connect(self._github_mirror_changed)
+        cv3.addWidget(_setting_row(
+            'GitHub 下载与扩展加速源',
+            '用于检查更新、下载安装包与打开扩展仓库（镜像异常时自动回退 GitHub 直连）',
+            '🌐',
+            self.cmb_github_mirror,
+        ))
+
+        self.row_github_mirror_custom = QWidget()
+        gm_lay = QVBoxLayout(self.row_github_mirror_custom)
+        gm_lay.setContentsMargins(0, 0, 0, 0)
+        gm_lay.setSpacing(4)
+        gm_row = QHBoxLayout()
+        gm_row.setContentsMargins(0, 0, 0, 0)
+        gm_row.setSpacing(8)
+        self.ed_github_mirror_custom = QLineEdit(str(getattr(cfg, 'github_mirror_custom', '') or ''))
+        self.ed_github_mirror_custom.setPlaceholderText('例如 https://ghfast.top/ 或 https://mirror.example.com/')
+        self.ed_github_mirror_custom.editingFinished.connect(self._github_mirror_custom_committed)
+        self.btn_github_mirror_apply = QPushButton('应用')
+        self.btn_github_mirror_apply.clicked.connect(self._github_mirror_custom_committed)
+        gm_row.addWidget(QLabel('自定义镜像前缀'))
+        gm_row.addWidget(self.ed_github_mirror_custom, 1)
+        gm_row.addWidget(self.btn_github_mirror_apply)
+        self.lbl_github_mirror_hint = QLabel('仅支持 https:// 开头的镜像前缀，禁止包含用户名或查询参数。')
+        self.lbl_github_mirror_hint.setObjectName('RowDesc')
+        self.lbl_github_mirror_hint.setWordWrap(True)
+        gm_lay.addLayout(gm_row)
+        gm_lay.addWidget(self.lbl_github_mirror_hint)
+        self.row_github_mirror_custom.setVisible(cur_mirror == 'custom')
+        cv3.addWidget(self.row_github_mirror_custom)
         sv.addWidget(card3)
         sv.addStretch(1)
 
@@ -2282,11 +2543,10 @@ class ControlPage(QWidget):
         hv.addWidget(card5)
         hv.addStretch(1)
 
-        # --- 性能浮窗 (0.2.1, 类 NVIDIA 统计数据浮层) ---
-        ov_tab = self._build_overlay_tab(cfg)
+        extensions_tab = self._build_extensions_tab(cfg)
 
         return [('设备设置', dev), ('风扇控制', fan), ('灯效', light),
-                ('性能浮窗', ov_tab), ('系统设置', sysw), ('散热器屏幕', hint)]
+                ('扩展', extensions_tab), ('系统设置', sysw), ('散热器屏幕', hint)]
 
     def _model_changed(self, *_):
         self.ctx['cfg'].device_model = self.cmb_model.currentData()
@@ -2507,11 +2767,15 @@ class ControlPage(QWidget):
         cp, gp = t.cpu_power, t.gpu_power
         self.lbl_cpu_pow.setText(f'{cp:.0f} W' if cp and cp > 0 else '- W')
         self.lbl_gpu_pow.setText(f'{gp:.0f} W' if gp and gp > 0 else '- W')
-        names = self.ctx['worker'].temps
-        if names.cpu_name:
-            self.lbl_cpu_model.setText(names.cpu_name)
-        if names.gpu_name:
-            self.lbl_gpu_model.setText(names.gpu_name)
+        gpu_source = getattr(t, 'gpu_temp_source', None)
+        self.lbl_gpu_val.setToolTip(_gpu_source_hint(gpu_source))
+        gpu_pow_sleep = (not (gp and gp > 0) and not gpu and gpu_source == GPU_STATE_NOT_POLLED)
+        self.lbl_gpu_pow.setToolTip(_GPU_SLEEP_TOOLTIP if gpu_pow_sleep else '')
+        if t.cpu_name:
+            self.lbl_cpu_model.setText(t.cpu_name)
+        gpu_label, gpu_tip = _gpu_model_display(t.gpu_name, gpu_source)
+        self.lbl_gpu_model.setText(gpu_label)
+        self.lbl_gpu_model.setToolTip(gpu_tip)
 
     def _fix_cpu_sensor(self):
         """CPU 温度横幅的点击处理: 缺驱动就一键装, 缺权限就说清怎么提权。"""
@@ -2955,6 +3219,44 @@ class ControlPage(QWidget):
         self.ctx['cfg'].save()
         self.ctx['main'].apply_hotkey_setting(on)
 
+    def _sleep_quiet_toggled(self, on):
+        cfg = self.ctx['cfg']
+        cfg.sleep_quiet_enabled = bool(on)
+        cfg.save()
+        self.tgl_sleep_rgb_off.setEnabled(bool(on))
+
+    def _sleep_rgb_toggled(self, on):
+        cfg = self.ctx['cfg']
+        cfg.sleep_rgb_off = bool(on)
+        cfg.save()
+
+    def _github_mirror_changed(self):
+        cfg = self.ctx['cfg']
+        mode = str(self.cmb_github_mirror.currentData() or 'direct')
+        cfg.github_mirror = mode
+        if hasattr(cfg, '_normalize'):
+            cfg._normalize()
+        cfg.save()
+        self.row_github_mirror_custom.setVisible(cfg.github_mirror == 'custom')
+
+    def _github_mirror_custom_committed(self):
+        cfg = self.ctx['cfg']
+        raw = self.ed_github_mirror_custom.text().strip()
+        if not raw:
+            cfg.github_mirror_custom = ''
+            cfg.save()
+            self.lbl_github_mirror_hint.setText('已清空自定义前缀，将暂不重写域名。')
+            return
+        cleaned = validate_mirror_prefix(raw)
+        if not cleaned:
+            self.ed_github_mirror_custom.setText(str(getattr(cfg, 'github_mirror_custom', '') or ''))
+            self.lbl_github_mirror_hint.setText('前缀无效：须以 https:// 开头且不能含空格、@ 或 ?/#，已保留上次有效值。')
+            return
+        cfg.github_mirror_custom = cleaned
+        cfg.save()
+        self.ed_github_mirror_custom.setText(cleaned)
+        self.lbl_github_mirror_hint.setText(f'已保存自定义镜像前缀：{cleaned}')
+
     _AUTOSTART_TASK = 'AlpToolbox'   # 任务计划名 (ASCII, 规避 schtasks/控制台编码坑)
 
     def _autostart_exe(self) -> str:
@@ -3092,17 +3394,529 @@ class ControlPage(QWidget):
         tip = '先读取自启动状态' if state is None else '先开启「开机自启动」'
         _dim_widget(self.row_autostart_min, state is not True, tip)
 
-    # ---- 性能浮窗 (0.2.1, 对齐 NVIDIA 统计数据浮层) ----
-    def _build_overlay_tab(self, cfg):
+    def _build_extensions_tab(self, cfg):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        self.extensions_panel = ExtensionsPanel()
+        simulated = bool(self.ctx.get('simulated'))
+
+        from brb02.gui.extension_installer import PluginCatalogFetcher
+        from brb02.update_check import AssetDownloader
+        self._ext_remote_meta = None
+        self._ext_update_available = False
+        self._ext_restart_pending = False
+        self._ext_busy = False
+        self._ext_install_proc = None
+        self._ext_install_started_at = 0.0
+        self._ext_install_timer = QTimer(self)
+        self._ext_install_timer.setInterval(400)
+        self._ext_install_timer.timeout.connect(self._ext_poll_installer)
+        self._ext_uninstall_proc = None
+        self._ext_uninstall_started_at = 0.0
+        self._ext_uninstall_timer = QTimer(self)
+        self._ext_uninstall_timer.setInterval(400)
+        self._ext_uninstall_timer.timeout.connect(self._ext_poll_uninstaller)
+        self._ext_catalog_fetcher = PluginCatalogFetcher(self)
+        self._ext_catalog_fetcher.done.connect(self._on_ext_catalog_done)
+        self._ext_catalog_fetcher.fail.connect(self._on_ext_catalog_fail)
+        self._ext_downloader = AssetDownloader(self)
+        self._ext_downloader.progress.connect(self._on_ext_dl_progress)
+        self._ext_downloader.done.connect(self._on_ext_dl_done)
+        self._ext_downloader.fail.connect(self._on_ext_dl_fail)
+        self.destroyed.connect(self._ext_cleanup)
+        self.extensions_panel.btn_refresh.setEnabled(not simulated)
+        self.extensions_panel.btn_refresh.clicked.connect(self._ext_refresh_extensions)
+        self.extensions_panel.btn_check_updates.setEnabled(not simulated)
+        self.extensions_panel.btn_check_updates.clicked.connect(self._ext_check_updates)
+
+        self._populate_extensions_cards()
+        layout.addWidget(self.extensions_panel, 1)
+        return page
+
+    def _populate_extensions_cards(self, status_msg: str = '') -> None:
+        cfg = self.ctx['cfg']
+        self.extensions_panel.clear_cards()
+        for stale_attr in ('tgl_overlay', 'tgl_ov_drag', 'btn_fps_selftest'):
+            if hasattr(self, stale_attr):
+                delattr(self, stale_attr)
+        ov_obj = self._overlay_obj()
+        installed = ov_obj is not None
+        binary_path = getattr(getattr(ov_obj, 'fps_monitor', None), 'binary_path', None) if installed else None
+        info = overlay_extension_info(binary=binary_path, installed=installed)
+        theme_tokens = self.ctx.get('theme')
+        dark = bool(getattr(cfg, 'dark', self.ctx.get('dark', False)))
+        accent = getattr(theme_tokens, 'primary', '#ff4b26' if dark else '#2f6df6')
+        simulated = bool(self.ctx.get('simulated'))
+        if installed:
+            self.tgl_overlay = Toggle(bool(getattr(cfg, 'overlay_enabled', False)))
+            self.tgl_overlay.toggled = self._ov_enabled_toggled
+            toggle_widget = self.tgl_overlay
+            status = 'running' if (not simulated and bool(getattr(cfg, 'overlay_enabled', False))) else 'ready'
+            card = ExtensionCard(
+                ext_id=info['id'],
+                name=info['name'],
+                version=info.get('installed_version') or info['version'],
+                mode_label=info['mode_label'],
+                description=info['description'],
+                status=status,
+                toggle_widget=toggle_widget,
+                installed=True,
+                icon_kind='overlay',
+                accent_color=accent,
+                primary_label='检查更新',
+                on_primary=self._ext_primary_installed_clicked,
+                primary_enabled=not simulated,
+                secondary_label='卸载',
+                on_secondary=lambda _=False, meta=info: self._ext_uninstall_overlay(meta),
+                secondary_enabled=not simulated,
+                expanded=True,
+                keywords=info['keywords'],
+            )
+            self._build_overlay_settings(cfg, card.drawer_layout, include_enable_toggle=False, as_subcards=True)
+        else:
+            inert_toggle = Toggle(False)
+            inert_toggle.setEnabled(False)
+            inert_toggle.setToolTip(f'请先安装 {INSTALLER_NAME}')
+            card = ExtensionCard(
+                ext_id=info['id'],
+                name=info['name'],
+                version=info['version'],
+                mode_label=info['mode_label'],
+                description=info['description'],
+                status='absent',
+                toggle_widget=inert_toggle,
+                installed=False,
+                icon_kind='overlay',
+                accent_color=accent,
+                primary_label='一键安装',
+                on_primary=self._ext_start_install_overlay,
+                primary_enabled=not simulated,
+                secondary_label='获取扩展',
+                on_secondary=lambda _=False, url=info['plugins_url']: self._ext_open_url(url),
+                secondary_enabled=not simulated,
+                expanded=True,
+                keywords=info['keywords'],
+            )
+            if card.btn_primary is not None:
+                card.btn_primary.setToolTip('自动下载官方安装器、校验 SHA-256 并运行安装（安装后立即热加载）')
+            if card.btn_secondary is not None:
+                card.btn_secondary.setToolTip('打开官方插件仓库（starsinking07/alp-toolbox-plugins）')
+            notice = QFrame()
+            notice.setObjectName('ExtNoticeBox')
+            nh = QHBoxLayout(notice)
+            nh.setContentsMargins(14, 12, 14, 12)
+            nh.setSpacing(12)
+            nc = QVBoxLayout()
+            nc.setSpacing(3)
+            self.lbl_ext_notice_title = QLabel('未检测到官方性能浮窗扩展')
+            self.lbl_ext_notice_title.setObjectName('RowTitle')
+            self.lbl_ext_notice_desc = QLabel(
+                f'点击右上角「一键安装」自动下载并校验安装 {INSTALLER_NAME}，'
+                f'安装或手动安装后点击「⟳ 刷新扩展」即可直接热加载，无需重启工具箱。\n'
+                f'校验目录：{info["install_dir_hint"]}'
+            )
+            self.lbl_ext_notice_desc.setObjectName('RowDesc')
+            self.lbl_ext_notice_desc.setWordWrap(True)
+            nc.addWidget(self.lbl_ext_notice_title)
+            nc.addWidget(self.lbl_ext_notice_desc)
+            nh.addLayout(nc, 1)
+            self.btn_ext_rescan = QPushButton('⟳ 刷新扩展')
+            self.btn_ext_rescan.setObjectName('ExtActionBtn')
+            self.btn_ext_rescan.setMinimumHeight(32)
+            self.btn_ext_rescan.setCursor(Qt.PointingHandCursor)
+            self.btn_ext_rescan.setEnabled(not simulated)
+            self.btn_ext_rescan.clicked.connect(self._ext_rescan_overlay)
+            nh.addWidget(self.btn_ext_rescan, 0, Qt.AlignVCenter)
+            card.drawer_layout.addWidget(notice)
+
+        self.overlay_ext_card = card
+        self.extensions_panel.add_card(card)
+        for toggle in card.findChildren(Toggle):
+            try:
+                toggle.set_dark(dark, accent)
+            except Exception:
+                pass
+        main = self.ctx.get('main')
+        if main is not None and hasattr(main, 'appearance_accent'):
+            from .theme import appearance_colors
+            colors = appearance_colors(dark, main.appearance_accent(),
+                                       liquid=getattr(cfg, 'appearance_card_style', 'solid') == 'liquid')
+            for combo in card.findChildren(QComboBox):
+                style_combo_popup(combo, colors)
+        if status_msg:
+            card.set_progress(status_msg, None)
+
+    def rebuild_extensions_tab(self, status_msg: str = '') -> None:
+        if not hasattr(self, 'extensions_panel'):
+            return
+        self._ext_restart_pending = False
+        if not getattr(self, '_ext_busy', False):
+            self._ext_set_busy(False)
+        self._populate_extensions_cards(status_msg=status_msg)
+
+    def _ext_cleanup(self) -> None:
+        for timer_name in ('_ext_install_timer', '_ext_uninstall_timer'):
+            try:
+                getattr(self, timer_name).stop()
+            except Exception:
+                pass
+        for proc_name in ('_ext_install_proc', '_ext_uninstall_proc'):
+            proc = getattr(self, proc_name, None)
+            setattr(self, proc_name, None)
+            if proc is not None and hasattr(proc, 'close'):
+                try:
+                    proc.close()
+                except Exception:
+                    pass
+        try:
+            self._ext_catalog_fetcher.abort()
+        except Exception:
+            pass
+        try:
+            self._ext_downloader.abort()
+        except Exception:
+            pass
+
+    def _ext_primary_label(self, card) -> str:
+        if card.installed:
+            if getattr(self, '_ext_update_available', False):
+                ver = str((self._ext_remote_meta or {}).get('version') or '').strip()
+                return f'一键更新 v{ver}' if ver else '一键更新'
+            return '检查更新'
+        return '一键安装'
+
+    def _ext_mirror_settings(self) -> tuple[str, str]:
+        cfg = self.ctx.get('cfg')
+        mirror = str(getattr(cfg, 'github_mirror', 'direct') or 'direct')
+        custom = str(getattr(cfg, 'github_mirror_custom', '') or '')
+        return mirror, custom
+
+    def _ext_set_busy(self, busy: bool) -> None:
+        self._ext_busy = bool(busy)
+        simulated = bool(self.ctx.get('simulated'))
+        card = getattr(self, 'overlay_ext_card', None)
+        if hasattr(self, 'extensions_panel'):
+            self.extensions_panel.btn_refresh.setEnabled(not busy and not simulated)
+            self.extensions_panel.btn_check_updates.setEnabled(not busy and not simulated)
+        if card is not None and card.btn_primary is not None:
+            card.btn_primary.setEnabled(not busy and not simulated)
+
+    def _ext_check_updates(self) -> None:
+        if self.ctx.get('simulated') or self._ext_busy or getattr(self, '_ext_restart_pending', False):
+            return
+        card = self.overlay_ext_card
+        self._ext_set_busy(True)
+        card.set_progress('正在获取官方扩展目录…', -1)
+        mirror, custom = self._ext_mirror_settings()
+        self._ext_catalog_fetcher.fetch(mirror=mirror, mirror_custom=custom)
+
+    def _on_ext_catalog_done(self, plugins: list) -> None:
+        from brb02.update_check import is_newer
+        self._ext_set_busy(False)
+        if getattr(self, '_ext_restart_pending', False):
+            return
+        card = self.overlay_ext_card
+        entry = overlay_extension.select_catalog_plugin(plugins, overlay_extension.EXTENSION_ID)
+        if not entry:
+            card.set_progress('目录中未找到性能浮窗扩展条目，可点击「获取扩展」前往仓库查看', None)
+            return
+        self._ext_remote_meta = entry
+        remote_ver = str(entry.get('version') or overlay_extension.EXTENSION_VERSION)
+        if card.installed:
+            local_ver = (
+                overlay_extension.installed_overlay_version()
+                or overlay_extension.EXTENSION_VERSION
+            )
+            if is_newer(remote_ver, local_ver):
+                self._ext_update_available = True
+                if card.btn_primary is not None:
+                    card.btn_primary.setText(f'一键更新 v{remote_ver}')
+                card.set_progress(
+                    f'发现新版官方性能浮窗扩展 v{remote_ver}（当前 v{local_ver}），点击「一键更新 v{remote_ver}」即可下载安装',
+                    None,
+                )
+            else:
+                self._ext_update_available = False
+                if card.btn_primary is not None:
+                    card.btn_primary.setText('检查更新')
+                card.set_progress(f'当前性能浮窗扩展已是最新版本（v{local_ver}）', None)
+        else:
+            if card.btn_primary is not None:
+                card.btn_primary.setText('一键安装')
+            card.set_progress(f'检测到可安装的官方性能浮窗 v{remote_ver}（附 SHA-256 校验），点击「一键安装」开始', None)
+
+    def _on_ext_catalog_fail(self, reason: str) -> None:
+        self._ext_set_busy(False)
+        self.overlay_ext_card.set_progress(f'检查扩展目录失败：{reason}（可直接点击「一键安装」使用内置直链，或「获取扩展」手动下载）', None)
+
+    def _ext_primary_installed_clicked(self) -> None:
+        if getattr(self, '_ext_update_available', False):
+            self._ext_start_install_overlay()
+        else:
+            self._ext_check_updates()
+
+    def _ext_effective_meta(self) -> dict:
+        fallback = overlay_extension.overlay_extension_info()
+        meta = dict(self._ext_remote_meta or {})
+        return {
+            'version': str(meta.get('version') or fallback['version']),
+            'installerName': str(meta.get('installerName') or fallback['installer_name']),
+            'downloadUrl': str(meta.get('downloadUrl') or fallback['download_url']),
+            'sha256': str(meta.get('sha256') or fallback['installer_sha256']),
+            'size': int(meta.get('size') or fallback['installer_size'] or 0),
+        }
+
+    def _ext_start_install_overlay(self) -> None:
+        if self.ctx.get('simulated') or self._ext_busy:
+            return
+        meta = self._ext_effective_meta()
+        name = Path(meta['installerName']).name or overlay_extension.INSTALLER_NAME
+        dest = Path(tempfile.gettempdir()) / name
+        self._ext_set_busy(True)
+        card = self.overlay_ext_card
+        if card.btn_primary is not None:
+            card.btn_primary.setText('下载中…')
+        card.set_progress(f'正在下载 {name} (0%)…', 0)
+        mirror, custom = self._ext_mirror_settings()
+        LOGBUF.write(f'[扩展] 开始下载性能浮窗扩展 v{meta["version"]}…')
+        self._ext_downloader.download(
+            meta['downloadUrl'],
+            str(dest),
+            expect_size=meta['size'],
+            mirror=mirror,
+            mirror_custom=custom,
+        )
+
+    def _on_ext_dl_progress(self, received: int, total: int) -> None:
+        if total > 0:
+            pct = max(0, min(100, received * 100 // total))
+            self.overlay_ext_card.set_progress(f'正在下载扩展安装包 ({pct}%)…', pct)
+        else:
+            self.overlay_ext_card.set_progress(f'正在下载扩展安装包 ({received // 1024} KB)…', -1)
+
+    def _on_ext_dl_fail(self, reason: str) -> None:
+        self._ext_set_busy(False)
+        card = self.overlay_ext_card
+        if card.btn_primary is not None:
+            card.btn_primary.setText(self._ext_primary_label(card))
+        card.set_progress(f'下载扩展失败：{reason}，可重试或点击「获取扩展」手动下载', None)
+        LOGBUF.write(f'[扩展] 下载失败: {reason}')
+
+    def _on_ext_dl_done(self, path: str) -> None:
+        meta = self._ext_effective_meta()
+        ok, info = overlay_extension.verify_installer_file(
+            path,
+            expected_sha256=meta['sha256'],
+            expected_size=meta['size'],
+        )
+        card = self.overlay_ext_card
+        if not ok:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            self._ext_set_busy(False)
+            if card.btn_primary is not None:
+                card.btn_primary.setText(self._ext_primary_label(card))
+            card.set_progress(f'安装包校验失败：{info}，已删除并取消安装', None)
+            LOGBUF.write(f'[扩展] 安装包校验失败: {info}')
+            return
+
+        from brb02.gui.extension_installer import launch_overlay_installer
+        card.set_progress('SHA-256 校验通过，正在运行安装器…', -1)
+        proc, err = launch_overlay_installer(path)
+        if err or proc is None:
+            self._ext_set_busy(False)
+            if card.btn_primary is not None:
+                card.btn_primary.setText(self._ext_primary_label(card))
+            err_text = err or '未知错误'
+            card.set_progress(f'启动安装器失败：{err_text}', None)
+            LOGBUF.write(f'[扩展] 启动安装器失败: {err_text}')
+            return
+        self._ext_install_proc = proc
+        self._ext_install_started_at = time.monotonic()
+        self._ext_install_timer.start()
+
+    def _ext_poll_installer(self) -> None:
+        proc = self._ext_install_proc
+        if proc is None:
+            self._ext_install_timer.stop()
+            return
+        elapsed = time.monotonic() - self._ext_install_started_at
+        rc = proc.poll()
+        if rc is None:
+            if elapsed > 90.0:
+                self._ext_finish_install(False, '安装等待超时，请确认系统提示或点「⟳ 重新检测」')
+            return
+        self._ext_install_timer.stop()
+        if rc != 0:
+            self._ext_finish_install(False, f'安装器退出码异常 ({rc})，请确认已关闭占用程序后重试')
+        else:
+            self._ext_finish_install(True, '')
+
+    def _ext_finish_install(self, completed: bool, custom_msg: str) -> None:
+        self._ext_install_timer.stop()
+        proc, self._ext_install_proc = self._ext_install_proc, None
+        if proc is not None and hasattr(proc, 'close'):
+            try:
+                proc.close()
+            except Exception:
+                pass
+        self._ext_set_busy(False)
+        card = self.overlay_ext_card
+        binary = overlay_extension.overlay_extension_binary()
+        if completed and binary:
+            self._ext_update_available = False
+            LOGBUF.write(f'[扩展] 性能浮窗扩展安装校验成功: {binary}')
+            main = self.ctx.get('main')
+            if main is not None and hasattr(main, 'reload_extensions'):
+                main.reload_extensions(notify_engine=True)
+                self.rebuild_extensions_tab('安装并校验完成，已自动热加载性能浮窗扩展，现在即可直接开启！')
+                return
+            self._ext_restart_pending = True
+            if hasattr(self, 'extensions_panel'):
+                self.extensions_panel.btn_check_updates.setEnabled(False)
+            if hasattr(self, 'lbl_ext_notice_title'):
+                self.lbl_ext_notice_title.setText('已安装并校验官方性能浮窗扩展')
+            if hasattr(self, 'lbl_ext_notice_desc'):
+                self.lbl_ext_notice_desc.setText(
+                    f'已校验扩展程序：{binary}\n点击「⟳ 刷新扩展」或重开工具箱后即可启用性能浮窗。'
+                )
+            if card.btn_primary is not None:
+                if getattr(sys, 'frozen', False) and hasattr(self.ctx.get('worker'), 'request_app_restart'):
+                    card.btn_primary.setText('立即重启启用')
+                    try:
+                        card.btn_primary.clicked.disconnect()
+                    except Exception:
+                        pass
+                    card.btn_primary.clicked.connect(self._ext_restart_toolbox)
+                else:
+                    card.btn_primary.setText('已安装（点刷新启用）')
+                    card.btn_primary.setEnabled(False)
+            card.set_progress('安装完成并已通过 PresentMon SHA-256 校验！', None)
+            return
+        if card.btn_primary is not None:
+            card.btn_primary.setText(self._ext_primary_label(card))
+        msg = custom_msg or '安装器已退出，但未检测到已校验的扩展程序；可重试或点「⟳ 刷新扩展」'
+        card.set_progress(msg, None)
+        LOGBUF.write(f'[扩展] {msg}')
+
+    def _ext_restart_toolbox(self) -> None:
+        worker = self.ctx.get('worker')
+        if worker is not None and hasattr(worker, 'request_app_restart'):
+            worker.request_app_restart()
+
+    def _ext_open_url(self, url: str):
+        if self.ctx.get('simulated'):
+            return
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        cfg = self.ctx.get('cfg')
+        target = str(url)
+        if target.startswith('https://'):
+            target = overlay_extension.resolve_plugins_url(
+                target,
+                mirror=str(getattr(cfg, 'github_mirror', 'direct') or 'direct'),
+                mirror_custom=str(getattr(cfg, 'github_mirror_custom', '') or ''),
+            )
+        QDesktopServices.openUrl(QUrl(target))
+
+    def _ext_refresh_extensions(self) -> None:
+        if self.ctx.get('simulated') or getattr(self, '_ext_busy', False):
+            return
+        main = self.ctx.get('main')
+        if main is not None and hasattr(main, 'reload_extensions'):
+            loaded = bool(main.reload_extensions(notify_engine=True))
+        else:
+            self.rebuild_extensions_tab()
+            loaded = self._overlay_obj() is not None
+        msg = (
+            '已热加载性能浮窗扩展，可直接开启使用，无需重启工具箱'
+            if loaded
+            else '已刷新扩展状态：当前未安装性能浮窗扩展'
+        )
+        card = getattr(self, 'overlay_ext_card', None)
+        if card is not None and hasattr(card, 'set_progress'):
+            card.set_progress(msg, None)
+        LOGBUF.write(f'[扩展] {msg}')
+
+    def _ext_rescan_overlay(self):
+        self._ext_refresh_extensions()
+
+    def _ext_poll_uninstaller(self) -> None:
+        proc = getattr(self, '_ext_uninstall_proc', None)
+        if proc is None:
+            self._ext_uninstall_timer.stop()
+            return
+        elapsed = time.monotonic() - getattr(self, '_ext_uninstall_started_at', 0.0)
+        rc = proc.poll()
+        if rc is None:
+            if elapsed > 120.0:
+                self._ext_finish_uninstall(timed_out=True)
+            return
+        self._ext_finish_uninstall(timed_out=False)
+
+    def _ext_finish_uninstall(self, *, timed_out: bool = False) -> None:
+        self._ext_uninstall_timer.stop()
+        proc, self._ext_uninstall_proc = getattr(self, '_ext_uninstall_proc', None), None
+        if proc is not None and hasattr(proc, 'close'):
+            try:
+                proc.close()
+            except Exception:
+                pass
+        self._ext_set_busy(False)
+        self._ext_refresh_extensions()
+        if timed_out:
+            card = getattr(self, 'overlay_ext_card', None)
+            if card is not None:
+                card.set_progress('卸载等待超时；如已完成卸载，请点击右上角「⟳ 刷新扩展」更新状态', None)
+
+    def _ext_uninstall_overlay(self, info: dict):
+        if self.ctx.get('simulated'):
+            return
+        from PySide6.QtWidgets import QMessageBox
+        ans = QMessageBox.question(
+            self,
+            '卸载性能浮窗扩展',
+            '卸载前将自动停止并热卸载性能浮窗（无需退出工具箱），随后移除独立采集器 PresentMon 扩展。\n是否立即卸载？',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        main = self.ctx.get('main')
+        if main is not None and hasattr(main, 'unload_overlay'):
+            main.unload_overlay(persist=True)
+        uninstaller = info.get('uninstaller')
+        if uninstaller and os.path.isfile(uninstaller):
+            from brb02.gui.extension_installer import launch_overlay_installer
+            self._ext_set_busy(True)
+            card = getattr(self, 'overlay_ext_card', None)
+            if card is not None:
+                card.set_progress('已停止性能浮窗，正在卸载扩展…', -1)
+            proc, err = launch_overlay_installer(uninstaller, parameters='/S')
+            if proc is not None and not err:
+                self._ext_uninstall_proc = proc
+                self._ext_uninstall_started_at = time.monotonic()
+                self._ext_uninstall_timer.start()
+                return
+            self._ext_set_busy(False)
+            self._ext_refresh_extensions()
+            if card is not None and err:
+                card.set_progress(f'启动卸载程序失败：{err}', None)
+                return
+        self._ext_open_url('ms-settings:appsfeatures')
+
+    def _build_overlay_settings(self, cfg, ov_lay, *, include_enable_toggle: bool = True, as_subcards: bool = False):
         from brb02.overlay import OVERLAY_ITEM_DEFS, PRESET_COORDS
-        ovw = QWidget()
-        ov_lay = QVBoxLayout(ovw)
-        ov_lay.setContentsMargins(0, 0, 0, 0)
-        ov_lay.setSpacing(10)
+        section_factory = make_extension_subcard if as_subcards else _card
 
         # 卡片 0: FPS 采集诊断 (PresentMon 需要管理员权限创建 ETW 会话;
         # 不显示 FPS 时必须能一眼看出卡在哪一步, 而不是对着 -- 猜)
-        card_fps, _, c_fps = _card(
+        card_fps, _, c_fps = section_factory(
             'FPS 采集 (PresentMon)',
             'FPS 由 Intel PresentMon 通过 ETW 事件流采集（零进程注入，需管理员权限）。'
             '点击「自检」会限时采集 3 秒并显示真实结果。')
@@ -3179,16 +3993,17 @@ class ControlPage(QWidget):
         ov_lay.addWidget(card_fps)
 
         # 卡片 1: 浮窗总控 + 拖动解锁 + 样式预设 + 全屏独占边界说明
-        card_main, _, c_main = _card(
-            '性能浮窗',
+        card_main, _, c_main = section_factory(
+            '浮窗显示与行为' if as_subcards else '性能浮窗',
             '在桌面与「无边框窗口化」游戏上显示实时帧率 / 温度 / 占用 / 散热器转速，'
             '支持 Ctrl+Alt+F3 全局快捷键与托盘菜单一键开关。')
-        self.tgl_overlay = Toggle(bool(getattr(cfg, 'overlay_enabled', False)))
-        self.tgl_overlay.toggled = self._ov_enabled_toggled
-        c_main.addWidget(_setting_row(
-            '启用性能浮窗',
-            '开启后常驻置顶显示 (快捷键 Ctrl+Alt+F3 · 托盘菜单可随时开关)',
-            '📊', self.tgl_overlay))
+        if include_enable_toggle:
+            self.tgl_overlay = Toggle(bool(getattr(cfg, 'overlay_enabled', False)))
+            self.tgl_overlay.toggled = self._ov_enabled_toggled
+            c_main.addWidget(_setting_row(
+                '启用性能浮窗',
+                '开启后常驻置顶显示 (快捷键 Ctrl+Alt+F3 · 托盘菜单可随时开关)',
+                '📊', self.tgl_overlay))
 
         self.tgl_ov_drag = Toggle(False)
         self.tgl_ov_drag.toggled = self._ov_drag_toggled
@@ -3277,7 +4092,7 @@ class ControlPage(QWidget):
         ov_lay.addWidget(card_main)
 
         # 卡片 2: 浮窗信息设置 (严格对齐 N 卡截图 7 项)
-        card_cfg, _, c_cfg = _card('浮窗信息设置', '对齐 NVIDIA 统计数据浮窗设置：位置 / 布局 / 背景不透明度 / 字体')
+        card_cfg, _, c_cfg = section_factory('浮窗信息设置', '对齐 NVIDIA 统计数据浮窗设置：位置 / 布局 / 背景不透明度 / 字体')
 
         self._ov_presets = [
             ('左上', 'top_left'),
@@ -3375,7 +4190,7 @@ class ControlPage(QWidget):
         ov_lay.addWidget(card_cfg)
 
         # 卡片 3: 显示项自选 (10 项独立开关)
-        card_items, _, c_items = _card('显示项自选', '勾选要在性能浮窗中展示的实时指标 (1 Hz 低频刷新，CPU 占用 < 1%)')
+        card_items, _, c_items = section_factory('显示项自选', '勾选要在性能浮窗中展示的实时指标 (1 Hz 低频刷新，CPU 占用 < 1%)')
         grid_it = QGridLayout()
         grid_it.setHorizontalSpacing(18)
         grid_it.setVerticalSpacing(10)
@@ -3394,7 +4209,8 @@ class ControlPage(QWidget):
         btn_reset_items.clicked.connect(self._ov_reset_default_items)
         c_items.addWidget(btn_reset_items)
         ov_lay.addWidget(card_items)
-        ov_lay.addStretch(1)
+        if not as_subcards:
+            ov_lay.addStretch(1)
 
         ov = self.ctx.get('overlay')
         if ov is not None:
@@ -3406,35 +4222,27 @@ class ControlPage(QWidget):
                 ov.metricsUpdated.connect(self._fps_on_metrics)
             except Exception:
                 pass
-        return ovw
-
     # ---- FPS 采集诊断 ----
     def _fps_on_metrics(self, metrics: dict):
-        """每次浮窗 1Hz 采样后刷新采集器状态行 (纯内存读取, 零阻塞)。"""
-        ov = self._overlay_obj()
+        """使用浮窗快照更新 FPS 状态行。"""
         lbl = getattr(self, 'lbl_fps_status', None)
-        if lbl is None or ov is None:
+        if lbl is None:
             return
-        mon = getattr(ov, 'fps_monitor', None)
-        if mon is None:
-            return
-        try:
-            diag = mon.diagnose()
-        except Exception:
-            return
-        fps = (metrics or {}).get('fps')
-        txt = diag['status_text']
+        status = metrics['fps_status']
+        fps = metrics['fps']
+        from brb02.fps_monitor import STATUS_TEXT
+        txt = STATUS_TEXT.get(status, status)
         if fps:
-            low1 = (metrics or {}).get('fps1low')
             txt = f'{txt} · 当前 {fps} FPS'
-            if low1:
-                txt += f' · 1% 低 {low1}'
-            app = (metrics or {}).get('app')
-            if app:
-                txt += f' · {app}'
-        elif diag['status'] == 'running':
-            txt = f'{txt} · 等待呈现事件 ({diag["frame_rows"]} 帧)'
-        lbl.setText(txt)
+            if metrics['fps1low']:
+                txt += f' · 1% 低 {metrics["fps1low"]}'
+            if metrics['app']:
+                txt += f' · {metrics["app"]}'
+        elif status == 'running':
+            frames = metrics['fps_diagnostics'].get('frame_rows', 0)
+            txt = f'{txt} · 等待呈现事件 ({frames} 帧)'
+        if lbl.text() != txt:
+            lbl.setText(txt)
 
     def _fps_run_selftest(self):
         """后台线程跑 PresentMon 限时采集 (GUI 主线程零阻塞), 结果经信号回填。"""
@@ -3808,16 +4616,27 @@ class ControlPage(QWidget):
         main = self.ctx.get('main')
         return getattr(main, 'overlay', None)
 
+    def _sync_overlay_extension_card(self, on: bool):
+        card = getattr(self, 'overlay_ext_card', None)
+        if card is not None and card.installed:
+            card.set_status('running' if (on and not self.ctx.get('simulated')) else 'ready')
+        panel = getattr(self, 'extensions_panel', None)
+        if panel is not None:
+            panel.apply_filters()
+
     def sync_overlay_state(self, on: bool):
         """托盘或快捷键切换浮窗时，同步设置页开关状态。"""
-        if hasattr(self, 'tgl_overlay'):
-            self.tgl_overlay.blockSignals(True)
-            self.tgl_overlay.setChecked(bool(on))
-            self.tgl_overlay.blockSignals(False)
-        if not on and hasattr(self, 'tgl_ov_drag') and self.tgl_ov_drag.isChecked():
-            self.tgl_ov_drag.blockSignals(True)
-            self.tgl_ov_drag.setChecked(False)
-            self.tgl_ov_drag.blockSignals(False)
+        tgl = getattr(self, 'tgl_overlay', None)
+        if tgl is not None and _qt_valid(tgl):
+            tgl.blockSignals(True)
+            tgl.setChecked(bool(on))
+            tgl.blockSignals(False)
+        drag = getattr(self, 'tgl_ov_drag', None)
+        if not on and drag is not None and _qt_valid(drag) and drag.isChecked():
+            drag.blockSignals(True)
+            drag.setChecked(False)
+            drag.blockSignals(False)
+        self._sync_overlay_extension_card(bool(on))
 
     def _ov_enabled_toggled(self, on: bool):
         main = self.ctx.get('main')
@@ -3830,11 +4649,13 @@ class ControlPage(QWidget):
             ov = self._overlay_obj()
             if ov is not None:
                 ov.set_overlay_enabled(bool(on))
+            self._sync_overlay_extension_card(bool(on))
 
     def _ov_drag_toggled(self, on: bool):
         ov = self._overlay_obj()
-        if on and not self.ctx['cfg'].overlay_enabled:
-            self.tgl_overlay.setChecked(True)
+        tgl = getattr(self, 'tgl_overlay', None)
+        if on and not self.ctx['cfg'].overlay_enabled and tgl is not None and _qt_valid(tgl):
+            tgl.setChecked(True)
             self._ov_enabled_toggled(True)
         if ov is not None:
             ov.set_draggable(bool(on))
@@ -4308,13 +5129,6 @@ class AboutPage(QWidget):
         btns.addStretch(1)
         cv.addLayout(btns)
 
-        btns2 = QHBoxLayout()
-        self.b_sponsor = QPushButton('♡ 赞助支持')
-        self.b_sponsor.clicked.connect(self._sponsor)
-        btns2.addWidget(self.b_sponsor)
-        btns2.addStretch(1)
-        cv.addLayout(btns2)
-
         self.lbl_update_hint = QLabel('检查更新只读取 GitHub Releases 公开信息, 不上传任何本机数据。')
         self.lbl_update_hint.setObjectName('CardHint')
         self.lbl_update_hint.setWordWrap(True)
@@ -4560,6 +5374,15 @@ class AboutPage(QWidget):
         self._set_pill(self.pill_latest, '最新 —', self._PILL_NEUTRAL)
         self.lbl_update_hint.setText('更新通道已切换, 点击「检查更新」。')
 
+    def _mirror_settings(self) -> tuple[str, str]:
+        cfg = self.ctx.get('cfg')
+        if cfg is None:
+            return 'direct', ''
+        return (
+            str(getattr(cfg, 'github_mirror', 'direct') or 'direct'),
+            str(getattr(cfg, 'github_mirror_custom', '') or ''),
+        )
+
     def _check_update(self):
         if self._checking:
             return
@@ -4573,8 +5396,17 @@ class AboutPage(QWidget):
         self._checking = True
         self.b_check.setEnabled(False)
         self.b_check.setText('检查中…')
-        self.lbl_update_hint.setText('正在从 GitHub 获取最新版本…')
-        self._checker.check('stable' if self.cmb_channel.currentIndex() == 0 else 'pre')
+        mirror, custom = self._mirror_settings()
+        using_mirror = bool(resolve_mirror_prefix(mirror, custom))
+        self.lbl_update_hint.setText(
+            '正在通过镜像加速源从 GitHub 获取最新版本…'
+            if using_mirror else '正在从 GitHub 获取最新版本…'
+        )
+        self._checker.check(
+            'stable' if self.cmb_channel.currentIndex() == 0 else 'pre',
+            mirror=mirror,
+            mirror_custom=custom,
+        )
 
     def _on_release(self, rel):
         self._checking = False
@@ -4616,9 +5448,12 @@ class AboutPage(QWidget):
         dest = os.path.join(tempfile.gettempdir(), rel['setup']['name'])
         self.b_install.setEnabled(False)
         self.b_install.setText('准备下载…')
+        mirror, custom = self._mirror_settings()
         LOGBUF.write(f"[更新] 开始下载 v{rel['version']} 安装包…")
         self._downloader.download(rel['setup']['url'], dest,
-                                  expect_size=rel['setup'].get('size') or 0)
+                                  expect_size=rel['setup'].get('size') or 0,
+                                  mirror=mirror,
+                                  mirror_custom=custom)
 
     def _on_dl_progress(self, received: int, total: int):
         if total > 0:
@@ -4647,11 +5482,9 @@ class AboutPage(QWidget):
     def _open_releases(self):
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
-        QDesktopServices.openUrl(QUrl(self._uc.RELEASES_URL))
-
-    def _sponsor(self):
-        from PySide6.QtWidgets import QMessageBox
-        QMessageBox.information(self, '赞助 Alp 工具箱', '你的使用就是最好的赞助')
+        mirror, custom = self._mirror_settings()
+        target = rewrite_github_url(self._uc.RELEASES_URL, mirror, custom)
+        QDesktopServices.openUrl(QUrl(target))
 
     # ---- 运行日志 ----
     def _refresh_log(self):

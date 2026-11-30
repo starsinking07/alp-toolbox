@@ -82,15 +82,16 @@ def display_temperature(previous: float, sample: float) -> float:
 class TempReader:
     """后台线程更新温度/功耗, 属性线程安全读取。"""
 
-    def __init__(self, interval: float = 1.0, lhm_dir: str | None = None):
+    def __init__(self, interval: float = 1.0, lhm_dir: str | None = None, *, poll_gpu: bool = True):
         self.interval = interval
         self.cpu: float = 0.0
         self.gpu: float = 0.0
         self.gpu_hotspot: float | None = None   # NVIDIA 热点温度 (屏幕 ID06 疑似来源)
         self.cpu_name: str = ''
         self.gpu_name: str = ''
-        self.gpu_temp_source = 'init'
-        self.gpu_temp_reason = None
+        self._poll_gpu: bool = bool(poll_gpu)
+        self.gpu_temp_source = 'init' if self._poll_gpu else 'not_polled'
+        self.gpu_temp_reason = None if self._poll_gpu else 'not_polled'
         self.cpu_power: float | None = None    # W
         self.gpu_power: float | None = None    # W
         self.cpu_ok = False
@@ -115,6 +116,30 @@ class TempReader:
         self._stop = threading.Event()
         self._t: Optional[threading.Thread] = None
         self._lhm_dir = lhm_dir or _default_lhm_dir()
+
+    @property
+    def poll_gpu(self) -> bool:
+        with self._lock:
+            return self._poll_gpu
+
+    def _clear_gpu_fields_locked(self, *, gpu_source: str = 'not_polled',
+                                 gpu_reason: str | None = 'not_polled') -> None:
+        self.gpu = 0.0
+        self.gpu_hotspot = None
+        self.gpu_power = None
+        self.gpu_load = None
+        self.vram_used_gb = None
+        self.vram_total_gb = None
+        self.gpu_temp_source = gpu_source
+        self.gpu_temp_reason = gpu_reason
+
+    def set_poll_gpu(self, enabled: bool) -> None:
+        """动态开启或关闭 LHM GPU 轮询, 关闭时立即停止调用 GPU 硬件 Update() 并清空缓存。"""
+        flag = bool(enabled)
+        with self._lock:
+            self._poll_gpu = flag
+            if not flag:
+                self._clear_gpu_fields_locked()
 
     def start(self):
         # 幂等: 重复 start 会起两个 LHM 读者 (双倍 CPU 占用 + 双份驱动句柄)
@@ -213,7 +238,8 @@ class TempReader:
 
         computer = Hardware.Computer()
         computer.IsCpuEnabled = True
-        computer.IsGpuEnabled = True
+        gpu_enabled = self.poll_gpu
+        computer.IsGpuEnabled = gpu_enabled
         try:                                  # 参数页 (0.1.8): 内存占用 + 磁盘活动
             computer.IsMemoryEnabled = True
             computer.IsStorageEnabled = True
@@ -225,82 +251,105 @@ class TempReader:
         # Open 里的硬件枚举, 看这一行日志即可判断, 不必再靠截图猜。
         LOGBUF.write(f'[温度] LHM {self.lhm_version} 就绪: '
                      f'CLR {t_clr:.1f}s + Open {time.time() - t_open:.1f}s '
-                     f'= 合计 {time.time() - t_start:.1f}s')
+                     f'= 合计 {time.time() - t_start:.1f}s (GPU初始轮询={gpu_enabled})')
 
-        while not self._stop.is_set():
-            cpu = 0.0
-            gpu = 0.0
-            gpu_hs = None
-            cpu_p = None
-            gpu_p = None
-            gpus = []
-            cpu_l = gpu_l = ram_u = disk_a = None
-            gpu_temp_source = 'unavailable'
-            gpu_temp_reason = 'no_adapter'
-            cpu_name = ''
-            gpu_name = ''
+        try:
+            while not self._stop.is_set():
+                want_gpu = self.poll_gpu
+                if want_gpu != gpu_enabled:
+                    try:
+                        computer.IsGpuEnabled = want_gpu
+                        gpu_enabled = want_gpu
+                    except Exception as e:
+                        LOGBUF.write(f'[温度] 切换 GPU 轮询={want_gpu} 失败: {e}')
+                self._poll_once(computer, poll_gpu=want_gpu)
+                self._stop.wait(self.interval)
+        finally:
             try:
-                cpu_hits = {}
-                for hw in computer.Hardware:
-                    hw.Update()
-                    ht = str(hw.HardwareType)
-                    hw_name = str(hw.Name)
-                    if 'Cpu' in ht:
-                        if not cpu_name:
-                            cpu_name = hw_name
-                        self._scan_cpu(hw, cpu_hits)
-                    if 'Gpu' in ht:
-                        g_temp, g_hs, g_power = self._scan_gpu(hw)
-                        gpus.append((hw_name, g_temp, g_hs, g_power, hw))
-                # CPU (Package 优先; 不再把所有传感器混起来取 max, 见 _pick_cpu)
-                cpu = self._pick_cpu(cpu_hits)
-                # GPU 选择: NVIDIA 优先, 其次 AMD, 再 Intel; 同厂商取温度高的
-                def _prio(name: str) -> int:
-                    n = name.lower()
-                    if 'nvidia' in n or 'geforce' in n or 'rtx' in n or 'gtx' in n:
-                        return 0
-                    if 'radeon' in n or 'amd' in n:
-                        return 1
-                    return 2
-                if gpus:
-                    gpus.sort(key=lambda x: (_prio(x[0]), -(x[1] or -1)))
-                    sel = gpus[0]
-                    gpu_name, gpu_temp, gpu_hs, gpu_p, selected = sel
-                    if gpu_temp is not None:
-                        gpu_temp_source, gpu_temp_reason = 'lhm', None
-                    elif str(selected.HardwareType) == 'GpuIntel':
-                        from .intel_gpu_temperature import read_temperature
-                        gpu_temp, result = read_temperature(str(selected.Identifier))
-                        if gpu_temp is not None:
-                            gpu_temp_source, gpu_temp_reason = 'wddm', None
-                        else:
-                            gpu_temp_reason = result
-                    else:
-                        gpu_temp_reason = 'no_lhm_temperature'
-                    gpu = gpu_temp or 0.0
-                # CPU 功耗单独扫
-                cpu_p = self._scan_cpu_power(computer)
-                # 负载体扫描 (0.1.8): CPU/GPU 负载 + 内存 + 磁盘
-                cpu_l, gpu_l, ram_u, disk_a = self._scan_extra(computer)
+                computer.Close()
             except Exception:
-                import traceback
-                traceback.print_exc()
-            with self._lock:
-                self.cpu, self.gpu = cpu, gpu
+                pass
+
+    def _poll_once(self, computer, *, poll_gpu: bool = True) -> None:
+        """执行单轮 LHM 扫描; 当 poll_gpu=False 时彻底跳过 GPU 硬件的 Update() 调用。"""
+        cpu = 0.0
+        gpu = 0.0
+        gpu_hs = None
+        cpu_p = None
+        gpu_p = None
+        gpus = []
+        cpu_l = gpu_l = ram_u = disk_a = None
+        gpu_temp_source = 'unavailable' if poll_gpu else 'not_polled'
+        gpu_temp_reason = 'no_adapter' if poll_gpu else 'not_polled'
+        cpu_name = ''
+        gpu_name = ''
+        try:
+            cpu_hits = {}
+            for hw in computer.Hardware:
+                ht = str(hw.HardwareType)
+                if 'Gpu' in ht and not poll_gpu:
+                    continue
+                hw.Update()
+                hw_name = str(hw.Name)
+                if 'Cpu' in ht:
+                    if not cpu_name:
+                        cpu_name = hw_name
+                    self._scan_cpu(hw, cpu_hits)
+                if 'Gpu' in ht:
+                    g_temp, g_hs, g_power = self._scan_gpu(hw)
+                    gpus.append((hw_name, g_temp, g_hs, g_power, hw))
+            # CPU (Package 优先; 不再把所有传感器混起来取 max, 见 _pick_cpu)
+            cpu = self._pick_cpu(cpu_hits)
+            # GPU 选择: NVIDIA 优先, 其次 AMD, 再 Intel; 同厂商取温度高的
+            def _prio(name: str) -> int:
+                n = name.lower()
+                if 'nvidia' in n or 'geforce' in n or 'rtx' in n or 'gtx' in n:
+                    return 0
+                if 'radeon' in n or 'amd' in n:
+                    return 1
+                return 2
+            if poll_gpu and gpus:
+                gpus.sort(key=lambda x: (_prio(x[0]), -(x[1] or -1)))
+                sel = gpus[0]
+                gpu_name, gpu_temp, gpu_hs, gpu_p, selected = sel
+                if gpu_temp is not None:
+                    gpu_temp_source, gpu_temp_reason = 'lhm', None
+                elif str(selected.HardwareType) == 'GpuIntel':
+                    from .intel_gpu_temperature import read_temperature
+                    gpu_temp, result = read_temperature(str(selected.Identifier))
+                    if gpu_temp is not None:
+                        gpu_temp_source, gpu_temp_reason = 'wddm', None
+                    else:
+                        gpu_temp_reason = result
+                else:
+                    gpu_temp_reason = 'no_lhm_temperature'
+                gpu = gpu_temp or 0.0
+            # CPU 功耗单独扫
+            cpu_p = self._scan_cpu_power(computer)
+            # 负载体扫描 (0.1.8): CPU/GPU 负载 + 内存 + 磁盘
+            cpu_l, gpu_l, ram_u, disk_a = self._scan_extra(computer, include_gpu=poll_gpu)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        with self._lock:
+            self.cpu = cpu
+            self.cpu_ok = cpu > 0
+            self.cpu_reason = REASON_OK if self.cpu_ok else self._cpu_fail_reason()
+            if cpu_name:
+                self.cpu_name = cpu_name
+            self.cpu_load, self.ram_used, self.disk_active = cpu_l, ram_u, disk_a
+            self.cpu_power = cpu_p
+            if poll_gpu and self._poll_gpu:
+                self.gpu = gpu
                 self.gpu_hotspot = gpu_hs
                 self.gpu_temp_source = gpu_temp_source
                 self.gpu_temp_reason = gpu_temp_reason
-                self.cpu_ok = cpu > 0
-                self.cpu_reason = REASON_OK if self.cpu_ok else self._cpu_fail_reason()
-                if cpu_name:
-                    self.cpu_name = cpu_name
                 if gpu_name:
                     self.gpu_name = gpu_name
-                self.cpu_load, self.gpu_load = cpu_l, gpu_l
-                self.ram_used, self.disk_active = ram_u, disk_a
-                self.cpu_power = cpu_p
+                self.gpu_load = gpu_l
                 self.gpu_power = gpu_p
-            self._stop.wait(self.interval)
+            else:
+                self._clear_gpu_fields_locked()
 
     def _valid(self, v) -> bool:
         return v is not None and 1.0 < float(v) < 120.0
@@ -382,7 +431,7 @@ class TempReader:
                 power = p2
         return temp, hotspot, power
 
-    def _scan_extra(self, computer):
+    def _scan_extra(self, computer, *, include_gpu: bool = True):
         """负载体 (0.1.8 参数页 + 0.2.1 浮窗): 返回 (CPU负载%, GPU负载%, 内存占用%, 磁盘活动%)。
         同时更新显存用量 (vram_used_gb / vram_total_gb, 独显优先)。"""
         cpu_l = gpu_l = ram_u = disk_a = None
@@ -399,6 +448,8 @@ class TempReader:
                             except (TypeError, ValueError):
                                 pass
             elif 'Gpu' in ht:
+                if not include_gpu:
+                    continue
                 hw_name = str(hw.Name).lower()
                 prio = 0 if ('nvidia' in hw_name or 'geforce' in hw_name or 'rtx' in hw_name or 'gtx' in hw_name) else (
                     1 if ('radeon' in hw_name or 'amd' in hw_name) else 2)
@@ -436,7 +487,11 @@ class TempReader:
                             disk_a = v if disk_a is None else max(disk_a, v)
                         except (TypeError, ValueError):
                             pass
-        if vram_cands:
+        if not include_gpu:
+            with self._lock:
+                self.vram_used_gb = None
+                self.vram_total_gb = None
+        elif vram_cands:
             vram_cands.sort(key=lambda x: (x[0], x[1]))
             _, _, u_mb, t_mb = vram_cands[0]
             with self._lock:

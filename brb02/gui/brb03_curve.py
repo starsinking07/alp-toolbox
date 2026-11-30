@@ -2,7 +2,7 @@
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPushButton,
+    QAbstractSpinBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPushButton,
     QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -228,6 +228,8 @@ class Brb03CurvePlanDialog(QDialog):
         row.addWidget(self.temperature)
         self.speed = QSpinBox()
         self.speed.setRange(MIN_RPM, MAX_RPM)
+        self.speed.setSingleStep(50)
+        self.speed.setCorrectionMode(QAbstractSpinBox.CorrectionMode.CorrectToNearestValue)
         self.speed.setSuffix(' RPM')
         self.speed.setAccessibleName('所选温度点的转速')
         self.speed.setKeyboardTracking(False)
@@ -243,8 +245,11 @@ class Brb03CurvePlanDialog(QDialog):
         layout.addWidget(self.summary)
         buttons = QDialogButtonBox()
         use = buttons.addButton('填入四点草稿', QDialogButtonBox.ButtonRole.AcceptRole)
-        use.setDefault(True)
-        buttons.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
+        use.setDefault(False)
+        use.setAutoDefault(False)
+        cancel = buttons.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
+        cancel.setDefault(False)
+        cancel.setAutoDefault(False)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

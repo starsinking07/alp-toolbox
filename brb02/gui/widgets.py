@@ -184,6 +184,11 @@ def draw_icon_pixmap(kind: str, size: int, color: str,
         mpath.lineTo(QPointF(6.5 * u, 4.5 * u))
         mpath.closeSubpath()
         p.drawPath(mpath)
+    elif k == 'overlay':                   # hud activity monitor
+        p.drawRoundedRect(QRectF(-9 * u, -6.5 * u, 18 * u, 13 * u), 2.2 * u, 2.2 * u)
+        p.drawPolyline([QPointF(-6 * u, 1 * u), QPointF(-2.5 * u, 1 * u),
+                        QPointF(-0.5 * u, -3 * u), QPointF(2 * u, 3 * u),
+                        QPointF(4 * u, -1 * u), QPointF(6 * u, -1 * u)])
     p.end()
     pm.setDevicePixelRatio(dpr)
     pm._icon_meta = (kind, size, color, dpr)

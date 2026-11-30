@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
 from brb02 import update_check as uc
 from brb02.diagnostics import APP_VERSION
@@ -104,17 +104,9 @@ check('T5f 失败 → 按钮恢复 + 提示', page.b_check.isEnabled() and '检�
 page._on_release(None)
 check('T5g 无发布 → 提示', '还没有发布' in page.lbl_update_hint.text())
 
-print('=== T6 赞助弹窗 ===')
-popups = []
-orig_info = QMessageBox.information
-QMessageBox.information = staticmethod(
-    lambda *a, **k: popups.append(a) or QMessageBox.StandardButton.Ok)
-try:
-    page._sponsor()
-finally:
-    QMessageBox.information = orig_info
-check('T6a 弹窗文案', len(popups) == 1 and popups[0][2] == '你的使用就是最好的赞助')
-check('T6b 弹窗标题', popups[0][1] == '赞助 Alp 工具箱')
+print('=== T6 赞助入口已移除 ===')
+check('T6a 无赞助按钮属性', not hasattr(page, 'b_sponsor'))
+check('T6b 无赞助弹窗槽方法', not hasattr(page, '_sponsor'))
 
 print('=== T7 下载流程 (不碰网络) ===')
 page._on_release(uc.summarize(rel('v0.1.7', assets=('Alp工具箱-setup-v0.1.7.exe',))))
@@ -126,7 +118,7 @@ launched = []
 orig_startfile = getattr(os, 'startfile', None)
 os.startfile = lambda p: launched.append(p)
 try:
-    page._on_dl_done(r'D:\tmp\Alp工具箱-setup-v0.1.6.exe')
+    page._on_dl_done('Alp工具箱-setup-v0.1.6.exe')
 finally:
     if orig_startfile is not None:
         os.startfile = orig_startfile
@@ -145,7 +137,7 @@ print('=== T9 链接与 FAQ ===')
 link_texts = [l.text() for l in page.findChildren(QLabel)]
 check('T9a 仓库链接存在', any('github.com/starsinking07/alp-toolbox' in t for t in link_texts))
 check('T9b FAQ 渲染', pages.AboutPage._FAQS[0][0] in link_texts)
-check('T9c 赞助按钮存在', page.b_sponsor.text() == '♡ 赞助支持')
+check('T9c 无赞助按钮文本', not any('赞助支持' in l.text() for l in page.findChildren(QPushButton) if hasattr(l, 'text')))
 
 print('=== T10 LATEST 端点辅助 (正式版免 API 配额通道) ===')
 check('T10a 解析 tag 跳转 (原样含 v)', uc.parse_tag_from_url(

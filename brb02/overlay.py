@@ -145,6 +145,9 @@ def _keep_win32_topmost_noactivate(hwnd: int) -> bool:
         return False
 
 
+FPS_REFRESH_MS = 150
+HARDWARE_REFRESH_MS = 1000
+FPS_DIAGNOSTICS_S = 1.0
 FPS_HOLD_S = 1.5     # 采集空窗时保持上一次读数 (PresentMon 每 ~1s 才 flush 一批)
 
 
@@ -202,7 +205,7 @@ class PerformanceOverlay(QWidget):
 
     positionChanged = Signal(int, int, str)    # (x_pct, y_pct, preset)
     enabledChanged = Signal(bool)              # 开关状态变化
-    metricsUpdated = Signal(dict)              # 每次 1Hz 采样后广播 (设置页状态行用)
+    metricsUpdated = Signal(dict)              # 广播采样结果与共用诊断快照
     occlusionChanged = Signal(bool, str)       # (被遮挡, 遮挡窗口描述) —— 全屏排障用
     exclusiveFullscreenChanged = Signal(bool, str)  # (是否处于独占全屏, 描述) —— 独占感知与引导
     selfHealed = Signal(int)                   # 采集链自愈重启 (第 N 次)
@@ -218,11 +221,13 @@ class PerformanceOverlay(QWidget):
         self.fps_monitor = fps_monitor or FpsMonitor()
         # 2026-10-27 延迟优化: 批次一到就刷新, 不等下一个 150ms 定时器。
         # on_batch 由 tail 线程调用 → emit 信号 → Qt 自动排队到主线程执行刷新。
-        self._fpsBatch.connect(self.refresh_metrics)
+        self._fpsBatch.connect(self._refresh_from_fps_batch)
         self.fps_monitor.on_batch = self._fpsBatch.emit
         self._draggable = False
         self._drag_offset: Optional[QPoint] = None
         self._metrics: dict = {}
+        self._fps_diagnostics: dict = {}
+        self._fps_diagnostics_ts = float('-inf')
         self._rows: list[tuple[str, str]] = []   # [(label, value_str), ...]
         self._is_exclusive_fullscreen = False
         self._exclusive_desc = ''
@@ -241,14 +246,8 @@ class PerformanceOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, True)
 
-        # 刷新节奏: 原为 1 Hz, 但实测 PresentMon 每 ~1.0s flush 一批 stdout,
-# 两个 1 秒周期互拍相位 → 显示值最长滞后近 1 秒。降到 300ms 后, 数据一到
-# 下一拍就能上屏 (滞后被压到 ≤0.3s), 而 refresh_metrics 全是内存读取,
-# 4 Hz 的自绘开销对一个 380x108 的图层可以忽略。
         self._timer = QTimer(self)
-        # 2026-10-27 延迟优化: 300ms → 150ms。与 fps_monitor 的 tail 轮询 (60ms) 配合,
-        # 数据一到最多 150ms 就上屏; refresh_metrics 全是内存读取, 6.7Hz 开销可忽略。
-        self._timer.setInterval(150)
+        self._update_refresh_interval()
         self._timer.timeout.connect(self.refresh_metrics)
 
         # 4 Hz 置顶保活: 游戏 (尤其无边框全屏) 常调用 SetForegroundWindow /
@@ -288,20 +287,35 @@ class PerformanceOverlay(QWidget):
         self.apply_position()
         self.update()
 
+    def _needs_fps_capture(self) -> bool:
+        return 'fps' in (self.cfg.overlay_items or []) or self.cfg.overlay_game_only
+
+    def _update_refresh_interval(self) -> None:
+        interval = FPS_REFRESH_MS if self._needs_fps_capture() else HARDWARE_REFRESH_MS
+        if self._timer.interval() != interval:
+            self._timer.setInterval(interval)
+
+    def _refresh_from_fps_batch(self) -> None:
+        if self._timer.isActive() and self.cfg.overlay_enabled and self._needs_fps_capture():
+            self.refresh_metrics()
+
     def set_overlay_enabled(self, on: bool, persist: bool = True) -> None:
-        """开启或关闭性能浮窗 (同步启停 1Hz 定时器与 PresentMon 子进程)。"""
+        """开启或关闭性能浮窗，同步定时器和 PresentMon 子进程。"""
         on = bool(on)
         self.cfg.overlay_enabled = on
         if persist:
             self.cfg.save()
         if on:
-            if 'fps' in (self.cfg.overlay_items or []) or self.cfg.overlay_game_only:
+            self._update_refresh_interval()
+            if self._needs_fps_capture():
                 self.fps_monitor.request_running(True)
             self.refresh_metrics()
             if not self._timer.isActive():
                 self._timer.start()
-            self._sync_visibility()
         else:
+            self._fps_hold_val = None
+            self._fps_diagnostics = {}
+            self._fps_diagnostics_ts = float('-inf')
             self._timer.stop()
             self._top_timer.stop()
             self.fps_monitor.request_running(False)
@@ -506,11 +520,11 @@ class PerformanceOverlay(QWidget):
         if not self.isVisible():
             self.show()
             _apply_win32_click_through(int(self.winId()), not self._draggable)
-        _keep_win32_topmost_noactivate(int(self.winId()))
-        # 刚显示时连压 3 拍: 抢在游戏/全屏切换的重排之前落位
-        if not getattr(self, '_top_burst', 0):
-            self._top_burst = 3
-            QTimer.singleShot(0, self._burst_topmost)
+            _keep_win32_topmost_noactivate(int(self.winId()))
+            # 刚显示时连压 3 拍，后续由置顶定时器维护。
+            if not getattr(self, '_top_burst', 0):
+                self._top_burst = 3
+                QTimer.singleShot(0, self._burst_topmost)
         if not self._top_timer.isActive():
             self._top_timer.start()
 
@@ -523,14 +537,11 @@ class PerformanceOverlay(QWidget):
         QTimer.singleShot(120, self._burst_topmost)
 
     # ---- 数据采样 (复用现有 TempReader / DeviceWorker / FpsMonitor) ----
-    def refresh_metrics(self) -> dict:
-        """1 Hz 采样当前内存快照并重绘 (绝不在主线程做阻塞 I/O)。"""
-        items = self.cfg.overlay_items or []
-        if self.cfg.overlay_enabled and ('fps' in items or self.cfg.overlay_game_only):
-            if not self.fps_monitor.is_running and self.fps_monitor.status not in ('no_admin', 'no_binary'):
-                self.fps_monitor.request_running(True)
-        elif not self.cfg.overlay_game_only and self.fps_monitor.is_running and 'fps' not in items:
-            self.fps_monitor.request_running(False)
+    def _refresh_fps_diagnostics(self) -> None:
+        now = time.monotonic()
+        if now - self._fps_diagnostics_ts < FPS_DIAGNOSTICS_S:
+            return
+        self._fps_diagnostics_ts = now
 
         # ---- 采集链自愈看门狗 ----
         # 「采一会就断, 再也起不来」的现场是线程还活着、但 raw_lines 不再增长
@@ -541,68 +552,65 @@ class PerformanceOverlay(QWidget):
             diag = self.fps_monitor.diagnose()
         except Exception:
             diag = {}
+        self._fps_diagnostics = diag
         raw_now = int(diag.get('raw_lines') or 0)
-        t_now = time.monotonic()
         if raw_now != getattr(self, '_raw_seen', -1):
             self._raw_seen = raw_now
-            self._raw_ts = t_now
+            self._raw_ts = now
             if raw_now > 0:
                 self._ever_rows = True
         elif (diag.get('status') == 'error'
               and diag.get('last_error')
               and getattr(self, '_ever_rows', False)
-              and t_now - getattr(self, '_raw_ts', t_now) > 30.0
+              and now - self._raw_ts > 30.0
               and getattr(self, '_selfheal_n', 0) < 5):
             self._selfheal_n = getattr(self, '_selfheal_n', 0) + 1
-            self._raw_ts = t_now
+            self._raw_ts = now
             self.fps_monitor.request_running(True, restart=True)
             try:
                 self.selfHealed.emit(self._selfheal_n)
             except Exception:
                 pass
 
-        # FPS 可单独按目标进程显隐数值，与整个浮窗的游戏显隐策略互不影响。
-        fps_targets = (getattr(self.cfg, 'fps_game_processes', []) or [])
-        if not getattr(self.cfg, 'fps_game_only', False):
-            fps_targets = None
-        fps_snap = self.fps_monitor.snapshot(process_names=fps_targets)
-        held_app = getattr(self, '_fps_hold_app', '') or ''
-        if fps_targets and held_app.strip().lower() not in {str(x).lower() for x in fps_targets}:
-            self._fps_hold_val = None
-            self._fps_hold_ts = 0.0
-        fps_targets = {str(name).strip().lower() for name in
-                       (getattr(self.cfg, 'fps_game_processes', []) or [])
-                       if str(name).strip()} if getattr(self.cfg, 'fps_game_only', False) else set()
-        if getattr(self.cfg, 'fps_game_only', False):
-            self._fps_numeric_gate = fps_snap.get('fps') is not None
-            if self._fps_numeric_gate:
-                self._fps_hold_val = int(fps_snap['fps'])
-                self._fps_hold_low = fps_snap.get('fps1low')
-                self._fps_hold_app = fps_snap.get('app', '')
-                self._fps_hold_ts = time.monotonic()
-            else:
-                self._fps_hold_val = None
-                self._fps_hold_ts = 0.0
-        else:
-            self._fps_numeric_gate = True
+    def _read_fps(self) -> dict:
+        # FPS 数值过滤独立于整个浮窗的游戏显隐。指定过滤时不能沿用旧游戏的帧率。
+        game_only = self.cfg.fps_game_only
+        targets = self.cfg.fps_game_processes if game_only else None
+        fps_snap = self.fps_monitor.snapshot(process_names=targets)
         fps_val = fps_snap.get('fps')
-        if fps_val:
+        now = time.monotonic()
+        if fps_val is not None:
             self._fps_hold_val = int(fps_val)
             self._fps_hold_low = fps_snap.get('fps1low')
             self._fps_hold_app = fps_snap.get('app', '')
-            self._fps_hold_ts = time.monotonic()
-        elif (getattr(self, '_fps_hold_val', None) is not None
-              and time.monotonic() - getattr(self, '_fps_hold_ts', 0.0) <= FPS_HOLD_S):
-            # 空窗不超过 1.5s: 沿用上次读数 (游戏过场/切图时不应忽然变成 --)。
-            # ⚠️ fps1low / app 必须**一起**沿用 —— 真机发现过 fps 有值而这两列为空的
-            # 行: 那是保持逻辑只补了 fps 本体, 另两个字段取自空快照, 于是 trace 里
-            # 出现 "fps=250 1%low= app=" 的空洞。
-            fps_snap = dict(fps_snap, fps=self._fps_hold_val,
-                            fps1low=getattr(self, '_fps_hold_low', None),
-                            app=getattr(self, '_fps_hold_app', '') or fps_snap.get('app', ''),
-                            held=True)
+            self._fps_hold_ts = now
+        elif (not game_only and getattr(self, '_fps_hold_val', None) is not None
+              and now - self._fps_hold_ts <= FPS_HOLD_S):
+            # 短采集空窗同时保留帧率、1% low 和进程，避免诊断记录丢失关联字段。
+            return dict(fps_snap, fps=self._fps_hold_val, fps1low=self._fps_hold_low,
+                        app=self._fps_hold_app, held=True)
         else:
             self._fps_hold_val = None
+        return fps_snap
+
+    def refresh_metrics(self) -> dict:
+        """读取当前内存快照，只在可见内容变化时重算布局、请求重绘。"""
+        needs_capture = self._needs_fps_capture()
+        if self.cfg.overlay_enabled and needs_capture:
+            if not self.fps_monitor.is_running and self.fps_monitor.status not in ('no_admin', 'no_binary'):
+                self.fps_monitor.request_running(True)
+            self._refresh_fps_diagnostics()
+        else:
+            self._fps_diagnostics = {}
+            self._fps_diagnostics_ts = float('-inf')
+            if not needs_capture and self.fps_monitor.is_running:
+                self.fps_monitor.request_running(False)
+
+        if 'fps' in (self.cfg.overlay_items or []):
+            fps_snap = self._read_fps()
+        else:
+            self._fps_hold_val = None
+            fps_snap = {}
         cpu_t = gpu_t = 0.0
         cpu_p = gpu_p = None
         load_d = {}
@@ -633,11 +641,12 @@ class PerformanceOverlay(QWidget):
                 connected = bool(getattr(dev, '_t', None) is not None)
 
         self._metrics = {
-            'fps': (fps_snap.get('fps') if self._fps_numeric_gate else None),
+            'fps': fps_snap.get('fps'),
             'fps1low': fps_snap.get('fps1low'),
             'app': fps_snap.get('app', ''),
             'fps_app': fps_snap.get('app', ''),
-            'fps_status': fps_snap.get('status', 'stopped'),
+            'fps_status': fps_snap['status'] if 'status' in fps_snap else self.fps_monitor.status,
+            'fps_diagnostics': self._fps_diagnostics,
             'cpu_load': load_d.get('cpu_load'),
             'cpu_temp': cpu_t,
             'cpu_power': cpu_p,
@@ -651,11 +660,15 @@ class PerformanceOverlay(QWidget):
             'vram_total_gb': load_d.get('vram_total_gb'),
             'fan_rpm': rpm if (connected or rpm > 0) else None,
         }
+        previous_rows = self._rows
         self._rebuild_rows()
-        self._recalc_size()
+        rows_changed = self._rows != previous_rows
+        if rows_changed:
+            self._recalc_size()
         self.apply_position()
         self._sync_visibility()
-        self.update()
+        if rows_changed:
+            self.update()
         out = dict(self._metrics)
         try:
             self.metricsUpdated.emit(out)
@@ -810,11 +823,11 @@ class PerformanceOverlay(QWidget):
         self._rebuild_rows()
         self._recalc_size()
         self.apply_position()
+        self._update_refresh_interval()
+        if 'fps' not in (self.cfg.overlay_items or []):
+            self._fps_hold_val = None
         if self.cfg.overlay_enabled:
-            if 'fps' in (self.cfg.overlay_items or []) or self.cfg.overlay_game_only:
-                self.fps_monitor.request_running(True)
-            else:
-                self.fps_monitor.request_running(False)
+            self.fps_monitor.request_running(self._needs_fps_capture())
         self._sync_visibility()
         self.update()
 

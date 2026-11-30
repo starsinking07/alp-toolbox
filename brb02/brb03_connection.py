@@ -117,6 +117,32 @@ class Brb03Session:
         if not valid:raise ValueError('未实测或不完整的 BRB03 控制参数，未发送')
         return frame
 
+    @staticmethod
+    def validate_stream(packet):
+        frame = wire.parse(packet)
+        if len(packet) != packet[1]:
+            raise ValueError('Stream frame must have exact length')
+        p = frame.payload
+        c = frame.command
+        if c == 0x15 and len(p) == 1 and 0 <= p[0] <= 3:
+            return frame
+        if c == 0x16 and len(p) == 1:
+            return frame
+        raise ValueError('仅允许 0x15 音频档位或 0x16 按键触发流')
+
+    def try_send_stream(self, packet) -> bool:
+        """Best-effort non-blocking stream write; drops frame when session lock is busy."""
+        self.validate_stream(packet)
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self.cancel.is_set():
+                return False
+            self.transport.write(packet)
+            return True
+        finally:
+            self._lock.release()
+
     def request(self, packet, allow_fixed=False, *, allow_control=False):
         wanted = self.validate_control(packet) if allow_control is True else self.validate(packet, allow_fixed)
         with self._lock:

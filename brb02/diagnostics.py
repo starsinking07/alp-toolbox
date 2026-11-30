@@ -19,13 +19,13 @@ def is_preview_version(version: str) -> bool:
     return version.endswith('-Preview')
 
 
-APP_VERSION = '0.2.2-beta-v8-Preview'
+APP_VERSION = '0.2.2'
 IS_PREVIEW_BUILD = is_preview_version(APP_VERSION)
-BUILD_ID = '20261124-v8-startup-recovery-preview'
+BUILD_ID = '20261130-v0.2.2-release-r2'
 # Only the dedicated BRB03 candidate overrides these two build flags.
 BRB03_LOGO_WRITES_ENABLED = True
 BRB03_RETEST_ENABLED = False
-BUILD_LABEL = 'Beta v8 · Preview · 启动与控制修订（含开发者模拟）'
+BUILD_LABEL = 'v0.2.2 正式版'
 
 
 def _json(value):

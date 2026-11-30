@@ -166,6 +166,9 @@ def build_qss(dark: bool, accent: str = 'default', soft_cards: bool = False, *, 
         outline = sidebar_border = t['chip_border']
     chevron = _chevron_path(dark).replace('\\', '/')
     primary_c = QColor(t['primary'])
+    ok_c = QColor(t['ok'])
+    ok_bg = f'rgba({ok_c.red()},{ok_c.green()},{ok_c.blue()},0.16)'
+    ok_bd = f'rgba({ok_c.red()},{ok_c.green()},{ok_c.blue()},0.38)'
     primary_hover = primary_c.darker(106).name()
     primary_pressed = primary_c.darker(116).name()
     qss = f"""
@@ -392,6 +395,73 @@ QScrollBar::add-page, QScrollBar::sub-page, QAbstractScrollArea::corner {{ backg
 QScrollArea {{ background: transparent; border: none; }}
 QScrollArea > QWidget {{ background: transparent; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
+
+/* ---- 扩展中心 (对齐 FanControl 卡片与工具栏视觉, 复用主主题令牌) ---- */
+QLineEdit#ExtSearch {{
+    background: {t['card']}; color: {t['fg']};
+    border: 1px solid {t['border']}; border-radius: 18px;
+    padding: 0 16px; font-size: 13px; font-weight: 500;
+}}
+QLineEdit#ExtSearch:hover {{ border-color: {t['hover_line']}; background: {t['card']}; }}
+QLineEdit#ExtSearch:focus {{ border-color: {t['primary']}; background: {focus}; }}
+QPushButton#ExtFilterPill {{
+    background: {t['tile']}; color: {t['muted_fg']};
+    border: 1px solid {t['border']}; border-radius: 14px;
+    padding: 0 15px; font-size: 12px; font-weight: 600;
+}}
+QPushButton#ExtFilterPill:hover {{ color: {t['fg']}; border-color: {t['hover_line']}; }}
+QPushButton#ExtFilterPill:checked {{
+    background: {t['primary']}; color: {t['primary_fg']};
+    border-color: {t['primary']}; font-weight: 700;
+}}
+QFrame#ExtIconBox {{
+    background: {t['chip_bg']}; border: 1px solid {t['chip_border']};
+    border-radius: 12px;
+}}
+QLabel#ExtVerPill {{
+    background: {t['tile']}; color: {t['muted_fg']};
+    border: 1px solid {t['border']}; border-radius: 10px;
+    padding: 3px 10px; min-height: 18px; font-size: 11px; font-weight: 600;
+}}
+QLabel#ExtModePill {{
+    background: {t['chip_bg']}; color: {t['primary']};
+    border: 1px solid {t['chip_border']}; border-radius: 10px;
+    padding: 3px 10px; min-height: 18px; font-size: 11px; font-weight: 600;
+}}
+QLabel#ExtStatusPill {{
+    background: {t['muted']}; color: {t['muted_fg']};
+    border: 1px solid {t['border']}; border-radius: 10px;
+    padding: 3px 10px; min-height: 18px; font-size: 11px; font-weight: 700;
+}}
+QLabel#ExtStatusPill[status="running"] {{
+    background: {ok_bg}; color: {t['ok']}; border-color: {ok_bd};
+}}
+QLabel#ExtStatusPill[status="ready"] {{
+    background: {t['chip_bg']}; color: {t['primary']}; border-color: {t['chip_border']};
+}}
+QLabel#ExtStatusPill[status="absent"] {{
+    background: {t['muted']}; color: {t['muted_fg']}; border-color: {t['border']};
+}}
+QPushButton#ExtActionBtn {{
+    background: {t['tile']}; color: {t['fg']};
+    border: 1px solid {t['border']}; border-radius: 10px;
+    padding: 5px 12px; font-size: 12px; font-weight: 600;
+}}
+QPushButton#ExtActionBtn:hover {{ background: {t['muted']}; border-color: {t['hover_line']}; }}
+QPushButton#ExtActionBtn:pressed {{ background: {t['chip_bg']}; border-color: {t['primary']}; }}
+QPushButton#ExtActionBtn:disabled {{ color: {t['muted_fg']}; background: {t['muted']}; }}
+QFrame#ExtDivider {{
+    background: {t['border']}; border: none; max-height: 1px; min-height: 1px;
+}}
+QFrame#ExtSubCard {{
+    background: transparent; border: 1px solid {t['border']};
+    border-radius: 16px;
+}}
+QFrame#ExtSubCard:hover {{ border-color: {t['hover_line']}; }}
+QFrame#ExtNoticeBox {{
+    background: {t['tile']}; border: 1px solid {t['border']};
+    border-radius: 14px;
+}}
 """
     return qss
 

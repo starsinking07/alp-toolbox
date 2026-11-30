@@ -160,13 +160,20 @@ class RemoteTelemetry:
 class _SimSensorSource:
     """Zero-hardware simulated stream for offline automated tests."""
 
+    def __init__(self, *, poll_gpu: bool = True):
+        self.poll_gpu = bool(poll_gpu)
+
     def start(self):
         pass
 
     def stop(self):
         pass
 
+    def set_poll_gpu(self, enabled: bool):
+        self.poll_gpu = bool(enabled)
+
     def read_payload(self, *, poll_gpu: bool, gpu_state: str) -> dict:
+        self.set_poll_gpu(poll_gpu)
         return {
             'cpu': 64.0,
             'gpu': 49.0 if poll_gpu else 0.0,
@@ -193,9 +200,9 @@ class _SimSensorSource:
 class _LiveSensorSource:
     """Real LibreHardwareMonitor TempReader isolated inside Alp Sensor Monitor."""
 
-    def __init__(self):
+    def __init__(self, *, poll_gpu: bool = True):
         from brb02.temps import TempReader
-        self._reader = TempReader(interval=1.0)
+        self._reader = TempReader(interval=1.0, poll_gpu=bool(poll_gpu))
 
     def start(self):
         self._reader.start()
@@ -206,8 +213,12 @@ class _LiveSensorSource:
     def set_interval(self, interval_s: float):
         self._reader.interval = max(0.8, min(10.0, float(interval_s)))
 
+    def set_poll_gpu(self, enabled: bool):
+        self._reader.set_poll_gpu(enabled)
+
     def read_payload(self, *, poll_gpu: bool, gpu_state: str) -> dict:
         r = self._reader
+        r.set_poll_gpu(poll_gpu)
         cpu, gpu = r.snapshot()
         load = r.load_snapshot()
         return {
@@ -219,7 +230,7 @@ class _LiveSensorSource:
             'cpu_name': r.cpu_name,
             'gpu_name': r.gpu_name,
             'gpu_source': getattr(r, 'gpu_temp_source', 'init') if poll_gpu else gpu_state,
-            'gpu_temp_reason': getattr(r, 'gpu_temp_reason', None),
+            'gpu_temp_reason': getattr(r, 'gpu_temp_reason', None) if poll_gpu else gpu_state,
             'gpu_read_state': gpu_state,
             'cpu_reason': getattr(r, 'cpu_reason', None),
             'cpu_load': load.get('cpu_load'),
@@ -250,13 +261,18 @@ def run_sensor_monitor(endpoint: str, *, live_sensors: bool = True, gpu_read_mod
     if not sock.waitForConnected(2500):
         return 2
 
-    source = _LiveSensorSource() if live_sensors else _SimSensorSource()
+    initial_mode = normalize_gpu_read_mode(gpu_read_mode)
     guard = DgpuSleepGuard(probe_fn=(None if live_sensors else (lambda: True)))
+    initial_poll_gpu, _ = guard.evaluate(initial_mode)
+    source = (
+        _LiveSensorSource(poll_gpu=initial_poll_gpu)
+        if live_sensors else _SimSensorSource(poll_gpu=initial_poll_gpu)
+    )
     source.start()
 
     state = {
         'interval_ms': ACTIVE_INTERVAL_MS,
-        'gpu_read_mode': normalize_gpu_read_mode(gpu_read_mode),
+        'gpu_read_mode': initial_mode,
         'trims': 0,
         'last_trim': 0.0,
     }
@@ -270,10 +286,11 @@ def run_sensor_monitor(endpoint: str, *, live_sensors: bool = True, gpu_read_mod
             state['last_trim'] = now
             state['trims'] += 1
 
-    def send_sample():
+    def send_sample(*, force_probe: bool = False):
         if sock.state() != QLocalSocket.LocalSocketState.ConnectedState:
             return
-        poll_gpu, gpu_state = guard.evaluate(state['gpu_read_mode'])
+        poll_gpu, gpu_state = guard.evaluate(state['gpu_read_mode'], force_probe=force_probe)
+        source.set_poll_gpu(poll_gpu)
         payload = {
             'type': 'telemetry',
             'role': ROLE_SENSOR,
@@ -321,11 +338,13 @@ def run_sensor_monitor(endpoint: str, *, live_sensors: bool = True, gpu_read_mod
                     timer.setInterval(interval_ms)
                     if hasattr(source, 'set_interval'):
                         source.set_interval(interval_ms / 1000.0)
+                force_probe = False
                 if 'gpu_read_mode' in msg:
                     state['gpu_read_mode'] = normalize_gpu_read_mode(msg.get('gpu_read_mode'))
+                    force_probe = True
                 if msg.get('trim'):
                     maybe_trim()
-                send_sample()
+                send_sample(force_probe=force_probe)
             elif cmd == 'shutdown':
                 app.quit()
                 return

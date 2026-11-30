@@ -167,6 +167,13 @@ class Config:
     overlay_game_processes: list = field(default_factory=list)  # 浮窗显隐目标进程
     fps_game_only: bool = False             # 仅在目标进程运行并有呈现帧时显示 FPS 数值
     fps_game_processes: list = field(default_factory=list)      # FPS 数值目标进程
+    # ---- 系统电源与社区便捷能力 (0.2.2) ----
+    sleep_quiet_enabled: bool = True        # Windows 睡眠/休眠前自动静音/释放连接，唤醒恢复
+    sleep_rgb_off: bool = True              # 睡眠前自动关闭灯效（仅 Pro 生效）
+    github_mirror: str = 'direct'           # GitHub 更新/下载/扩展源: direct / ghfast / ghproxy_net / custom
+    github_mirror_custom: str = ''          # 自定义 HTTPS 镜像前缀
+    resonance_avoid_min: int = 0            # 共振避让区下限 RPM (0=未设置)
+    resonance_avoid_max: int = 0            # 共振避让区上限 RPM (0=未设置)
 
     # ---- IO ----
     @classmethod
@@ -407,6 +414,22 @@ class Config:
             setattr(self, attr, list(dict.fromkeys(
                 name.strip().lower() for name in raw_names
                 if isinstance(name, str) and name.strip())))
+        self.sleep_quiet_enabled = bool(self.sleep_quiet_enabled)
+        self.sleep_rgb_off = bool(self.sleep_rgb_off)
+        from brb02.github_mirror import MIRROR_MODES, validate_mirror_prefix
+        mode = str(getattr(self, 'github_mirror', 'direct') or 'direct').strip().lower()
+        self.github_mirror = mode if mode in MIRROR_MODES else 'direct'
+        self.github_mirror_custom = validate_mirror_prefix(getattr(self, 'github_mirror_custom', ''))
+        r_min = _clamp(getattr(self, 'resonance_avoid_min', 0), 0, 4800, 0)
+        r_max = _clamp(getattr(self, 'resonance_avoid_max', 0), 0, 4800, 0)
+        if r_min <= 0 or r_max <= 0:
+            self.resonance_avoid_min = 0
+            self.resonance_avoid_max = 0
+        else:
+            r_min = max(1000, min(4750, r_min))
+            r_max = max(r_min + 50, min(4800, r_max))
+            self.resonance_avoid_min = r_min
+            self.resonance_avoid_max = r_max
 
     _save_lock = threading.Lock()
 
