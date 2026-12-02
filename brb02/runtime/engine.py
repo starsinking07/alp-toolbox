@@ -1380,6 +1380,30 @@ class AlpEngine(QObject):
                         ):
                             worker._last_sent_rpm = None
                             worker._manual_until = 0.0
+                        if (
+                            was_wall_active
+                            and getattr(worker.device, 'model_id', '') != 'BRB03'
+                            and not cfg.curve_enabled
+                            and not cfg.button_follow_enabled
+                            and not getattr(worker, '_ss_stopped', False)
+                            and not getattr(worker, '_uploading', False)
+                            and not getattr(worker, '_paused', False)
+                            and hasattr(worker, 'apply_fixed_rpm')
+                        ):
+                            should_restore = not cfg.temp_wall_enabled
+                            if not should_restore and float(cfg.temp_wall_temp) > wall_temp_before:
+                                pick_fn = getattr(worker, '_pick_temp', None)
+                                temps = getattr(worker, 'temps', None)
+                                cur_temp = None
+                                if callable(pick_fn) and temps is not None:
+                                    try:
+                                        cpu_raw, gpu_raw = temps.snapshot()
+                                        cur_temp = pick_fn(cpu_raw, gpu_raw)
+                                    except Exception:
+                                        cur_temp = None
+                                should_restore = (cur_temp is None or cur_temp <= 1 or cur_temp < float(cfg.temp_wall_temp))
+                            if should_restore:
+                                worker.apply_fixed_rpm(int(cfg.fixed_rpm), manual=False, quiet=True)
                     if cfg.hotkeys_enabled != hotkeys_before:
                         self._sync_hotkeys()
                     stream = getattr(self, '_brb03_light_stream', None)

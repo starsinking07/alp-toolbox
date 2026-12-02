@@ -1,7 +1,7 @@
 """Pure BRB03 profile, fixed-preset, resonance-band and ALP1 share-code helpers."""
 from __future__ import annotations
 
-from .brb03_cooling import PLAN_TEMPERATURES, _interpolate_rpm, fit_device_curve
+from .brb03_cooling import PLAN_TEMPERATURES, _interpolate_rpm, fit_device_curve, is_curve_plan
 from .brb03_protocol import MAX_RPM, MIN_RPM, cooling_curve
 from .curve_share import avoid_resonance_band, decode_curve_code, encode_curve_code
 
@@ -125,6 +125,16 @@ def resolve_brb03_curve_profile(cfg, name: str | None = None) -> tuple[list[list
     )
 
 
+def resolve_brb03_curve_plan(cfg, name: str | None = None) -> list[int]:
+    active = str(name if name is not None else getattr(cfg, 'brb03_curve_active', '默认') or '默认')
+    profiles = getattr(cfg, 'brb03_curve_profiles', None) or {}
+    if active != '默认' and active in profiles:
+        plan = profiles[active].get('plan')
+        return [int(x) for x in plan] if is_curve_plan(plan) else []
+    plan = getattr(cfg, 'brb03_curve_plan', None)
+    return [int(x) for x in plan] if is_curve_plan(plan) else []
+
+
 def save_brb03_profile(cfg, name: str, points, source: int, plan=None) -> str:
     clean_name = str(name or '').strip()[:24] or '默认'
     pts = normalize_brb03_points(points)
@@ -132,13 +142,15 @@ def save_brb03_profile(cfg, name: str, points, source: int, plan=None) -> str:
     if clean_name == '默认':
         cfg.brb03_default_curve = [list(pt) for pt in pts]
         cfg.brb03_default_curve_source = src
+        if plan is not None:
+            cfg.brb03_curve_plan = [int(x) for x in plan] if is_curve_plan(plan) else []
         cfg.brb03_curve_active = '默认'
     else:
         profiles = dict(getattr(cfg, 'brb03_curve_profiles', None) or {})
         profiles[clean_name] = {
             'points': [list(pt) for pt in pts],
             'source': src,
-            'plan': list(plan) if isinstance(plan, list) else [],
+            'plan': [int(x) for x in plan] if is_curve_plan(plan) else [],
         }
         cfg.brb03_curve_profiles = profiles
         cfg.brb03_curve_active = clean_name

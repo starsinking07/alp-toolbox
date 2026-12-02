@@ -14,12 +14,12 @@ from brb02 import diagnostics
 from brb02.brb03_profiles import (
     DEFAULT_BRB03_CURVE, apply_resonance_to_brb03_points, decode_brb03_share_code,
     delete_brb03_profile, encode_brb03_share_code, list_brb03_profile_names,
-    record_brb03_fixed_preset, resolve_brb03_curve_profile, resolve_brb03_fixed_rpm,
-    save_brb03_profile,
+    record_brb03_fixed_preset, resolve_brb03_curve_plan, resolve_brb03_curve_profile,
+    resolve_brb03_fixed_rpm, save_brb03_profile,
 )
 from brb02.device_models import GEAR_NAMES, gear_state
 from brb02.brb03_protocol import DECORATIVE_MODES, MAX_RPM, MIN_RPM
-from brb02.brb03_cooling import CURVE_TEMPERATURE_SOURCES, estimate_rpm, recognized
+from brb02.brb03_cooling import CURVE_TEMPERATURE_SOURCES, estimate_rpm, is_curve_plan, recognized
 from brb02.lighting_specs import logo_spec, strip_spec
 from brb02.logbuf import LOGBUF
 from brb02.runtime.dgpu_guard import GPU_STATE_NOT_POLLED
@@ -99,6 +99,7 @@ class Brb03Controls(QWidget):
         self._observed_cooling = None
         self._cooling_known = False
         self._curve_loaded = False
+        self._draft_curve_plan: list[int] | None = None
         self._fixed_preset_gear = None
         self._usb_high_gear_ts = 0.0
         self._usb_high_gear_pending = False
@@ -779,13 +780,23 @@ class Brb03Controls(QWidget):
                 self.tgl_smart_brb03.setChecked(bool(is_curve))
                 self.tgl_smart_brb03.blockSignals(False)
 
+    def _active_profile_name(self) -> str:
+        name = self.curve_profile_combo.currentText() if hasattr(self, 'curve_profile_combo') else ''
+        return str(name or getattr(self.worker.config, 'brb03_curve_active', '默认') or '默认').strip() or '默认'
+
     def edit_curve_plan(self):
         if not self.curve_plan_button.isEnabled():
             return
         observed = self._observed_cooling
         config = self.worker.config
+        active = self._active_profile_name()
+        saved_plan = (
+            list(self._draft_curve_plan)
+            if self._draft_curve_plan is not None
+            else resolve_brb03_curve_plan(config, active)
+        )
         dialog = Brb03CurvePlanDialog(
-            self.points(), getattr(config, 'brb03_curve_plan', None),
+            self.points(), saved_plan,
             dark=self.fan_graph.dark, accent=self.fan_graph.accent,
             percent=self.fan_graph.percent, parent=self.fan_section.window(),
         )
@@ -795,8 +806,20 @@ class Brb03Controls(QWidget):
             if not self.curve_plan_button.isEnabled() or self._observed_cooling != observed:
                 self.fan_status.setText('设备档位或曲线已更新，请重新打开 19 点温控方案。')
                 return
-            config.brb03_curve_plan = dialog.rpms
-            config.save()
+            self._draft_curve_plan = list(dialog.rpms)
+            profiles = getattr(config, 'brb03_curve_profiles', None) or {}
+            if active != '默认' and active in profiles:
+                updated = dict(profiles)
+                entry = dict(updated[active])
+                entry['plan'] = list(dialog.rpms)
+                updated[active] = entry
+                config.brb03_curve_profiles = updated
+                config.save()
+                self._sync_engine_config({'brb03_curve_profiles': config.brb03_curve_profiles})
+            else:
+                config.brb03_curve_plan = list(dialog.rpms)
+                config.save()
+                self._sync_engine_config({'brb03_curve_plan': config.brb03_curve_plan})
             self.load_points(dialog.fitted)
             self.sync()
             self.fan_status.setText(
@@ -1023,6 +1046,7 @@ class Brb03Controls(QWidget):
                 self.curve_profile_combo.addItem(nm, nm)
             idx = self.curve_profile_combo.findText(active)
             self.curve_profile_combo.setCurrentIndex(max(0, idx))
+        self._draft_curve_plan = resolve_brb03_curve_plan(cfg, active)
         self._reload_scene_scheme_combos(names)
 
     def _reload_scene_scheme_combos(self, names: list[str] | None = None):
@@ -1063,6 +1087,7 @@ class Brb03Controls(QWidget):
             return
         cfg = self.worker.config
         pts, src = resolve_brb03_curve_profile(cfg, clean)
+        self._draft_curve_plan = resolve_brb03_curve_plan(cfg, clean)
         cfg.brb03_curve_active = clean
         if hasattr(cfg, 'save'):
             cfg.save()
@@ -1077,6 +1102,7 @@ class Brb03Controls(QWidget):
         if clean != '默认' and clean not in (getattr(cfg, 'brb03_curve_profiles', None) or {}):
             return False
         pts, src = resolve_brb03_curve_profile(cfg, clean)
+        self._draft_curve_plan = resolve_brb03_curve_plan(cfg, clean)
         cfg.brb03_curve_active = clean
         if hasattr(cfg, 'save'):
             cfg.save()
@@ -1093,8 +1119,13 @@ class Brb03Controls(QWidget):
                 return False
             name = text.strip()
         pts, src = self._current_curve_draft()
-        saved = save_brb03_profile(self.worker.config, name, pts, src, getattr(self.worker.config, 'brb03_curve_plan', None))
         cfg = self.worker.config
+        plan = (
+            list(self._draft_curve_plan)
+            if is_curve_plan(self._draft_curve_plan)
+            else resolve_brb03_curve_plan(cfg, self._active_profile_name())
+        )
+        saved = save_brb03_profile(cfg, name, pts, src, plan)
         self._sync_engine_config({
             'brb03_curve_profiles': cfg.brb03_curve_profiles,
             'brb03_curve_active': cfg.brb03_curve_active,
@@ -1108,12 +1139,18 @@ class Brb03Controls(QWidget):
         active = self.curve_profile_combo.currentText() or '默认'
         pts, src = self._current_curve_draft()
         cfg = self.worker.config
-        saved = save_brb03_profile(cfg, active, pts, src, getattr(cfg, 'brb03_curve_plan', None))
+        plan = (
+            list(self._draft_curve_plan)
+            if is_curve_plan(self._draft_curve_plan)
+            else resolve_brb03_curve_plan(cfg, active)
+        )
+        saved = save_brb03_profile(cfg, active, pts, src, plan)
         self._sync_engine_config({
             'brb03_curve_profiles': cfg.brb03_curve_profiles,
             'brb03_curve_active': cfg.brb03_curve_active,
             'brb03_default_curve': cfg.brb03_default_curve,
             'brb03_default_curve_source': cfg.brb03_default_curve_source,
+            'brb03_curve_plan': cfg.brb03_curve_plan,
         })
         self.reload_curve_profiles()
         self.lbl_curve_tool_hint.setText(f'已保存方案「{saved}」')
@@ -1136,12 +1173,14 @@ class Brb03Controls(QWidget):
         })
         self.reload_curve_profiles()
         pts, src = resolve_brb03_curve_profile(cfg, '默认')
+        self._draft_curve_plan = resolve_brb03_curve_plan(cfg, '默认')
         self._show_curve_draft(pts, src, hint=f'已删除方案「{active}」，已切回「默认」')
         self.sync()
         return True
 
     def reset_curve_draft(self):
         pts = [list(pt) for pt in DEFAULT_BRB03_CURVE]
+        self._draft_curve_plan = []
         self._show_curve_draft(pts, 0, hint='已恢复默认四点草稿，点击「应用智享曲线」写入设备')
 
     def copy_share_code(self) -> str:
@@ -1190,6 +1229,7 @@ class Brb03Controls(QWidget):
             cand = f'{base[: max(1, 24 - len(suffix))]}{suffix}'
             idx += 1
         saved = save_brb03_profile(cfg, cand, decoded['points'], decoded['source'])
+        self._draft_curve_plan = []
         self._sync_engine_config({
             'brb03_curve_profiles': cfg.brb03_curve_profiles,
             'brb03_curve_active': cfg.brb03_curve_active,

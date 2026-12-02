@@ -85,6 +85,16 @@ def _preset_for_light_mode(mode: int) -> int | None:
     return _LIGHT_MODE_TO_BRB03_PRESET.get(val)
 
 
+def _resolve_brightness(rgb_dict: dict | None, default: int = 80) -> int:
+    raw = (rgb_dict or {}).get('brightness')
+    if raw is None:
+        return default
+    try:
+        return max(0, min(100, int(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
 class Brb03SceneController:
     """Apply and restore BRB03 fan/curve/RGB configs on foreground process matches."""
 
@@ -103,8 +113,11 @@ class Brb03SceneController:
         self._foreground_fn = foreground_fn
         self._log = log or (lambda _msg: None)
         self._active_idx: int | None = None
+        self._active_prof: dict | None = None
         self._saved_cooling: dict | None = None
         self._saved_rgb_effect: dict | None = None
+        self._scene_applied: bool = False
+        self._restoring: bool = False
         self._pending_steps: list[tuple[str, dict]] = []
 
     @property
@@ -113,9 +126,20 @@ class Brb03SceneController:
 
     def reset(self) -> None:
         self._active_idx = None
+        self._active_prof = None
         self._saved_cooling = None
         self._saved_rgb_effect = None
+        self._scene_applied = False
+        self._restoring = False
         self._pending_steps.clear()
+
+    def _capture_snapshot_if_missing(self, dev_state: dict) -> None:
+        cooling = (dev_state or {}).get('cooling')
+        if not self._saved_cooling and isinstance(cooling, dict) and cooling:
+            self._saved_cooling = dict(cooling)
+        rgb_eff = (dev_state or {}).get('rgb_effect')
+        if not self._saved_rgb_effect and isinstance(rgb_eff, dict) and rgb_eff:
+            self._saved_rgb_effect = dict(rgb_eff)
 
     def _enqueue_restore(self, cfg) -> None:
         self._pending_steps.clear()
@@ -132,15 +156,20 @@ class Brb03SceneController:
         saved_rgb = self._saved_rgb_effect or {}
         eff = saved_rgb.get('effect')
         if isinstance(eff, int) and 1 <= eff <= 8:
-            bright = max(0, min(100, int(saved_rgb.get('brightness', 80) or 80)))
+            bright = _resolve_brightness(saved_rgb)
             rgb = saved_rgb.get('rgb') or [0, 255, 0]
             self._pending_steps.append(('rgb_effect', {
                 'preset': eff,
                 'brightness': bright,
                 'rgb': tuple(int(c) for c in rgb[:3]),
             }))
-        self._saved_cooling = None
-        self._saved_rgb_effect = None
+        if self._pending_steps:
+            self._restoring = True
+        else:
+            self._restoring = False
+            self._scene_applied = False
+            self._saved_cooling = None
+            self._saved_rgb_effect = None
 
     def _enqueue_profile(self, cfg, prof: dict, dev_state: dict) -> None:
         self._pending_steps.clear()
@@ -156,7 +185,7 @@ class Brb03SceneController:
         preset = _preset_for_light_mode(int(prof.get('light_mode', -1)))
         if preset is not None:
             cur_rgb = (dev_state or {}).get('rgb_effect') or {}
-            bright = max(0, min(100, int(cur_rgb.get('brightness', 80) or 80)))
+            bright = _resolve_brightness(cur_rgb)
             rgb = cur_rgb.get('rgb') or [0, 255, 0]
             self._pending_steps.append(('rgb_effect', {
                 'preset': preset,
@@ -186,29 +215,65 @@ class Brb03SceneController:
         if not bool(getattr(cfg, 'scene_enabled', False)):
             if self._active_idx is not None:
                 self._active_idx = None
-                self._enqueue_restore(cfg)
-                self._log('[BRB03 情景] 已关闭情景联动，准备恢复原配置')
+                self._active_prof = None
+                if self._scene_applied:
+                    self._enqueue_restore(cfg)
+                    self._log('[BRB03 情景] 已关闭情景联动，准备恢复原配置')
+                else:
+                    self._pending_steps.clear()
+                    self._saved_cooling = None
+                    self._saved_rgb_effect = None
+                    self._restoring = False
         else:
             proc = self._foreground_fn() or ''
             idx, prof = match_brb03_scene(getattr(cfg, 'scene_profiles', []) or [], proc)
             if idx != self._active_idx:
                 dev_state = self._get_device_state() or {}
                 if idx is not None and prof is not None:
-                    if self._active_idx is None:
-                        self._saved_cooling = dict(dev_state.get('cooling') or {})
-                        self._saved_rgb_effect = dict(dev_state.get('rgb_effect') or {})
+                    if self._active_idx is None and not self._restoring and not self._scene_applied:
+                        self._saved_cooling = dict(dev_state['cooling']) if isinstance(dev_state.get('cooling'), dict) and dev_state.get('cooling') else None
+                        self._saved_rgb_effect = dict(dev_state['rgb_effect']) if isinstance(dev_state.get('rgb_effect'), dict) and dev_state.get('rgb_effect') else None
+                    elif self._restoring:
+                        # Overlapping transition into B cancels A's pending restore while preserving pre-A snapshot.
+                        self._restoring = False
                     self._active_idx = idx
+                    self._active_prof = dict(prof)
                     self._enqueue_profile(cfg, prof, dev_state)
                     self._log(f'[BRB03 情景] 命中「{prof.get("name", "")}」({proc})')
                 elif self._active_idx is not None:
                     self._active_idx = None
-                    self._enqueue_restore(cfg)
-                    self._log('[BRB03 情景] 已离开情景，恢复原配置')
+                    self._active_prof = None
+                    if self._scene_applied:
+                        self._enqueue_restore(cfg)
+                        self._log('[BRB03 情景] 已离开情景，恢复原配置')
+                    else:
+                        self._pending_steps.clear()
+                        self._saved_cooling = None
+                        self._saved_rgb_effect = None
+                        self._restoring = False
 
         if busy or not self._pending_steps:
             return None
         action, values = self._pending_steps[0]
+        if not self._restoring and not self._scene_applied:
+            live_state = self._get_device_state() or {}
+            self._capture_snapshot_if_missing(live_state)
+            if action == 'rgb_effect' and isinstance(live_state.get('rgb_effect'), dict) and live_state['rgb_effect']:
+                cur_rgb = live_state['rgb_effect']
+                values = {
+                    'preset': values['preset'],
+                    'brightness': _resolve_brightness(cur_rgb),
+                    'rgb': tuple(int(c) for c in (cur_rgb.get('rgb') or [0, 255, 0])[:3]),
+                }
         if self._dispatch(action, values):
             self._pending_steps.pop(0)
+            if self._restoring:
+                if not self._pending_steps:
+                    self._restoring = False
+                    self._scene_applied = False
+                    self._saved_cooling = None
+                    self._saved_rgb_effect = None
+            else:
+                self._scene_applied = True
             return action
         return None
