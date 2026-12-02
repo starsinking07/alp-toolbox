@@ -2,7 +2,9 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from brb02.brb03_profiles import resolve_brb03_fixed_rpm
 from brb02.device_models import GEAR_NAMES, gear_state, model_info
+from brb02.gui.widgets import make_card
 
 LIGHTS_KEY = 'brb03_lights'
 _HOME_GEAR_COLORS = ('#22c55e', '#3b82f6', '#a855f7', '#ff7a18')
@@ -40,34 +42,46 @@ def install(window):
     window.stack.addWidget(window.wrappers[LIGHTS_KEY])
 
     home = window.pages['status']
+    gear_card, _, gear_card_layout = make_card(None)
+    head_row = QHBoxLayout()
+    head_row.setSpacing(10)
+    card_title = QLabel('机身档位与快捷切换')
+    card_title.setObjectName('CardTitle')
+    head_row.addWidget(card_title)
+    head_row.addStretch(1)
     control._home_standard = QLabel('BLACKSHARK  ○ ○ ○')
-    control._home_standard.setObjectName('StatVal')
-    control._home_standard.setWordWrap(True)
-    home.layout().insertWidget(1, control._home_standard)
-    control._home_standard.hide()
+    control._home_standard.setObjectName('StatCap')
+    control._home_standard.setStyleSheet(
+        'font-size:12px; font-weight:700; padding:4px 12px;'
+        'border-radius:12px; background:rgba(47,109,246,0.10); color:#2f6df6;'
+    )
+    head_row.addWidget(control._home_standard, 0, Qt.AlignVCenter)
+    gear_card_layout.addLayout(head_row)
 
-    gear_bar = QWidget()
-    gear_row = QHBoxLayout(gear_bar)
-    gear_row.setContentsMargins(0, 0, 0, 0)
-    gear_row.setSpacing(8)
-    gear_lbl = QLabel('快捷切档')
-    gear_lbl.setObjectName('StatCap')
-    gear_row.addWidget(gear_lbl)
+    hint_lbl = QLabel('点击切换散热器档位，并与机身实体按键实时同步')
+    hint_lbl.setObjectName('CardHint')
+    hint_lbl.setWordWrap(True)
+    gear_card_layout.addWidget(hint_lbl)
+
+    gear_row = QHBoxLayout()
+    gear_row.setSpacing(12)
     gear_btns = []
     for gear_idx, (name, color) in enumerate(zip(GEAR_NAMES, _HOME_GEAR_COLORS), 1):
-        btn = QPushButton(name)
+        sub = '温控曲线' if gear_idx == 4 else f'{resolve_brb03_fixed_rpm(window.cfg, gear_idx)} RPM'
+        btn = QPushButton(f'{name}\n{sub}')
         btn.setObjectName('GearBtn')
         btn.setCheckable(True)
-        btn.setMinimumHeight(32)
+        btn.setMinimumHeight(64)
         btn.setCursor(Qt.PointingHandCursor)
         btn.setStyleSheet(f'QPushButton#GearBtn:checked {{ border-color:{color}; }}')
         btn.clicked.connect(lambda _checked=False, g=gear_idx: controls.quick_switch_gear(g))
         gear_row.addWidget(btn, 1)
         gear_btns.append(btn)
-    control._home_gear_bar = gear_bar
+    gear_card_layout.addLayout(gear_row)
+    control._home_gear_bar = gear_card
     control._home_gear_btns = gear_btns
-    home.layout().insertWidget(2, gear_bar)
-    gear_bar.hide()
+    home.layout().insertWidget(1, gear_card)
+    gear_card.hide()
 
     window.sidebar.LABEL = dict(window.sidebar.LABEL)
 
@@ -107,8 +121,10 @@ def update(window):
         control._home_standard.setText(f"BLACKSHARK  {leds}   {state['name']}{description}")
         if hasattr(control, '_home_gear_btns'):
             ready = bool(window.is_connected and not controls.busy)
-            for idx, btn in enumerate(control._home_gear_btns, 1):
+            for idx, (btn, name) in enumerate(zip(control._home_gear_btns, GEAR_NAMES), 1):
+                sub = '温控曲线' if idx == 4 else f'{resolve_brb03_fixed_rpm(window.cfg, idx, cooling)} RPM'
                 btn.blockSignals(True)
+                btn.setText(f'{name}\n{sub}')
                 btn.setChecked(state['level'] == idx)
                 btn.setEnabled(ready)
                 btn.blockSignals(False)

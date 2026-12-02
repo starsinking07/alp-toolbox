@@ -748,11 +748,21 @@ class StatusPage(QWidget):
                 self.ctx['main'].titlebar.on_mode(is_curve)
             from brb02.device_models import gear_state
             current=gear_state(cooling.get('level'))
-            from brb02.brb03_cooling import mode_text
+            from brb02.brb03_cooling import estimate_rpm, mode_text
             self.lbl_mode.setText(mode_text(cooling)+' · 机身按键换档自动同步')
             self.stat_lbls['控制模式'].setText('设备曲线' if is_curve else '手动设置')
             self.stat_lbls['工作模式'].setText(current['name'])
-            self.stat_lbls['目标转速'].setText(f'{cooling["rpm"]} RPM' if cooling.get('rpm') else '--')
+            target_rpm = cooling.get('rpm')
+            if not target_rpm and is_curve and cooling.get('curve'):
+                temps = getattr(self.ctx['worker'], 'temps', None)
+                cpu_t, gpu_t = (temps.snapshot() if temps is not None and hasattr(temps, 'snapshot')
+                                else (getattr(temps, 'cpu', None), getattr(temps, 'gpu', None)))
+                src = str(cooling.get('temperature_source') or '').upper()
+                ref_temp = gpu_t if src == 'GPU' else cpu_t
+                if not ref_temp or ref_temp <= 0:
+                    ref_temp = cpu_t if cpu_t and cpu_t > 0 else gpu_t
+                target_rpm = estimate_rpm(cooling['curve'], ref_temp)
+            self.stat_lbls['目标转速'].setText(f'{target_rpm} RPM' if target_rpm else '--')
             return
         conn = self.ctx['main'].is_connected
         theme = self.ctx['theme']
