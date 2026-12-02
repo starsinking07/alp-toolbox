@@ -313,14 +313,14 @@ class UnifiedDevice(Brb02Device):
             self.disconnect()
             raise
 
-    def send_brb03_stream(self, packet) -> bool:
+    def send_brb03_stream(self, packet, *, lock_timeout: float = 0.0) -> bool:
         """Send 0x15/0x16 stream packet non-blockingly without breaking the active session."""
         session = self._session
         if (self.model_id != 'BRB03' or not self._connection_live
                 or session is None or not self.allow_controls):
             return False
         try:
-            return bool(session.try_send_stream(packet))
+            return bool(session.try_send_stream(packet, lock_timeout=lock_timeout))
         except Exception:
             return False
 

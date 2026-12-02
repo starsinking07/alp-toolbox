@@ -12,12 +12,13 @@ import time
 # RMS → 档位阈值 (16bit 归一化到 0..1)
 # ⚠️ 2026-10-21 主程序逆向: 官方的分档函数 (0x565F70) 用三个硬阈值 20 / 250 / 4000 切 4 档。
 #    旧版直接按每块 1024 帧 (~21ms) 检查 `level != cur_level`, 会导致边界处高频闪烁 (最高 ~47Hz 抽搐);
-#    现改为严格按 PUSH_INTERVAL_S 聚合窗口能量 + 快攻慢放平滑 + 降档迟滞死区后再分档发送。
+#    2026-12-01 升级为: 窗口瞬态峰值融合 + 自适应动态包络 (AGC) + 快攻快放平滑 + 降档迟滞死区,
+#    避免正常音量听歌时锁死在 3 档, 并保证恒定音量稳定零抽搐。
 TH_1, TH_2, TH_3 = 0.002, 0.012, 0.05
 PUSH_HZ = 4.9
 PUSH_INTERVAL_S = 1.0 / PUSH_HZ
-ATTACK_ALPHA = 0.65
-RELEASE_ALPHA = 0.30
+ATTACK_ALPHA = 0.85
+RELEASE_ALPHA = 0.72
 HYSTERESIS_RATIO = 0.75
 
 # 灵敏度预设 (2026-10-21): 给用户一个旋钮, 免得只能改代码。
@@ -67,7 +68,7 @@ def _level_with_hysteresis(
 
 
 class AudioLevelTracker:
-    """将高频音频块聚合为严格限频、平滑且带迟滞的 0-3 电平输出。"""
+    """将高频音频块聚合为严格限频、瞬态敏感且带自适应包络与迟滞的 0-3 电平输出。"""
 
     def __init__(
         self,
@@ -86,9 +87,14 @@ class AudioLevelTracker:
         self.hysteresis_ratio = max(0.1, min(1.0, float(hysteresis_ratio)))
         self._window_sum_sq = 0.0
         self._window_count = 0
+        self._window_peak = 0.0
         self._smoothed_rms: float | None = None
         self._cur_level = -1
         self._last_push: float | None = None
+        self._env_peak = 0.0
+        self._env_floor = 0.0
+        self._active_windows = 0
+        self._silent_windows = 0
 
     def set_thresholds(self, th) -> None:
         with self._lock:
@@ -98,9 +104,36 @@ class AudioLevelTracker:
         with self._lock:
             self._window_sum_sq = 0.0
             self._window_count = 0
+            self._window_peak = 0.0
             self._smoothed_rms = None
             self._cur_level = -1
             self._last_push = None
+            self._env_peak = 0.0
+            self._env_floor = 0.0
+            self._active_windows = 0
+            self._silent_windows = 0
+
+    def _effective_thresholds_locked(self) -> tuple[float, float, float]:
+        t1, t2, t3 = self._th
+        if self._active_windows < 3 or self._env_peak <= t1 * 2.5:
+            return self._th
+        if t3 <= 0.035:
+            r2, r3 = 0.28, 0.62
+        elif t3 >= 0.090:
+            r2, r3 = 0.48, 0.84
+        else:
+            r2, r3 = 0.36, 0.72
+        base = max(t1, min(self._env_floor, self._env_peak * 0.55))
+        span = max(self._env_peak - base, self._env_peak * 0.25)
+        if self._env_peak > t3:
+            eff_t2 = max(t2, base + span * r2)
+            eff_t3 = max(t3, base + span * r3)
+        else:
+            eff_t2 = max(t1 * 1.6, min(t2, base + span * r2))
+            eff_t3 = max(eff_t2 * 1.4, min(t3, base + span * r3))
+        eff_t2 = max(eff_t2, t1 * 1.05)
+        eff_t3 = max(eff_t3, eff_t2 * 1.08)
+        return (t1, eff_t2, eff_t3)
 
     def feed_rms(self, rms: float, now: float) -> int | None:
         """喂入单帧归一化 RMS, 未到发送节拍返回 None, 到点则返回平滑后的 0-3 档位。"""
@@ -108,21 +141,54 @@ class AudioLevelTracker:
         with self._lock:
             self._window_sum_sq += clean_rms * clean_rms
             self._window_count += 1
+            if clean_rms > self._window_peak:
+                self._window_peak = clean_rms
             if self._last_push is not None and (now - self._last_push) < self.push_interval:
                 return None
             win_rms = math.sqrt(self._window_sum_sq / self._window_count)
+            win_energy = 0.65 * self._window_peak + 0.35 * win_rms
             self._window_sum_sq = 0.0
             self._window_count = 0
-            if self._smoothed_rms is None:
-                self._smoothed_rms = win_rms
-            elif win_rms >= self._smoothed_rms:
-                self._smoothed_rms += self.attack_alpha * (win_rms - self._smoothed_rms)
+            self._window_peak = 0.0
+
+            t1 = self._th[0]
+            if win_energy < t1:
+                self._silent_windows += 1
+                if self._silent_windows >= 3:
+                    self._env_peak *= 0.80
+                    self._env_floor *= 0.80
+                if self._silent_windows >= 8:
+                    self._env_peak = 0.0
+                    self._env_floor = 0.0
+                    self._active_windows = 0
             else:
-                self._smoothed_rms += self.release_alpha * (win_rms - self._smoothed_rms)
+                self._silent_windows = 0
+                self._active_windows += 1
+                if self._env_peak <= 0.0:
+                    self._env_peak = win_energy
+                else:
+                    alpha_p = 0.35 if win_energy > self._env_peak else 0.06
+                    self._env_peak += alpha_p * (win_energy - self._env_peak)
+                if self._env_floor <= 0.0:
+                    self._env_floor = win_energy
+                else:
+                    alpha_f = 0.28 if win_energy < self._env_floor else 0.04
+                    self._env_floor += alpha_f * (win_energy - self._env_floor)
+
+            eff_th = self._effective_thresholds_locked()
+            if self._smoothed_rms is None:
+                self._smoothed_rms = win_energy
+            elif win_energy >= self._smoothed_rms:
+                self._smoothed_rms += self.attack_alpha * (win_energy - self._smoothed_rms)
+            else:
+                self._smoothed_rms += self.release_alpha * (win_energy - self._smoothed_rms)
+            if win_energy < t1 * 0.5 and self._silent_windows >= 2:
+                self._smoothed_rms = min(self._smoothed_rms * 0.1, t1 * 0.5)
+
             level = _level_with_hysteresis(
                 self._smoothed_rms,
                 self._cur_level,
-                self._th,
+                eff_th,
                 hysteresis_ratio=self.hysteresis_ratio,
             )
             self._cur_level = level
@@ -165,6 +231,26 @@ class AudioLevelPusher:
             self._t.join(timeout=3)
             self._t = None
 
+    @staticmethod
+    def _close_stream(stream) -> None:
+        if stream is None:
+            return
+        try:
+            stream.stop_stream()
+            stream.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _open_loopback(pyaudio_mod, p, frames: int):
+        dev = p.get_default_wasapi_loopback()
+        rate = int(dev['defaultSampleRate'])
+        ch = min(2, int(dev['maxInputChannels']))
+        stream = p.open(format=pyaudio_mod.paInt16, channels=ch, rate=rate,
+                        input=True, input_device_index=dev['index'],
+                        frames_per_buffer=frames)
+        return stream, dev.get('index'), str(dev.get('name', '')), rate
+
     def _run(self):
         try:
             import pyaudiowpatch as pyaudio
@@ -174,30 +260,78 @@ class AudioLevelPusher:
             return
         p = None
         stream = None
+        frames = 1024
         try:
             p = pyaudio.PyAudio()
             try:
-                dev = p.get_default_wasapi_loopback()
+                stream, cur_index, cur_name, rate = self._open_loopback(pyaudio, p, frames)
             except Exception:
                 self.log('[音频] 未找到 WASAPI loopback 设备')
                 return
-            rate = int(dev['defaultSampleRate'])
-            ch = min(2, int(dev['maxInputChannels']))
-            frames = 1024
-            stream = p.open(format=pyaudio.paInt16, channels=ch, rate=rate,
-                            input=True, input_device_index=dev['index'],
-                            frames_per_buffer=frames)
-            self.log(f'[音频] loopback 采集: {dev["name"]} @{rate}Hz')
+            self.log(f'[音频] loopback 采集: {cur_name} @{rate}Hz')
+
+            last_dev_check = time.monotonic()
+            stats_counts = [0, 0, 0, 0]
+            stats_min = 1.0
+            stats_max = 0.0
+            stats_total = 0
+
             while not self._stop.is_set():
-                data = stream.read(frames, exception_on_overflow=False)
+                now = time.monotonic()
+                if now - last_dev_check >= 2.5:
+                    last_dev_check = now
+                    try:
+                        new_dev = p.get_default_wasapi_loopback()
+                        new_idx = new_dev.get('index')
+                        new_name = str(new_dev.get('name', ''))
+                        if (new_idx, new_name) != (cur_index, cur_name):
+                            self._close_stream(stream)
+                            stream, cur_index, cur_name, rate = self._open_loopback(pyaudio, p, frames)
+                            self._tracker.reset()
+                            self.log(f'[音频] loopback 切换设备: {cur_name} @{rate}Hz')
+                            continue
+                    except Exception:
+                        pass
+
+                try:
+                    data = stream.read(frames, exception_on_overflow=False)
+                except Exception as read_err:
+                    self._close_stream(stream)
+                    stream = None
+                    if self._stop.wait(0.5):
+                        break
+                    try:
+                        stream, cur_index, cur_name, rate = self._open_loopback(pyaudio, p, frames)
+                        self._tracker.reset()
+                        self.log(f'[音频] loopback 重连设备: {cur_name} @{rate}Hz')
+                        continue
+                    except Exception:
+                        raise read_err
+
                 n = len(data) // 2
                 if n == 0:
                     continue
                 samples = struct.unpack(f'<{n}h', data[:n * 2])
                 rms = math.sqrt(sum(s * s for s in samples) / n) / 32768.0
+                if rms < stats_min:
+                    stats_min = rms
+                if rms > stats_max:
+                    stats_max = rms
                 level = self._tracker.feed_rms(rms, time.monotonic())
                 if level is None:
                     continue
+                stats_counts[level] += 1
+                stats_total += 1
+                if stats_total >= 50:
+                    if stats_max >= self._th[0]:
+                        self.log(
+                            f'[音频] 0x15 统计(50帧): 0={stats_counts[0]} 1={stats_counts[1]} '
+                            f'2={stats_counts[2]} 3={stats_counts[3]} rms={stats_min:.4f}..{stats_max:.4f}'
+                        )
+                    stats_counts = [0, 0, 0, 0]
+                    stats_min = 1.0
+                    stats_max = 0.0
+                    stats_total = 0
                 try:
                     self.level_cb(level)
                 except Exception as e:
@@ -206,12 +340,7 @@ class AudioLevelPusher:
             self.available = False
             self.log(f'[音频] 采集异常: {e}')
         finally:
-            try:
-                if stream is not None:
-                    stream.stop_stream()
-                    stream.close()
-            except Exception:
-                pass
+            self._close_stream(stream)
             try:
                 if p is not None:
                     p.terminate()

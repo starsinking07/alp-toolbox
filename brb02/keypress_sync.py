@@ -32,8 +32,8 @@ class KeyPressPusher:
             return
         try:
             self._listeners = [
-                mouse.Listener(on_click=self._on_any),
-                keyboard.Listener(on_press=self._on_any),
+                mouse.Listener(on_click=self._on_mouse_click),
+                keyboard.Listener(on_press=self._on_key_press),
             ]
             for l in self._listeners:
                 l.daemon = True
@@ -50,6 +50,14 @@ class KeyPressPusher:
             except Exception:
                 pass
         self._listeners = []
+
+    def _on_mouse_click(self, _x, _y, _button, pressed: bool):
+        if not pressed:
+            return
+        self._on_any()
+
+    def _on_key_press(self, _key):
+        self._on_any()
 
     def _on_any(self, *args, **kwargs):
         now = time.time()

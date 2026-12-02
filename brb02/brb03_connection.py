@@ -130,10 +130,16 @@ class Brb03Session:
             return frame
         raise ValueError('仅允许 0x15 音频档位或 0x16 按键触发流')
 
-    def try_send_stream(self, packet) -> bool:
-        """Best-effort non-blocking stream write; drops frame when session lock is busy."""
+    def try_send_stream(self, packet, *, lock_timeout: float = 0.0) -> bool:
+        """Best-effort stream write; drops frame if session lock stays busy past lock_timeout."""
         self.validate_stream(packet)
-        if not self._lock.acquire(blocking=False):
+        timeout = max(0.0, float(lock_timeout or 0.0))
+        acquired = (
+            self._lock.acquire(timeout=timeout)
+            if timeout > 0.0
+            else self._lock.acquire(blocking=False)
+        )
+        if not acquired:
             return False
         try:
             if self.cancel.is_set():

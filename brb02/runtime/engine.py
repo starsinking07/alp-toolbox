@@ -204,6 +204,7 @@ class AlpEngine(QObject):
             sensitivity=getattr(worker.config, 'audio_sens', 'medium'),
             simulated=self.simulated,
             collecting=bool(getattr(worker.config, 'protocol_collection_only', False)),
+            async_send=True,
             log=LOGBUF.write,
         )
 
@@ -375,10 +376,17 @@ class AlpEngine(QObject):
         )
         self._broadcast({'type': 'device_gear', 'gear': int(gear), 'rpm': int(rpm)})
 
-    def _send_brb03_light_frame(self, packet: bytes) -> bool:
+    def _send_brb03_light_frame(self, packet: bytes, *, lock_timeout: float = 0.0) -> bool:
         dev = getattr(self.worker, 'device', None)
         fn = getattr(dev, 'send_brb03_stream', None)
-        return bool(fn(packet)) if callable(fn) else False
+        if not callable(fn):
+            return False
+        if lock_timeout > 0.0:
+            try:
+                return bool(fn(packet, lock_timeout=lock_timeout))
+            except TypeError:
+                pass
+        return bool(fn(packet))
 
     def _on_capture_finished(self, result):
         stream = getattr(self, '_brb03_light_stream', None)
