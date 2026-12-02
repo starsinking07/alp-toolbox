@@ -114,8 +114,8 @@ class UnifiedDevice(Brb02Device):
             self.last_connection_hint = ''
         elif target_model == 'BRB03':
             self.last_connection_hint = (
-                '未发现广播中或 Windows 已连接的散热器；BRB03 断开后通常不会自动重新广播，'
-                '请重新通电/开关散热器（或长按 7 秒重进配对）后再试'
+                '未发现广播中或 Windows 已连接的散热器；BRB03 可能已过 60 秒广播窗口或不在可发现状态，'
+                '请按机身键/重新通电（或长按 7 秒重进配对）后再扫描'
             )
         else:
             self.last_connection_hint = '未发现广播中或 Windows 已连接的散热器，请确认设备蓝牙状态后重试'
