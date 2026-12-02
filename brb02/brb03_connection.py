@@ -81,8 +81,8 @@ class Brb03Session:
         frame = wire.parse(packet)
         if len(packet) != packet[1]:
             raise ValueError('Outgoing BRB03 frame must have exact length')
-        valid_read = (frame.command in wire.READ_ARITY and
-                      len(frame.payload) == wire.READ_ARITY[frame.command])
+        valid_read = (frame.command in wire.ALL_READ_ARITY and
+                      len(frame.payload) == wire.ALL_READ_ARITY[frame.command])
         if valid_read:
             # Reuse semantic query validation as well as its byte arity.
             wire.query(frame.command, *frame.payload)
@@ -108,6 +108,7 @@ class Brb03Session:
             entries=[(p[i],int.from_bytes(p[i+1:i+3],'little')) for i in range(1,len(p),3)]
             valid=wire.system_info(entries)==packet
         elif c==2 and len(p)==2:valid=all(v in (0,1) for v in p)
+        elif c in (0x08, 0x20, 0x22) and len(p)==1:valid=p[0] in (0,1)
         elif c==0x10 and len(p)==2:valid=p[0]==0 and p[1] in (0,1)
         elif c==0x12 and len(p)==8:valid=1<=p[0]<=15 and p[3]<=100 and p[4] in (1, 0x0A)
         elif c==0x17 and len(p)==9:

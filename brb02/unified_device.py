@@ -1,5 +1,6 @@
 """One active cooler session; BRB02 commands remain in its proven implementation."""
 import asyncio
+from collections import deque
 import threading
 import time
 from .device import Brb02Device
@@ -45,6 +46,10 @@ class UnifiedDevice(Brb02Device):
         self.brb03_temperature_sync = False
         self.last_cooling = None
         self.last_switches = None
+        self.last_power_good = None
+        self.last_rgb_effect = None
+        self.last_decorative = None
+        self._pushed_events = deque(maxlen=16)
         self._candidate_ble = None
         self._cached_address_backoff = {}
         self._rejected_pro_addresses = set()
@@ -276,6 +281,10 @@ class UnifiedDevice(Brb02Device):
         self.allow_fixed_experiment = False
         self.allow_controls = False
         self.brb03_temperature_sync = False
+        self.last_power_good = None
+        self.last_rgb_effect = None
+        self.last_decorative = None
+        self._pushed_events.clear()
         self._passive_decoder = wire.ReceiveBuffer()
 
     def diagnostic_snapshot(self):
@@ -286,7 +295,8 @@ class UnifiedDevice(Brb02Device):
                 'identity_state': 'connected' if self._connection_live else 'last_seen' if self.model_id else 'unknown',
                 'last_model': self.last_model, 'firmware': self.firmware or None,
                 'transport': dict(self._connection_metadata), 'cooling': self.last_cooling,
-                'switches': self.last_switches, 'fixed_experiment_enabled': self.allow_fixed_experiment,
+                'switches': self.last_switches, 'power_good': self.last_power_good,
+                'fixed_experiment_enabled': self.allow_fixed_experiment,
                 'controls_enabled':self.allow_controls,'logo_temperature_sync':self.brb03_temperature_sync,
                 'last_heartbeat_at': self._last_heartbeat_ts or None,
                 'last_heartbeat_hex': self._last_heartbeat.raw.hex(' ') if self._last_heartbeat else None,
@@ -305,7 +315,7 @@ class UnifiedDevice(Brb02Device):
         try:
             reply = self._session.request(packet, allow_fixed=allow_fixed, allow_control=allow_control)
             self.trace.event('matched_reply', command=f'0x{reply.command:02X}', payload=reply.payload.hex(' '),
-                             tail=reply.tail, integrity='RX tail unknown; CMD and payload shape matched')
+                             tail=reply.tail, integrity=reply.checksum_kind)
             return reply
         except Exception as error:
             self.trace.error('request', error, command=f'0x{packet[2]:02X}')
@@ -376,8 +386,57 @@ class UnifiedDevice(Brb02Device):
     def push_host_info(self, entries):
         if self.model_id != 'BRB03': return super().push_host_info(entries)
 
+    def _ingest_brb03_unsolicited_frame(self, frame):
+        if frame.checksum_kind == 'invalid':
+            if self._session is not None:
+                self._session.unsolicited.append(frame.raw)
+            return
+        cmd = frame.command
+        payload = frame.payload
+        if cmd == 0x25 and len(payload) in (5, 15):
+            from .brb03_cooling import decode
+            decoded = decode(payload)
+            if decoded.get('mode') in ('fixed', 'curve'):
+                self.last_cooling = decoded
+                self._pushed_events.append(('cooling', decoded))
+                self.trace.event('device_push_sync', command='0x25',
+                                 level=decoded.get('level'), mode=decoded.get('mode'))
+                return
+        elif cmd == 0x13 and len(payload) == 8:
+            from . import brb03_actions
+            parsed = {'effect': payload[0], **brb03_actions._light(payload)}
+            self.last_rgb_effect = parsed
+            self._pushed_events.append(('rgb_effect', parsed))
+            self.trace.event('device_push_sync', command='0x13', effect=parsed['effect'])
+            return
+        elif cmd == 0x29 and len(payload) == 9:
+            from . import brb03_actions
+            parsed = brb03_actions._light(payload, True)
+            self.last_decorative = parsed
+            self.brb03_temperature_sync = (parsed.get('group') == 0)
+            self._pushed_events.append(('decorative', parsed))
+            self.trace.event('device_push_sync', command='0x29',
+                             group=parsed.get('group'), slot=parsed.get('slot'))
+            return
+        if self._session is not None:
+            self._session.unsolicited.append(frame.raw)
+
+    def pop_brb03_pushed_snapshot(self) -> dict:
+        snapshot = {}
+        while self._pushed_events:
+            key, val = self._pushed_events.popleft()
+            snapshot[key] = val
+        return snapshot
+
     def poll_report(self, seconds=1.1):
-        if self.model_id != 'BRB03': return super().poll_report(seconds)
+        if self.model_id != 'BRB03':
+            res = super().poll_report(seconds)
+            if isinstance(res, dict):
+                flag = res.get('flag')
+                pg = (flag == 1) if flag in (0, 1) else None
+                self.last_power_good = pg
+                res = {**res, 'power_good': pg}
+            return res
         if not self._connection_live or self._t is None or self._session is None:return None
         if self.conn_type == 'ble':
             transport = self._t.transport
@@ -388,6 +447,23 @@ class UnifiedDevice(Brb02Device):
                 if not getattr(transport, 'traces_notifications', False):
                     self.trace.frame('rx', frame.raw, layer='heartbeat')
                 self._last_heartbeat, self._last_heartbeat_ts = frame, time.time()
+            if self._session._lock.acquire(blocking=False):
+                try:
+                    for _ in range(16):
+                        try:
+                            raw = self._t.read(0)
+                        except Exception as error:
+                            if Brb03Session._timeout(error):
+                                break
+                            raise
+                        try:
+                            parsed_frame = wire.parse_received(raw)
+                        except ValueError:
+                            self._session.unsolicited.append(bytes(raw))
+                        else:
+                            self._ingest_brb03_unsolicited_frame(parsed_frame)
+                finally:
+                    self._session._lock.release()
         else:
             deadline = time.monotonic()+min(seconds, .3)
             with self._session._lock:
@@ -399,10 +475,10 @@ class UnifiedDevice(Brb02Device):
                     for frame in self._passive_decoder.feed(chunk):
                         if frame.command == 6 and len(frame.payload) == 4:
                             self._last_heartbeat, self._last_heartbeat_ts = frame, time.time()
-                        else: self._session.unsolicited.append(frame.raw)
+                        else: self._ingest_brb03_unsolicited_frame(frame)
         if self._last_heartbeat and time.time()-self._last_heartbeat_ts < 3.5:
-            data = self._last_heartbeat.payload
-            if len(data) == 4:
-                return {'rpm': int.from_bytes(data[:2], 'little'), 'raw_flags': data[2:].hex(' '),
-                        'model': 'BRB03', 'status_source': 'heartbeat'}
+            parsed_hb = wire.parse_heartbeat(self._last_heartbeat.payload)
+            if parsed_hb is not None:
+                self.last_power_good = parsed_hb['power_good']
+                return {**parsed_hb, 'model': 'BRB03', 'status_source': 'heartbeat'}
         return None

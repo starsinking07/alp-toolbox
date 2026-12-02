@@ -101,6 +101,8 @@ class Brb03Controls(QWidget):
         self._fixed_preset_gear = None
         self._usb_high_gear_ts = 0.0
         self._usb_high_gear_pending = False
+        self._fan_on_confirmed = True
+        self._scene_lock_confirmed = False
 
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 8)
@@ -143,14 +145,26 @@ class Brb03Controls(QWidget):
         self.refresh = QPushButton('读取当前配置')
         self.refresh.clicked.connect(lambda: self.submit('refresh'))
         ctrl_top.addWidget(self.refresh)
+        self.btn_ext_status = QPushButton('读取扩展状态')
+        self.btn_ext_status.setToolTip('读取 0x09 场景锁、0x0A 供电判定、0x21 独立风扇开关与 0x23 温源')
+        self.btn_ext_status.clicked.connect(lambda: self.submit('read_extended_status'))
+        ctrl_top.addWidget(self.btn_ext_status)
         dev_layout.addLayout(ctrl_top)
 
         self.smart = Toggle(False)
         self.smart.setToolTip('设备端启停，由散热器固件执行；与电脑温度阈值启停不同')
         self.power = Toggle(False)
         self.power.setToolTip('散热器接入电源后自动开启；不是 Windows 启动工具箱')
+        self.fan_switch_toggle = Toggle(True)
+        self.fan_switch_toggle.setAccessibleName('独立风扇开关')
+        self.fan_switch_toggle.toggled = self._toggle_fan_switch
+        self.scene_lock_toggle = Toggle(False)
+        self.scene_lock_toggle.setAccessibleName('锁定机身短按')
+        self.scene_lock_toggle.toggled = self._toggle_scene_lock
         dev_layout.addWidget(_setting_row('设备智能启停', '由散热器固件自动控制启停（独立于电脑温控曲线）', '⚡', self.smart))
         dev_layout.addWidget(_setting_row('设备通电自启', '散热器接入电源后自动开启（非 Windows 开机自启）', '🔌', self.power))
+        dev_layout.addWidget(_setting_row('独立风扇开关', '点击直接写入 0x20 启停风扇；标志灯为档位联动时固件可能会重新开启风扇', '🌀', self.fan_switch_toggle))
+        dev_layout.addWidget(_setting_row('锁定机身短按', '点击写入 0x08 场景状态，启用后屏蔽部分机身短按切换防误触', '🔒', self.scene_lock_toggle))
 
         switch_bottom = QHBoxLayout()
         switch_bottom.setSpacing(10)
@@ -270,8 +284,9 @@ class Brb03Controls(QWidget):
                 self.logo_group = QComboBox()
                 self.logo_group.setMinimumWidth(160)
                 self.logo_group.addItem('随电脑温度变色', 0)
+                self.logo_group.addItem('随控制模式变色', 1)
                 self.logo_group.addItem('随风扇档位变色', 2)
-                self.logo_group.setCurrentIndex(1)
+                self.logo_group.setCurrentIndex(self.logo_group.findData(2))
                 self.logo_slot = QComboBox()
                 self.logo_slot.setMinimumWidth(140)
                 for name in GEAR_NAMES:
@@ -284,8 +299,8 @@ class Brb03Controls(QWidget):
                 self.logo_mode.currentIndexChanged.connect(lambda _index: self.sync())
                 self.logo_group.currentIndexChanged.connect(self.logo_group_changed)
                 self.logo_slot.currentIndexChanged.connect(self.read_logo)
-                section.addWidget(_setting_row('联动方式', '选择标志灯按系统温度区间或风扇档位切换方案', '🎛', self.logo_group))
-                section.addWidget(_setting_row('分段 / 档位', '分别编辑各温度段或档位下的标志灯效果', '🔖', self.logo_slot))
+                section.addWidget(_setting_row('联动方式', '支持随系统温度区间、控制模式（固定/曲线）或风扇档位切换', '🎛', self.logo_group))
+                section.addWidget(_setting_row('分段 / 档位', '分别编辑各温度段、控制模式或档位下的标志灯效果', '🔖', self.logo_slot))
                 section.addWidget(_setting_row('显示模式', '设置标志灯呼吸、常亮或响应等显示效果', '✨', self.logo_mode))
                 if not diagnostics.BRB03_LOGO_WRITES_ENABLED:
                     info = QLabel('此测试版标志灯只读，暂不应用灯效。')
@@ -299,6 +314,37 @@ class Brb03Controls(QWidget):
                     self.slot.addItem(name, i)
                 self.slot.currentIndexChanged.connect(self.read_gear_light)
                 section.addWidget(_setting_row('指示档位', '选择需要查看或调整颜色与亮度的档位', '🎛', self.slot))
+                self._observed_gear_cycle_speed = None
+                self._gear_cycle_speed_dirty = False
+                gs_wrap = QWidget()
+                gsh = QHBoxLayout(gs_wrap)
+                gsh.setContentsMargins(0, 0, 0, 0)
+                gsh.setSpacing(10)
+                self.gear_cycle_speed = QSlider(Qt.Horizontal)
+                self.gear_cycle_speed.setRange(2000, 15000)
+                self.gear_cycle_speed.setSingleStep(500)
+                self.gear_cycle_speed.setValue(5000)
+                self.gear_cycle_speed.setAccessibleName('智享三灯跑色周期')
+                self.gear_cycle_speed.setToolTip('仅在智享档生效：2000–15000 约对应 2–15 秒完成一圈 10 色循环')
+                self.gear_cycle_speed.setMinimumWidth(140)
+                self.gear_cycle_speed_label = QLabel('5.0 秒/圈')
+                self.gear_cycle_speed_label.setMinimumWidth(68)
+                self.gear_cycle_speed_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.gear_cycle_speed.valueChanged.connect(lambda v: (
+                    self.gear_cycle_speed_label.setText(f'{v / 1000:.1f} 秒/圈'),
+                    setattr(self, '_gear_cycle_speed_dirty', True),
+                ))
+                gsh.addWidget(self.gear_cycle_speed, 1)
+                gsh.addWidget(self.gear_cycle_speed_label)
+                self.gear_cycle_speed_row = _setting_row(
+                    '智享跑色周期',
+                    '控制智享档三颗指示灯 10 色跑马循环一周的时长（数值越小越快）',
+                    '⏱️',
+                    gs_wrap,
+                    expand_widget=True,
+                )
+                section.addWidget(self.gear_cycle_speed_row)
+                self.gear_cycle_speed_row.setVisible(self.slot.currentData() == 3)
 
             slider_wrap = QWidget()
             sh = QHBoxLayout(slider_wrap)
@@ -750,6 +796,14 @@ class Brb03Controls(QWidget):
         if self._rgb_confirmed is None or not self.submit('rgb_switch', on=on):
             self.rgb_on.setChecked(bool(self._rgb_confirmed))
 
+    def _toggle_fan_switch(self, on):
+        if not self.loaded or not self.enable.isChecked() or not self.submit('fan_switch', on=bool(on)):
+            self.fan_switch_toggle.setChecked(bool(self._fan_on_confirmed))
+
+    def _toggle_scene_lock(self, on):
+        if not self.loaded or not self.enable.isChecked() or not self.submit('scene_lock', locked=bool(on)):
+            self.scene_lock_toggle.setChecked(bool(self._scene_lock_confirmed))
+
     def choose_color(self, key):
         c = QColorDialog.getColor(QColor(*self.colors[key]), self, '选择灯光颜色')
         if c.isValid():
@@ -770,7 +824,15 @@ class Brb03Controls(QWidget):
                 or (isinstance(getattr(self, '_observed_rgb_speed', None), int) and 300 <= self._observed_rgb_speed <= 10000)
             ):
                 data['speed'] = self.rgb_speed.value()
-        if key=='gear_light':data['slot']=self.slot.currentData()
+        if key=='gear_light':
+            slot_idx = self.slot.currentData()
+            data['slot'] = slot_idx
+            if slot_idx == 3 and hasattr(self, 'gear_cycle_speed') and (
+                getattr(self, '_gear_cycle_speed_dirty', False)
+                or (isinstance(getattr(self, '_observed_gear_cycle_speed', None), int)
+                    and 2000 <= self._observed_gear_cycle_speed <= 15000)
+            ):
+                data['speed'] = self.gear_cycle_speed.value()
         if key=='decorative':
             data.update(group=self.logo_group.currentData(),slot=self.logo_slot.currentIndex(),mode=self.logo_mode.currentData());key='logo_profile'
         self.submit(key,**data)
@@ -811,15 +873,28 @@ class Brb03Controls(QWidget):
             elif gear in (1, 2, 3):
                 self.submit('fixed_preset', gear=gear)
 
+    @staticmethod
+    def _logo_slot_names(group):
+        if group == 0:
+            return ('常态', '负载', '峰值')
+        if group == 1:
+            return ('固定转速', '温控曲线')
+        return GEAR_NAMES
+
     def logo_group_changed(self,*_):
         self.logo_slot.blockSignals(True);self.logo_slot.clear()
-        for name in (('常态','负载','峰值') if self.logo_group.currentData()==0 else GEAR_NAMES):self.logo_slot.addItem(name)
+        for name in self._logo_slot_names(self.logo_group.currentData()):self.logo_slot.addItem(name)
         self.logo_slot.blockSignals(False);self.read_logo()
 
     def read_logo(self,*_):
         if self.connected and self.loaded and not self.busy:self.submit('read_logo',group=self.logo_group.currentData(),slot=self.logo_slot.currentIndex())
 
+    def _sync_gear_cycle_row(self):
+        if hasattr(self, 'gear_cycle_speed_row'):
+            self.gear_cycle_speed_row.setVisible(self.slot.currentData() == 3)
+
     def read_gear_light(self,*_):
+        self._sync_gear_cycle_row()
         if self.connected and self.loaded and not self.busy:self.submit('read_gear_light',slot=self.slot.currentData())
 
     def points(self):return [[t.value(),r.value()] for t,r in self.curve_spins]
@@ -1233,6 +1308,8 @@ class Brb03Controls(QWidget):
     def on_device_status(self, status):
         if self.connected:
             self._update_telemetry(self.worker.device.last_cooling, status)
+            if status.get('power_good') is False:
+                self.fan_status.setText('⚡ 设备报告供电不足（0x06 power_good=0）：强效/智享档将被固件自动降回低噪档，请换独立供电')
 
     def _update_telemetry(self, cooling, status):
         cpu, gpu = self.worker.temps.snapshot()
@@ -1278,6 +1355,10 @@ class Brb03Controls(QWidget):
             self.curve_source.setCurrentIndex(-1)
             self._rgb_confirmed = None
             self.rgb_on.setChecked(False)
+            self._fan_on_confirmed = True
+            self._scene_lock_confirmed = False
+            self.fan_switch_toggle.setChecked(True)
+            self.scene_lock_toggle.setChecked(False)
             self.fan_graph.set_readback(None, None, None)
             self.live_temperatures.clear()
             self.curve_estimate.hide()
@@ -1288,6 +1369,8 @@ class Brb03Controls(QWidget):
     def sync(self):
         ready=self.connected and not self.busy
         self.refresh.setEnabled(ready);self.enable.setEnabled(ready);self.temperature_feed.setEnabled(ready)
+        if hasattr(self, 'btn_ext_status'):
+            self.btn_ext_status.setEnabled(ready)
         for b in self.buttons:b.setEnabled(ready and self.loaded and self.enable.isChecked())
         gear = self.gear.currentData()
         fan_ready = ready and self.loaded and self._cooling_known
@@ -1312,6 +1395,12 @@ class Brb03Controls(QWidget):
             self.btn_import_code.setEnabled(not self.busy)
             self.btn_resonance.setEnabled(not self.busy)
         for w in (self.gear,self.rpm,self.preset,self.slot,self.logo_group,self.logo_slot,self.logo_mode,*self.brightness.values(),*self.color_buttons.values(),self.smart,self.power):w.setEnabled(ready and self.loaded)
+        for sw_w in (getattr(self, 'fan_switch_toggle', None), getattr(self, 'scene_lock_toggle', None)):
+            if sw_w is not None:
+                sw_w.setEnabled(ready and self.loaded and self.enable.isChecked())
+        if hasattr(self, 'gear_cycle_speed'):
+            self.gear_cycle_speed.setEnabled(ready and self.loaded)
+        self._sync_gear_cycle_row()
         if hasattr(self, 'audio_sens'):
             self.audio_sens.setEnabled(ready and self.loaded and self.preset.currentData() == 7)
         for extra_w in (getattr(self, 'rgb_color_mode', None), getattr(self, 'rgb_speed', None)):
@@ -1358,8 +1447,15 @@ class Brb03Controls(QWidget):
         return False
 
     def finished(self,result):
-        if not self.busy and not (self.integrated and self.connected and result.get('action')=='refresh'):return
-        self.busy=False;data=dict(result.get('snapshot',{}))
+        action = result.get('action')
+        if not self.busy and not (
+            (self.integrated and self.connected and action == 'refresh')
+            or (self.connected and action == 'device_push')
+        ):
+            return
+        if action != 'device_push':
+            self.busy = False
+        data=dict(result.get('snapshot',{}))
         if 'logo_profile' in data:data['decorative']=data['logo_profile']
         if result.get('action')=='refresh' and result.get('ok'):self.loaded=True
         cooling=data.get('cooling')
@@ -1388,8 +1484,28 @@ class Brb03Controls(QWidget):
         if gear_light:
             self.slot.blockSignals(True);self.slot.setCurrentIndex(gear_light['slot']);self.slot.blockSignals(False)
             self.brightness['gear_light'].setValue(gear_light['brightness']);self.colors['gear_light']=tuple(gear_light['rgb']);self._apply_color_button('gear_light')
+            if hasattr(self, 'gear_cycle_speed') and isinstance(gear_light.get('speed'), int):
+                g_spd = gear_light['speed']
+                self._observed_gear_cycle_speed = g_spd
+                clamped = max(self.gear_cycle_speed.minimum(), min(self.gear_cycle_speed.maximum(), g_spd))
+                self.gear_cycle_speed.blockSignals(True)
+                self.gear_cycle_speed.setValue(clamped)
+                self.gear_cycle_speed.blockSignals(False)
+                self.gear_cycle_speed_label.setText(f'{clamped / 1000:.1f} 秒/圈')
+                self._gear_cycle_speed_dirty = False
+            self._sync_gear_cycle_row()
         switches=data.get('switches')
         if switches:self.smart.setChecked(switches['smart_startstop']);self.power.setChecked(switches['power_on'])
+        if 'fan_on' in data:
+            self._fan_on_confirmed = bool(data['fan_on'])
+            self.fan_switch_toggle.setChecked(self._fan_on_confirmed)
+        elif action == 'fan_switch' and not result.get('ok'):
+            self.fan_switch_toggle.setChecked(bool(self._fan_on_confirmed))
+        if 'scene_lock' in data:
+            self._scene_lock_confirmed = bool(data['scene_lock'])
+            self.scene_lock_toggle.setChecked(self._scene_lock_confirmed)
+        elif action == 'scene_lock' and not result.get('ok'):
+            self.scene_lock_toggle.setChecked(bool(self._scene_lock_confirmed))
         if 'rgb_on' in data and self.connected:
             self._rgb_confirmed = bool(data['rgb_on'])
             self.rgb_on.setChecked(self._rgb_confirmed)
@@ -1403,8 +1519,10 @@ class Brb03Controls(QWidget):
                 self._apply_color_button(key)
                 if key=='decorative':
                     item=data[key];self.logo_group.blockSignals(True);self.logo_slot.blockSignals(True)
-                    self.logo_group.setCurrentIndex(0 if item.get('group')==0 else 1);self.logo_slot.clear()
-                    for name in (('常态','负载','峰值') if item.get('group')==0 else GEAR_NAMES):self.logo_slot.addItem(name)
+                    group_val = item.get('group', 2)
+                    grp_idx = self.logo_group.findData(group_val)
+                    self.logo_group.setCurrentIndex(grp_idx if grp_idx >= 0 else 0);self.logo_slot.clear()
+                    for name in self._logo_slot_names(group_val):self.logo_slot.addItem(name)
                     self.logo_slot.setCurrentIndex(item.get('slot',0));self.logo_mode.setCurrentIndex(self.logo_mode.findData(item.get('mode',0)))
                     self.logo_group.blockSignals(False);self.logo_slot.blockSignals(False)
                 if key == 'rgb_effect':

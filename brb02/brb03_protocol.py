@@ -31,6 +31,9 @@ MIN_RPM, MAX_RPM = 1200, 4000
 READ_COMMANDS = frozenset((0x01, 0x03, 0x13, 0x23, 0x25, 0x29))
 READ_ARITY = {**dict.fromkeys(READ_COMMANDS, 0),
               0x11: 1, 0x14: 1, 0x18: 2, 0x26: 2, 0x28: 2}
+EXTENDED_READ_COMMANDS = frozenset((0x09, 0x0A, 0x21))
+EXTENDED_READ_ARITY = dict.fromkeys(EXTENDED_READ_COMMANDS, 0)
+ALL_READ_ARITY = {**READ_ARITY, **EXTENDED_READ_ARITY}
 DECORATIVE_GROUP_SIZES = (3, 2, 4)
 DECORATIVE_MODES = ('常亮', '呼吸', '闪烁', '响应', '彩色循环')
 SYSTEM_TAGS = {0: 'CPU 温度', 1: 'GPU 温度', 2: 'CPU 占用率',
@@ -173,8 +176,10 @@ def reply_matches(wanted, received):
             return True
         except ValueError:
             return False
-    sizes = {0x03: (2,), 0x11: (1,), 0x13: (8,), 0x14: (8,),
-             0x18: (9,), 0x23: (1,), 0x25: (5, 15), 0x26: (5, 15),
+    sizes = {0x03: (2,), 0x08: (1,), 0x09: (1,), 0x0A: (1,),
+             0x11: (1,), 0x13: (8,), 0x14: (8,),
+             0x18: (9,), 0x20: (1,), 0x21: (1,), 0x22: (1,), 0x23: (1,),
+             0x25: (5, 15), 0x26: (5, 15),
              0x28: (8,), 0x29: (9,), 0x24: (1,),
              0x02: (1,), 0x07: (1,), 0x10: (1,), 0x12: (1,), 0x17: (1,), 0x19: (1,)}
     return len(received.payload) in sizes.get(wanted.command, ())
@@ -182,7 +187,7 @@ def reply_matches(wanted, received):
 
 def query(command, *parameters):
     byte(command, 'command')
-    if command not in READ_ARITY or len(parameters) != READ_ARITY[command]:
+    if command not in ALL_READ_ARITY or len(parameters) != ALL_READ_ARITY[command]:
         raise ValueError('Query requires the documented number of BRB03 parameters')
     values = bytes(byte(value, 'query parameter') for value in parameters)
     if command == 0x14 and values[0] == 0:
@@ -291,6 +296,39 @@ def on_off_settings(smart_start_stop, power_on_self_start):
     if not all(isinstance(v, bool) for v in (smart_start_stop, power_on_self_start)):
         raise ValueError('Both settings must be bool')
     return build(0x02, bytes((smart_start_stop, power_on_self_start)))
+
+
+def parse_heartbeat(payload: bytes) -> dict | None:
+    """Decode BRB03 4-byte 0x06 heartbeat: [rpm_lo, rpm_hi, power_good, status_byte]."""
+    data = bytes(payload)
+    if len(data) != 4:
+        return None
+    pg = (data[2] == 1) if data[2] in (0, 1) else None
+    return {
+        'rpm': int.from_bytes(data[:2], 'little'),
+        'power_good': pg,
+        'status_byte': data[3],
+        'raw_flags': data[2:].hex(' '),
+    }
+
+
+def scene_lock(enabled: bool) -> bytes:
+    """Build 0x08 scene state / button-gating write frame ([0/1])."""
+    if not isinstance(enabled, bool):
+        raise ValueError('scene_lock enabled must be bool')
+    return build(0x08, bytes((int(enabled),)))
+
+
+def fan_switch(enabled: bool) -> bytes:
+    """Build 0x20 independent fan switch write frame ([0/1])."""
+    if not isinstance(enabled, bool):
+        raise ValueError('fan_switch enabled must be bool')
+    return build(0x20, bytes((int(enabled),)))
+
+
+def temperature_source(source: int) -> bytes:
+    """Build 0x22 curve temperature source write frame (0=CPU, 1=GPU)."""
+    return build(0x22, bytes((integer(source, 0, 1, 'temperature_source'),)))
 
 
 def system_info(entries):

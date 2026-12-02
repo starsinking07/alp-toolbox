@@ -585,7 +585,7 @@ class AlpEngine(QObject):
             stream is not None
             and isinstance(result, dict)
             and result.get('ok')
-            and result.get('action') in ('refresh', 'rgb_switch', 'rgb_effect')
+            and result.get('action') in ('refresh', 'rgb_switch', 'rgb_effect', 'logo_profile', 'decorative')
         ):
             if isinstance(snap, dict):
                 stream.update_from_snapshot(snap)
@@ -1629,6 +1629,7 @@ class AlpEngine(QObject):
             'connection_paused_released': bool(getattr(self.worker, '_paused', False)
                                                and getattr(dev, '_t', None) is None),
             'actual_rpm': status.get('rpm'),
+            'power_good': status.get('power_good') if 'power_good' in status else getattr(dev, 'last_power_good', None),
             'last_status_ts': float(getattr(self.worker, '_last_status_ts', 0.0) or 0.0),
             'last_dev_level': getattr(self.worker, '_last_dev_level', None),
             'last_tec_sent': getattr(self.worker, '_last_tec_sent', None),
@@ -1678,6 +1679,25 @@ class AlpEngine(QObject):
         }
 
     def publish(self):
+        dev = getattr(self.worker, 'device', None)
+        pop_fn = getattr(dev, 'pop_brb03_pushed_snapshot', None)
+        if callable(pop_fn):
+            pushed = pop_fn()
+            if pushed:
+                if 'rgb_effect' in pushed:
+                    self._last_brb03_rgb_effect = dict(pushed['rgb_effect'])
+                stream = getattr(self, '_brb03_light_stream', None)
+                if stream is not None:
+                    stream.update_from_snapshot(pushed)
+                self._broadcast({
+                    'type': 'brb03_result',
+                    'result': {
+                        'ok': True,
+                        'action': 'device_push',
+                        'snapshot': pushed,
+                        'message': '已同步机身物理按键切换',
+                    },
+                })
         self._prime_brb03_panel()
         self._tick_brb03_scene()
         self._broadcast(self.build_snapshot())

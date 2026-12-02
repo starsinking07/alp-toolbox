@@ -293,7 +293,8 @@ class PanelWorkerProxy(PreviewWorker):
         self.uploading = bool(row.get('uploading', False))
         self.last_upload_kind = str(row.get('last_upload_kind', self.last_upload_kind) or 'manual')
 
-        status = {'rpm': row['actual_rpm'] or 0, 'model': device.model_id}
+        status = {'rpm': row['actual_rpm'] or 0, 'model': device.model_id,
+                  'power_good': row.get('power_good')}
         self._last_status = status
         temps = self.temps
         temps.cpu, temps.gpu = row['board_cpu_c'] or 0, row['board_gpu_c'] or 0

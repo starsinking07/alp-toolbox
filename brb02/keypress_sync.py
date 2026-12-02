@@ -12,14 +12,19 @@ class KeyPressPusher:
 
     THROTTLE = 0.05
 
-    def __init__(self, press_cb, log=None):
+    def __init__(self, press_cb, log=None, throttle: float | None = None):
         self.press_cb = press_cb
         self.log = log or (lambda s: None)
         self.available = True
         self._stop = threading.Event()
         self._listeners = []
         self._last = 0.0
+        self._throttle = float(self.THROTTLE if throttle is None else max(0.02, float(throttle)))
         self._lock = threading.Lock()
+
+    def set_throttle(self, seconds: float) -> None:
+        with self._lock:
+            self._throttle = max(0.02, float(seconds))
 
     def start(self):
         if self._listeners:
@@ -62,7 +67,7 @@ class KeyPressPusher:
     def _on_any(self, *args, **kwargs):
         now = time.time()
         with self._lock:
-            if now - self._last < self.THROTTLE:
+            if now - self._last < self._throttle:
                 return
             self._last = now
         try:

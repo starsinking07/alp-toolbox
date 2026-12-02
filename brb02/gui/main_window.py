@@ -1417,6 +1417,23 @@ class MainWindow(QMainWindow):
     # ---- worker 信号 ----
     def _on_status(self, st: dict):
         self.last_rpm = st.get('rpm', 0)
+        if not self._ui_suspended:
+            dev = getattr(self.worker, 'device', None)
+            pop_fn = getattr(dev, 'pop_brb03_pushed_snapshot', None)
+            if callable(pop_fn):
+                pushed = pop_fn()
+                if pushed:
+                    ctrl = self.pages.get('control')
+                    panel = getattr(ctrl, 'brb03_panel', None)
+                    controls = getattr(panel, 'controls', None)
+                    if controls is not None:
+                        controls.finished({
+                            'ok': True,
+                            'action': 'device_push',
+                            'snapshot': pushed,
+                            'message': '已同步机身物理按键切换',
+                        })
+                    self._sync_device_capabilities()
         if self._ui_suspended:
             self._deferred_status = st
             return

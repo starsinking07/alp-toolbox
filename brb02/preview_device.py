@@ -48,6 +48,10 @@ class PreviewCooler:
         self.allow_fixed_experiment = False
         self.trace = SimpleNamespace(event=lambda *args, **kwargs: None)
         self.firmware = FIRMWARE[model]
+        self.power_good = True
+        self._scene_lock = False
+        self._fan_on = True
+        self._temp_source = 0
         self.last_switches = {'smart_startstop': True, 'power_on': True}
         self.rgb_on = True
         self.screen_on = True
@@ -74,8 +78,8 @@ class PreviewCooler:
             raise ConnectionError('模拟设备未连接')
         frame = wire.parse(packet)
         command, payload = frame.command, frame.payload
-        if command in wire.READ_ARITY:
-            if len(payload) != wire.READ_ARITY[command]:
+        if command in wire.ALL_READ_ARITY:
+            if len(payload) != wire.ALL_READ_ARITY[command]:
                 raise ValueError('查询参数数量不正确')
             reply = self._read_brb03(command, payload)
         elif allow_control and self.allow_controls:
@@ -86,8 +90,11 @@ class PreviewCooler:
         return wire.parse_received(wire.build_reply(command, reply))
 
     def _read_brb03(self, command, payload):
-        replies = {0x01: self.firmware.encode('ascii'), 0x03: self._switches, 0x11: bytes((self.rgb_on,)),
-                   0x13: self._rgb, 0x23: b'\x00', 0x25: self._cooling, 0x29: self._logo}
+        replies = {0x01: self.firmware.encode('ascii'), 0x03: self._switches,
+                   0x09: bytes((int(self._scene_lock),)), 0x0A: bytes((int(self.power_good),)),
+                   0x11: bytes((self.rgb_on,)), 0x13: self._rgb,
+                   0x21: bytes((int(self._fan_on),)), 0x23: bytes((self._temp_source,)),
+                   0x25: self._cooling, 0x29: self._logo}
         if command in replies:
             return replies[command]
         if command == 0x14:
@@ -100,12 +107,16 @@ class PreviewCooler:
             return self._cooling_presets[gear]
         if command == 0x28:
             gear = wire.integer(payload[1], 0, 3, 'slot')
+            if gear == 3:
+                return self._gear_lights.get(gear, bytes((1, 3, 70, 0x88, 0x13, 63, 255, 208)))
             return self._gear_lights.get(gear, bytes((1, gear, 70, 0, 0, 63, 255, 208)))
         raise ValueError('此查询暂无模拟数据')
 
     def _write_brb03(self, command, payload):
         if command == 0x02 and len(payload) == 2:
             self._switches = payload
+        elif command == 0x08 and len(payload) == 1:
+            self._scene_lock = bool(payload[0])
         elif command == 0x10 and len(payload) == 2:
             self.rgb_on = bool(payload[1])
         elif command == 0x12 and len(payload) == 8:
@@ -114,6 +125,10 @@ class PreviewCooler:
             self._logo = self._logos[payload[1] & 0x1f] = payload
         elif command == 0x19 and len(payload) == 8:
             self._gear_lights[payload[1]] = payload
+        elif command == 0x20 and len(payload) == 1:
+            self._fan_on = bool(payload[0])
+        elif command == 0x22 and len(payload) == 1:
+            self._temp_source = int(payload[0])
         elif command == 0x24 and (cooling := decode(payload))['mode'] != 'unknown':
             self._cooling_presets[cooling['level']] = self._cooling = payload
             self.last_cooling = cooling
@@ -204,13 +219,16 @@ class PreviewWorker(QObject):
         dev = self.device
         rpm = 0
         if dev.connected:
-            cooling = dev.last_cooling
-            rpm = cooling.get('rpm')
-            if rpm is None:
-                temperature = temps.cpu if cooling['temperature_source'] == 'CPU' else temps.gpu
-                rpm = estimate_rpm(cooling['curve'], temperature)
-            rpm = max(0, round((rpm or 0) + 55 * phase))
-        self._last_status = {'rpm': rpm}
+            if dev.model_id == 'BRB03' and not getattr(dev, '_fan_on', True):
+                rpm = 0
+            else:
+                cooling = dev.last_cooling
+                rpm = cooling.get('rpm')
+                if rpm is None:
+                    temperature = temps.cpu if cooling['temperature_source'] == 'CPU' else temps.gpu
+                    rpm = estimate_rpm(cooling['curve'], temperature)
+                rpm = max(0, round((rpm or 0) + 55 * phase))
+        self._last_status = {'rpm': rpm, 'power_good': getattr(dev, 'power_good', True)}
         self.history.append((time.time(), temps.cpu, temps.gpu, rpm, temps.cpu_power, temps.gpu_power))
         self.tempsChanged.emit(*temps.snapshot())
         self.statusChanged.emit(self._last_status.copy())
@@ -284,7 +302,7 @@ class PreviewWorker(QObject):
                 if epoch != self._connection_epoch:
                     raise ConnectionError('模拟连接已切换')
                 frame = wire.parse(packet)
-                if frame.command != 0x24 and frame.command not in wire.READ_ARITY:
+                if frame.command != 0x24 and frame.command not in wire.ALL_READ_ARITY:
                     raise ValueError('此命令暂无模拟数据')
                 reply = dev.brb03_request(packet, allow_control=allow_fixed and dev.allow_fixed_experiment)
                 message = f'模拟 0x{frame.command:02X} 回包 · {reply.raw.hex(" ").upper()}'

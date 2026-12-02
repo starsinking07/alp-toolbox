@@ -20,6 +20,9 @@ PUSH_INTERVAL_S = 1.0 / PUSH_HZ
 ATTACK_ALPHA = 0.85
 RELEASE_ALPHA = 0.72
 HYSTERESIS_RATIO = 0.75
+FIRMWARE_FADE_IN_S = 0.10     # 双机型 0x15 收到 0x01 后约 100ms 渐亮
+FIRMWARE_FADE_OUT_S = 0.50    # 双机型 0x15 收到非 0x01 后约 500ms 衰减
+WIRE_MIN_HOLD_S = 0.095       # 确保至少完成一次 100ms 渐亮周期，避免脉冲过短未亮先灭
 
 # 灵敏度预设 (2026-10-21): 给用户一个旋钮, 免得只能改代码。
 #   high   = 小声也亮 (阈值最低)
@@ -96,6 +99,7 @@ class AudioLevelTracker:
         self._active_windows = 0
         self._silent_windows = 0
         self._cur_wire_level = 0
+        self._wire_on_since: float | None = None
 
     def set_thresholds(self, th) -> None:
         with self._lock:
@@ -114,6 +118,7 @@ class AudioLevelTracker:
             self._active_windows = 0
             self._silent_windows = 0
             self._cur_wire_level = 0
+            self._wire_on_since = None
 
     def _effective_thresholds_locked(self) -> tuple[float, float, float]:
         t1, t2, t3 = self._th
@@ -142,12 +147,14 @@ class AudioLevelTracker:
         with self._lock:
             return self._to_wire_level_locked(level)
 
-    def _to_wire_level_locked(self, level: int) -> int:
+    def _to_wire_level_locked(self, level: int, now: float | None = None) -> int:
         if level <= 0:
             self._cur_wire_level = 0
+            self._wire_on_since = None
             return 0
         # BRB02 3.0.3 / BRB03 1.1.2 renderers only treat 0x01 as lit; >=0x02 decays to dark!
         t1, _t2, t3 = self._th
+        candidate = 1
         if (
             self._active_windows >= 3
             and self._env_peak > max(t1 * 2.5, self._env_floor * 1.45)
@@ -156,12 +163,24 @@ class AudioLevelTracker:
             ratio = 0.35 if t3 <= 0.035 else (0.65 if t3 >= 0.090 else 0.50)
             beat_th = self._env_floor + (self._env_peak - self._env_floor) * ratio
             if self._cur_wire_level == 1:
-                self._cur_wire_level = 1 if self._smoothed_rms >= beat_th * 0.88 else 0
+                candidate = 1 if self._smoothed_rms >= beat_th * 0.88 else 0
             else:
-                self._cur_wire_level = 1 if self._smoothed_rms >= beat_th else 0
-            return self._cur_wire_level
-        self._cur_wire_level = 1
-        return 1
+                candidate = 1 if self._smoothed_rms >= beat_th else 0
+        if candidate == 1:
+            if self._cur_wire_level == 0 and now is not None:
+                self._wire_on_since = now
+            self._cur_wire_level = 1
+            return 1
+        if (
+            now is not None
+            and self._cur_wire_level == 1
+            and self._wire_on_since is not None
+            and (now - self._wire_on_since) < WIRE_MIN_HOLD_S
+        ):
+            return 1
+        self._cur_wire_level = 0
+        self._wire_on_since = None
+        return 0
 
     def _feed_locked(self, rms: float, now: float) -> tuple[int, int] | None:
         clean_rms = float(rms) if math.isfinite(rms) and rms > 0.0 else 0.0
@@ -219,7 +238,7 @@ class AudioLevelTracker:
         )
         self._cur_level = level
         self._last_push = now
-        return level, self._to_wire_level_locked(level)
+        return level, self._to_wire_level_locked(level, now=now)
 
     def feed_rms(self, rms: float, now: float) -> int | None:
         """喂入单帧归一化 RMS, 未到发送节拍返回 None, 到点则返回平滑后的 0-3 档位。"""

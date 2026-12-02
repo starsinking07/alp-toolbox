@@ -316,6 +316,22 @@ class StatusPage(QWidget):
         row.addWidget(self.product_photo, 1, Qt.AlignVCenter)
         hv.addLayout(row)
         v.addWidget(hero)
+        self.power_warn_banner = QLabel('')
+        self.power_warn_banner.setObjectName('PowerWarnBanner')
+        self.power_warn_banner.setWordWrap(True)
+        self.power_warn_banner.setStyleSheet(
+            'QLabel#PowerWarnBanner {'
+            '  background: rgba(245, 158, 11, 0.14);'
+            '  border: 1px solid rgba(245, 158, 11, 0.45);'
+            '  border-radius: 10px;'
+            '  color: #b45309;'
+            '  padding: 8px 14px;'
+            '  font-size: 13px;'
+            '  font-weight: 600;'
+            '}'
+        )
+        self.power_warn_banner.hide()
+        v.addWidget(self.power_warn_banner)
         # 主题扫描线: 已下线 (2026-10-25) —— 常驻半透明大面积动画在真机上
         # 持续拖动整窗刷新 (perf_log 实证), 流畅度优先。attach_scan 保留未调用。
 
@@ -612,7 +628,24 @@ class StatusPage(QWidget):
             self.ctx['main'].sync_mode_exclusivity()
         self.ctx['main'].sync_curve_toggle(on)
 
+    def _update_power_warning(self, power_good):
+        if not self.ctx['main'].is_connected or power_good is not False:
+            self.power_warn_banner.hide()
+            return
+        model = getattr(self.ctx['worker'].device, 'model_id', '')
+        if model == 'BRB03':
+            text = ('⚡ 检测到散热器供电不足：固件每 200ms 巡检，强效/智享档将被设备自动降回低噪档'
+                    '（恢复供电后需重新切档），请改用独立高功率 USB-C 供电')
+        else:
+            text = '⚡ 检测到散热器供电不足：固件将强制切回固定 1 档保护，请改用独立高功率 PD / USB-C 供电'
+        self.power_warn_banner.setText(text)
+        self.power_warn_banner.show()
+
     def on_status(self, st: dict):
+        if st.get('stale'):
+            self._update_power_warning(None)
+        elif 'power_good' in st:
+            self._update_power_warning(st.get('power_good'))
         rpm = st.get('rpm', 0)
         self.fan_icon.set_rpm(rpm)
         if self._follows_pro_button():
@@ -735,6 +768,8 @@ class StatusPage(QWidget):
         if changed and identity['model'] != 'BRB03': self.refresh_mode_labels()
         if identity['model'] == 'BRB03':
             conn = self.ctx['main'].is_connected
+            if not conn:
+                self._update_power_warning(None)
             cooling = info.get('cooling') or {}
             is_curve = (cooling.get('mode') == 'curve')
             self.btn_disconnect.setText('断开' if conn else '连接')
@@ -765,6 +800,8 @@ class StatusPage(QWidget):
             self.stat_lbls['目标转速'].setText(f'{target_rpm} RPM' if target_rpm else '--')
             return
         conn = self.ctx['main'].is_connected
+        if not conn:
+            self._update_power_warning(None)
         theme = self.ctx['theme']
         # 断开/连接按钮文案跟随真实连接态 (连接状态变化都会走到这里), 防与 _paused 脱钩
         self.btn_disconnect.setText('断开' if conn else '连接')

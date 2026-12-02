@@ -49,6 +49,7 @@ class Brb03LightStreamController:
         self._paused = False
         self._active_mode: str | None = None
         self._active_keypress_zone: int | None = None
+        self._strip_period_ms: int = 1000
         self._audio_pusher = None
         self._keypress_pusher = None
         self._pusher = None
@@ -99,6 +100,11 @@ class Brb03LightStreamController:
                     self._effect = int(rgb_effect['effect'])
                 except (TypeError, ValueError):
                     pass
+            if isinstance(rgb_effect, dict) and 'speed' in rgb_effect:
+                try:
+                    self._strip_period_ms = max(300, min(1000, int(rgb_effect['speed'])))
+                except (TypeError, ValueError):
+                    pass
             decor = snapshot.get('decorative') or snapshot.get('logo_profile')
             if isinstance(decor, dict) and 'mode' in decor:
                 try:
@@ -137,6 +143,15 @@ class Brb03LightStreamController:
             thread_to_join = self._sync_locked()
         if thread_to_join is not None and thread_to_join is not threading.current_thread():
             thread_to_join.join(timeout=1.5)
+
+    def _desired_keypress_throttle_locked(self, kp_zone: int | None) -> float:
+        if kp_zone == 1:
+            return 0.04
+        if kp_zone == 2:
+            return 0.06
+        if kp_zone == 0:
+            return round(max(0.12, min(0.35, self._strip_period_ms * 0.0005)), 3)
+        return 0.05
 
     def _desired_targets_locked(self) -> tuple[bool, int | None]:
         if (
@@ -203,6 +218,8 @@ class Brb03LightStreamController:
             if need_kp and old_zone != kp_zone:
                 self._active_keypress_zone = kp_zone
                 self._log(f'[BRB03 灯效] 响应目标切换为 0x16 [{kp_zone:02d}]')
+            if need_kp and self._keypress_pusher is not None and hasattr(self._keypress_pusher, 'set_throttle'):
+                self._keypress_pusher.set_throttle(self._desired_keypress_throttle_locked(kp_zone))
             return None
 
         if had_audio and not need_audio:
@@ -228,9 +245,13 @@ class Brb03LightStreamController:
             self._log('[BRB03 灯效] 已启动音频律动电平推送 (0x15)')
         if need_kp and self._keypress_pusher is None:
             kp = self._keypress_factory(self._push_keypress, log=self._log)
+            if hasattr(kp, 'set_throttle'):
+                kp.set_throttle(self._desired_keypress_throttle_locked(kp_zone))
             kp.start()
             self._keypress_pusher = kp
             self._log(f'[BRB03 灯效] 已启动按键响应事件推送 (0x16 [{kp_zone:02d}])')
+        elif need_kp and self._keypress_pusher is not None and hasattr(self._keypress_pusher, 'set_throttle'):
+            self._keypress_pusher.set_throttle(self._desired_keypress_throttle_locked(kp_zone))
 
         if self._audio_pusher is not None and self._keypress_pusher is not None:
             self._active_mode = 'audio+keypress'

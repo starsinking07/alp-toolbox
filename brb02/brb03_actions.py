@@ -2,8 +2,8 @@
 from . import brb03_protocol as wire, diagnostics
 from .brb03_cooling import CURVE_TEMPERATURE_SOURCES
 
-READ_ACTIONS=frozenset(('refresh','curve_preset','fixed_preset','read_logo','read_gear_light','read_rgb_preset'))
-ACTIONS=frozenset(('curve_preset','fixed_preset','read_logo','read_gear_light','read_rgb_preset','logo_profile','refresh','curve','fixed','switches','rgb_switch','rgb_effect','decorative','gear_light'))
+READ_ACTIONS=frozenset(('refresh','curve_preset','fixed_preset','read_logo','read_gear_light','read_rgb_preset','read_power_good','read_extended_status'))
+ACTIONS=frozenset(('curve_preset','fixed_preset','read_logo','read_gear_light','read_rgb_preset','read_power_good','read_extended_status','logo_profile','refresh','curve','fixed','switches','scene_lock','fan_switch','temperature_source','rgb_switch','rgb_effect','decorative','gear_light'))
 
 def _cooling(p):
     from .brb03_cooling import decode
@@ -26,11 +26,44 @@ def execute(device,action,values):
             if len(p)!=2 or any(v not in (0,1) for v in p):raise ValueError('开关状态未确认')
             device.last_switches={'smart_startstop':bool(p[0]),'power_on':bool(p[1])}
             return {name:device.last_switches}
-        if name=='rgb_effect':return {name:{'effect':p[0],**_light(p)}}
-        if name=='decorative':return {name:_light(p,True)}
+        if name=='rgb_effect':
+            result={'effect':p[0],**_light(p)}
+            device.last_rgb_effect=result
+            return {name:result}
+        if name=='decorative':
+            result=_light(p,True)
+            device.last_decorative=result
+            return {name:result}
         if name=='rgb_on':return {name:bool(p[0])}
-        if name=='gear_light':return {name:{'slot':p[1],'brightness':p[2],'rgb':list(p[5:8])}}
+        if name=='gear_light':return {name:{'slot':p[1],'brightness':p[2],'speed':int.from_bytes(p[3:5],'little'),'rgb':list(p[5:8])}}
+        if name=='scene_lock':
+            if len(p)!=1 or p[0] not in (0,1):raise ValueError('场景锁状态未确认')
+            return {name:bool(p[0])}
+        if name=='fan_on':
+            if len(p)!=1 or p[0] not in (0,1):raise ValueError('风扇开关状态未确认')
+            return {name:bool(p[0])}
+        if name=='temperature_source':
+            if len(p)!=1 or p[0] not in (0,1):raise ValueError('温源状态未确认')
+            return {name:CURVE_TEMPERATURE_SOURCES[p[0]]}
         return {}
+    if action=='read_power_good':
+        p=query(0x0A)
+        if len(p)!=1:raise ValueError('供电判定长度不匹配')
+        pg=(p[0]==1) if p[0] in (0,1) else None
+        if hasattr(device,'last_power_good'):device.last_power_good=pg
+        return {'ok':True,'snapshot':{'power_good':pg},'message':'供电正常' if pg is True else ('检测到供电不足' if pg is False else f'供电状态未知(0x{p[0]:02X})')}
+    if action=='read_extended_status':
+        s_lock=query(0x09);s_pwr=query(0x0A);s_fan=query(0x21);s_src=query(0x23)
+        if any(len(x)!=1 for x in (s_lock,s_pwr,s_fan,s_src)):raise ValueError('扩展状态长度不匹配')
+        pg=(s_pwr[0]==1) if s_pwr[0] in (0,1) else None
+        if hasattr(device,'last_power_good'):device.last_power_good=pg
+        data={
+            'scene_lock':bool(s_lock[0]),
+            'power_good':pg,
+            'fan_on':bool(s_fan[0]),
+            'temperature_source':CURVE_TEMPERATURE_SOURCES.get(s_src[0],f'未知({s_src[0]})'),
+        }
+        return {'ok':True,'snapshot':data,'message':'已读取场景锁、供电、风扇开关与温源状态'}
     if action=='read_rgb_preset':
         preset=wire.integer(values['preset'],1,8,'preset');p=query(0x14,preset)
         if len(p)!=8 or p[0]!=preset:raise ValueError('RGB预设返回不匹配')
@@ -49,13 +82,13 @@ def execute(device,action,values):
         if len(current)!=9:raise ValueError('LOGO配置页未确认')
         if action=='read_logo':
             group=values['group'];slot=values['slot']
-            if group not in (0,2):raise ValueError('未知LOGO配置类别')
-            wire.integer(slot,0,2 if group==0 else 3,'slot');p=query(0x18,current[0],group|(slot<<2))
+            if group not in (0,1,2):raise ValueError('未知LOGO配置类别')
+            wire.integer(slot,0,wire.DECORATIVE_GROUP_SIZES[group]-1,'slot');p=query(0x18,current[0],group|(slot<<2))
             if len(p)!=9 or p[0]!=current[0] or p[1]&0x1f!=group|(slot<<2):raise ValueError('LOGO配置返回的类别/档位不匹配')
             return {'ok':True,'snapshot':{'logo_profile':_light(p,True)},'message':'LOGO配置已读取'}
         slot=wire.integer(values['slot'],0,3,'slot');p=query(0x28,current[0],slot)
         if len(p)!=8 or p[0]!=current[0] or p[1]!=slot:raise ValueError('档位灯配置不匹配')
-        return {'ok':True,'snapshot':{'gear_light':{'slot':slot,'brightness':p[2],'rgb':list(p[5:8])}},'message':'档位指示灯配置已读取'}
+        return {'ok':True,'snapshot':{'gear_light':{'slot':slot,'brightness':p[2],'speed':int.from_bytes(p[3:5],'little'),'rgb':list(p[5:8])}},'message':'档位指示灯配置已读取'}
     if action=='refresh':
         data={}
         for name,c,args in [('cooling',0x25,()),('switches',3,()),('rgb_effect',0x13,()),('decorative',0x29,()),('rgb_on',0x11,(0,))]:
@@ -83,6 +116,13 @@ def execute(device,action,values):
         verify=(0x25,());name='cooling'
     elif action=='switches':
         packet=wire.on_off_settings(values['smart_startstop'],values['power_on']);verify=(3,());name='switches'
+    elif action=='scene_lock':
+        packet=wire.scene_lock(bool(values['locked']));verify=(0x09,());name='scene_lock'
+    elif action=='fan_switch':
+        packet=wire.fan_switch(bool(values['on']));verify=(0x21,());name='fan_on'
+    elif action=='temperature_source':
+        source=wire.integer(values['source'],0,1,'temperature_source')
+        packet=wire.temperature_source(source);verify=(0x23,());name='temperature_source'
     elif action=='rgb_switch':
         packet=wire.rgb_switch(0,values['on']);verify=(0x11,(0,));name='rgb_on'
     elif action=='rgb_effect':
@@ -102,8 +142,8 @@ def execute(device,action,values):
         packet=wire.build(0x12,p);verify=(0x13,());name='rgb_effect'
     elif action=='logo_profile':
         current=query(0x29);group=values['group'];slot=values['slot']
-        if group not in (0,2):raise ValueError('未知LOGO配置类别')
-        wire.integer(slot,0,2 if group==0 else 3,'slot');p=bytearray(query(0x18,current[0],group|(slot<<2)))
+        if group not in (0,1,2):raise ValueError('未知LOGO配置类别')
+        wire.integer(slot,0,wire.DECORATIVE_GROUP_SIZES[group]-1,'slot');p=bytearray(query(0x18,current[0],group|(slot<<2)))
         if len(p)!=9 or p[0]!=current[0] or p[1]&0x1f!=group|(slot<<2):raise ValueError('LOGO配置不匹配，未下发')
         p[2]=wire.integer(values['mode'],0,4,'mode');p[5]=wire.integer(values['brightness'],0,100,'brightness');p[6:9]=wire._rgb(values['rgb'])
         packet=wire.build(0x17,p);verify=(0x18,(p[0],p[1]&0x1f));name='decorative'
@@ -118,6 +158,8 @@ def execute(device,action,values):
         slot=wire.integer(values['slot'],0,3,'slot');p=bytearray(query(0x28,current[0],slot))
         if len(p)!=8 or p[0]!=current[0] or p[1]!=slot:raise ValueError('档位灯页或槽位不匹配，未下发')
         p[2]=wire.integer(values['brightness'],0,100,'brightness');p[5:8]=wire._rgb(values['rgb'])
+        if slot==3 and 'speed' in values and values['speed'] is not None:
+            p[3:5]=wire.integer(int(values['speed']),0,65535,'speed').to_bytes(2,'little')
         packet=wire.build(0x19,p);verify=(0x28,(p[0],slot));name='gear_light'
     ack=device.brb03_request(packet,allow_control=True)
     ack_rejected = (len(ack.payload) == 1 and ack.payload[0] == 1)
@@ -145,6 +187,10 @@ def execute(device,action,values):
                        '未重复发送，请保留诊断报告')
     elif action == 'fixed' and verified:
         message = '档位与目标转速回读一致；实际RPM请查看首页心跳读数'
+    elif action == 'fan_switch' and verified and not values['on']:
+        decor = getattr(device, 'last_decorative', None)
+        if isinstance(decor, dict) and decor.get('group') == 2:
+            message = '已关闭独立风扇开关（注意：标志灯处于档位联动模式时固件可能会重新开启风扇，请核对首页实时转速）'
     device.trace.event('manual_control_readback', action=action, verified=verified,
                        requested=wanted.hex(' '), readback=reply.hex(' '), ack=ack.payload.hex(' '),
                        **evidence)
