@@ -1,12 +1,22 @@
 """BRB03 controls with device readback and explicit user changes."""
 import time
-from PySide6.QtWidgets import QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QCheckBox,QSpinBox,QComboBox,QColorDialog,QSlider,QDialog
+from PySide6.QtWidgets import (
+    QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
+    QDialogButtonBox, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget,
+)
 from PySide6.QtGui import QColor
 from PySide6.QtCore import QSignalBlocker, Qt
 from .widgets import Toggle, make_card
 from .gear_slider import GEAR_COLORS, GearSlider
 from .brb03_curve import Brb03Curve, Brb03CurvePlanDialog
 from brb02 import diagnostics
+from brb02.brb03_profiles import (
+    DEFAULT_BRB03_CURVE, apply_resonance_to_brb03_points, decode_brb03_share_code,
+    delete_brb03_profile, encode_brb03_share_code, list_brb03_profile_names,
+    record_brb03_fixed_preset, resolve_brb03_curve_profile, resolve_brb03_fixed_rpm,
+    save_brb03_profile,
+)
 from brb02.device_models import GEAR_NAMES,gear_state
 from brb02.brb03_protocol import DECORATIVE_MODES, MAX_RPM, MIN_RPM
 from brb02.brb03_cooling import CURVE_TEMPERATURE_SOURCES, estimate_rpm, recognized
@@ -134,6 +144,23 @@ class Brb03Controls(QWidget):
         fan_hint = QLabel('选择档位后读取设备预设。低噪、平衡和强效可设固定转速，智享按温控曲线运行。点击应用后写入。')
         fan_hint.setWordWrap(True)
         fan.addWidget(fan_hint)
+        quick_gear_row = QHBoxLayout()
+        quick_gear_row.setSpacing(8)
+        self.gear_quick_btns = []
+        self.gear_quick_group = QButtonGroup(self)
+        self.gear_quick_group.setExclusive(False)
+        for idx, (name, color) in enumerate(zip(GEAR_NAMES, ('#22c55e', '#3b82f6', '#a855f7', '#ff7a18'))):
+            btn = QPushButton(name)
+            btn.setObjectName('GearBtn')
+            btn.setCheckable(True)
+            btn.setMinimumHeight(40)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet(f'QPushButton#GearBtn:checked {{ border-color:{color}; }}')
+            btn.clicked.connect(lambda _checked=False, g_idx=idx: self.gear.setCurrentIndex(g_idx))
+            self.gear_quick_group.addButton(btn, idx)
+            quick_gear_row.addWidget(btn, 1)
+            self.gear_quick_btns.append(btn)
+        fan.addLayout(quick_gear_row)
         gear_row = QHBoxLayout()
         gear_label = QLabel('风扇档位')
         gear_label.setBuddy(self.gear)
@@ -145,6 +172,51 @@ class Brb03Controls(QWidget):
         self.curve_plan_button.clicked.connect(self.edit_curve_plan)
         gear_row.addWidget(self.curve_plan_button)
         fan.addLayout(gear_row)
+
+        self.curve_profile_box = QWidget()
+        prof_col = QVBoxLayout(self.curve_profile_box)
+        prof_col.setContentsMargins(0, 4, 0, 4)
+        prof_col.setSpacing(6)
+        prow = QHBoxLayout()
+        prow.setSpacing(8)
+        prow.addWidget(QLabel('曲线方案'))
+        self.curve_profile_combo = QComboBox()
+        self.curve_profile_combo.setMinimumWidth(130)
+        self.curve_profile_combo.setAccessibleName('BRB03 温控曲线方案')
+        self.curve_profile_combo.currentTextChanged.connect(self.switch_curve_profile)
+        prow.addWidget(self.curve_profile_combo)
+        self.btn_curve_new = QPushButton('＋ 新建')
+        self.btn_curve_new.clicked.connect(self.new_curve_profile)
+        self.btn_curve_save = QPushButton('保存')
+        self.btn_curve_save.clicked.connect(self.save_current_curve_profile)
+        self.btn_curve_del = QPushButton('删除')
+        self.btn_curve_del.clicked.connect(self.delete_current_curve_profile)
+        self.btn_curve_reset = QPushButton('重置')
+        self.btn_curve_reset.clicked.connect(self.reset_curve_draft)
+        for btn in (self.btn_curve_new, self.btn_curve_save, self.btn_curve_del, self.btn_curve_reset):
+            prow.addWidget(btn)
+        prow.addStretch(1)
+        prof_col.addLayout(prow)
+
+        prow_tools = QHBoxLayout()
+        prow_tools.setSpacing(8)
+        self.btn_share_code = QPushButton('分享码')
+        self.btn_share_code.setToolTip('将当前四点曲线编码为 ALP1 分享码并复制到剪贴板')
+        self.btn_share_code.clicked.connect(self.copy_share_code)
+        self.btn_import_code = QPushButton('导入码')
+        self.btn_import_code.setToolTip('粘贴 ALP1 分享码（支持 Pro/BRB03 互通）并创建为新方案')
+        self.btn_import_code.clicked.connect(lambda: self.import_share_code())
+        self.btn_resonance = QPushButton('共振避让…')
+        self.btn_resonance.setToolTip('一键将落入共振转速区间的曲线点位向两侧安全移出')
+        self.btn_resonance.clicked.connect(self.resonance_dialog)
+        self.lbl_curve_tool_hint = QLabel('')
+        self.lbl_curve_tool_hint.setObjectName('CardHint')
+        self.lbl_curve_tool_hint.setWordWrap(True)
+        for btn in (self.btn_share_code, self.btn_import_code, self.btn_resonance):
+            prow_tools.addWidget(btn)
+        prow_tools.addWidget(self.lbl_curve_tool_hint, 1)
+        prof_col.addLayout(prow_tools)
+        fan.addWidget(self.curve_profile_box)
         self.manual_panel = self._make_manual_panel()
         fan.addWidget(self.manual_panel)
         graph_options = QHBoxLayout()
@@ -208,6 +280,64 @@ class Brb03Controls(QWidget):
         for card in self.light_rows.values():
             lights.addWidget(card)
         self.fan_status=QLabel('');self.fan_status.setWordWrap(True);fan.addWidget(self.fan_status)
+        self.scene_card, _, sc_layout = make_card(
+            '进程情景联动',
+            '前台进程命中进程子串时自动应用 BRB03 固定转速 / 曲线方案 / 灯效预设，离开后自动恢复。',
+        )
+        self.tgl_scene_brb03 = Toggle(bool(getattr(worker.config, 'scene_enabled', False)))
+        self.tgl_scene_brb03.toggled = self._scene_enabled_changed
+        sc_top = QHBoxLayout()
+        sc_top.addWidget(QLabel('启用情景联动'))
+        sc_top.addStretch(1)
+        sc_top.addWidget(self.tgl_scene_brb03)
+        sc_layout.addLayout(sc_top)
+        sc_grid = QGridLayout()
+        sc_grid.setHorizontalSpacing(6)
+        sc_grid.setVerticalSpacing(6)
+        for col_i, head_txt in enumerate(('配置', '启用', '进程子串 (逗号分隔)', '固定转速', '曲线方案', '灯效预设')):
+            hlbl = QLabel(head_txt)
+            hlbl.setObjectName('StatVal')
+            sc_grid.addWidget(hlbl, 0, col_i)
+        self.scene_edits = []
+        scene_rows = list(getattr(worker.config, 'scene_profiles', None) or [])
+        while len(scene_rows) < 4:
+            scene_rows.append({'name': f'配置{chr(65 + len(scene_rows))}', 'enabled': False, 'rpm': 0, 'scheme': '', 'light_mode': -1, 'processes': []})
+        for row_i in range(4):
+            prof = scene_rows[row_i]
+            sc_grid.addWidget(QLabel(str(prof.get('name', f'配置{chr(65 + row_i)}'))), row_i + 1, 0)
+            tg = Toggle(bool(prof.get('enabled', False)))
+            tg.toggled = (lambda on, i=row_i: self._scene_row_changed(i, 'enabled', bool(on)))
+            wrap = QWidget(); wl = QHBoxLayout(wrap); wl.setContentsMargins(0, 0, 0, 0); wl.addWidget(tg)
+            sc_grid.addWidget(wrap, row_i + 1, 1)
+            procs = QLineEdit(', '.join(prof.get('processes') or []))
+            procs.setPlaceholderText('如: game, steam')
+            procs.setMinimumWidth(110)
+            procs.textChanged.connect(lambda txt, i=row_i: self._scene_row_changed(
+                i, 'processes', [s.strip() for s in txt.split(',') if s.strip()]))
+            sc_grid.addWidget(procs, row_i + 1, 2)
+            sp = QSpinBox()
+            sp.setRange(0, MAX_RPM)
+            sp.setSpecialValueText('不变')
+            sp.setFixedWidth(72)
+            sp.setValue(max(0, min(MAX_RPM, int(prof.get('rpm', 0) or 0))))
+            sp.valueChanged.connect(lambda v, i=row_i: self._scene_row_changed(i, 'rpm', int(v)))
+            sc_grid.addWidget(sp, row_i + 1, 3)
+            cb_scheme = QComboBox()
+            sc_grid.addWidget(cb_scheme, row_i + 1, 4)
+            cb_light = QComboBox()
+            cb_light.addItem('(不变)', -1)
+            for pid, pname in RGB_PRESETS:
+                cb_light.addItem(pname, int(pid))
+            light_val = int(prof.get('light_mode', -1))
+            if light_val == 0x11:
+                light_val = 1
+            cb_light.setCurrentIndex(max(0, cb_light.findData(light_val)))
+            cb_light.currentIndexChanged.connect(
+                lambda idx, c=cb_light, i=row_i: self._scene_row_changed(i, 'light_mode', int(c.itemData(idx))))
+            sc_grid.addWidget(cb_light, row_i + 1, 5)
+            self.scene_edits.append((tg, procs, sp, cb_scheme, cb_light))
+        sc_layout.addLayout(sc_grid)
+        fan.addWidget(self.scene_card)
         self.light_status=QLabel('');self.light_status.setWordWrap(True);lights.addWidget(self.light_status)
         box.addWidget(self.light_section)
         self.status=QLabel('尚未读取配置');self.status.setWordWrap(True);box.addWidget(self.status)
@@ -218,6 +348,7 @@ class Brb03Controls(QWidget):
             status_signal.connect(self.on_device_status)
         self.rpm.valueChanged.connect(self.draft_changed)
         self.curve_source.currentIndexChanged.connect(self.sync)
+        self.reload_curve_profiles()
         self.refresh_graph()
         self.sync()
 
@@ -375,8 +506,312 @@ class Brb03Controls(QWidget):
         self.load_points(cooling['curve'])
 
     def draft_changed(self,*_):self.refresh_graph();self.sync()
+
+    def _sync_engine_config(self, patch: dict):
+        sync_fn = getattr(self.worker, 'sync_config_patch', None)
+        if callable(sync_fn):
+            try:
+                sync_fn(patch)
+            except Exception:
+                pass
+
+    def reload_curve_profiles(self):
+        cfg = self.worker.config
+        names = list_brb03_profile_names(cfg)
+        active = str(getattr(cfg, 'brb03_curve_active', '默认') or '默认')
+        if active not in names:
+            active = '默认'
+        with QSignalBlocker(self.curve_profile_combo):
+            self.curve_profile_combo.clear()
+            for nm in names:
+                self.curve_profile_combo.addItem(nm, nm)
+            idx = self.curve_profile_combo.findText(active)
+            self.curve_profile_combo.setCurrentIndex(max(0, idx))
+        self._reload_scene_scheme_combos(names)
+
+    def _reload_scene_scheme_combos(self, names: list[str] | None = None):
+        cfg = self.worker.config
+        profile_names = names if names is not None else list_brb03_profile_names(cfg)
+        profs = list(getattr(cfg, 'scene_profiles', None) or [])
+        for idx, row in enumerate(getattr(self, 'scene_edits', ())):
+            cb_scheme = row[3]
+            cur_val = str((profs[idx] if idx < len(profs) else {}).get('scheme', '') or '')
+            with QSignalBlocker(cb_scheme):
+                cb_scheme.clear()
+                cb_scheme.addItem('(方案不变)', '')
+                for nm in profile_names:
+                    cb_scheme.addItem(nm, nm)
+                found = cb_scheme.findData(cur_val)
+                cb_scheme.setCurrentIndex(max(0, found))
+
+    def _current_curve_draft(self) -> tuple[list[list[int]], int]:
+        if self._curve_loaded:
+            pts = self.points()
+            src = self.curve_source.currentData()
+            return pts, (1 if src == 1 else 0)
+        return resolve_brb03_curve_profile(self.worker.config, self.curve_profile_combo.currentText())
+
+    def _show_curve_draft(self, points, source: int, *, hint: str = ''):
+        with QSignalBlocker(self.gear):
+            self.gear.setCurrentIndex(3)
+        with QSignalBlocker(self.curve_source):
+            self.curve_source.setCurrentIndex(max(0, self.curve_source.findData(1 if source == 1 else 0)))
+        self.load_points(points)
+        self.sync()
+        if hint:
+            self.lbl_curve_tool_hint.setText(hint)
+
+    def switch_curve_profile(self, name: str):
+        clean = str(name or '').strip()
+        if not clean:
+            return
+        cfg = self.worker.config
+        pts, src = resolve_brb03_curve_profile(cfg, clean)
+        cfg.brb03_curve_active = clean
+        if hasattr(cfg, 'save'):
+            cfg.save()
+        self._sync_engine_config({'brb03_curve_active': cfg.brb03_curve_active})
+        self._show_curve_draft(pts, src, hint=f'已加载方案「{clean}」，点击「应用智享曲线」生效')
+
+    def apply_curve_profile_by_name(self, name: str, *, apply_now: bool = False) -> bool:
+        clean = str(name or '').strip()
+        if not clean:
+            return False
+        cfg = self.worker.config
+        if clean != '默认' and clean not in (getattr(cfg, 'brb03_curve_profiles', None) or {}):
+            return False
+        pts, src = resolve_brb03_curve_profile(cfg, clean)
+        cfg.brb03_curve_active = clean
+        if hasattr(cfg, 'save'):
+            cfg.save()
+        self.reload_curve_profiles()
+        self._show_curve_draft(pts, src, hint=f'已切换至方案「{clean}」')
+        if apply_now and self.connected and not self.busy:
+            return self.quick_switch_gear(4)
+        return True
+
+    def new_curve_profile(self, name: str | None = None) -> bool:
+        if name is None:
+            text, ok = QInputDialog.getText(self, '新建 BRB03 曲线方案', '请输入新方案名称：')
+            if not ok or not text.strip():
+                return False
+            name = text.strip()
+        pts, src = self._current_curve_draft()
+        saved = save_brb03_profile(self.worker.config, name, pts, src, getattr(self.worker.config, 'brb03_curve_plan', None))
+        cfg = self.worker.config
+        self._sync_engine_config({
+            'brb03_curve_profiles': cfg.brb03_curve_profiles,
+            'brb03_curve_active': cfg.brb03_curve_active,
+        })
+        self.reload_curve_profiles()
+        self._show_curve_draft(pts, src, hint=f'已新建方案「{saved}」')
+        self.sync()
+        return True
+
+    def save_current_curve_profile(self) -> str:
+        active = self.curve_profile_combo.currentText() or '默认'
+        pts, src = self._current_curve_draft()
+        cfg = self.worker.config
+        saved = save_brb03_profile(cfg, active, pts, src, getattr(cfg, 'brb03_curve_plan', None))
+        self._sync_engine_config({
+            'brb03_curve_profiles': cfg.brb03_curve_profiles,
+            'brb03_curve_active': cfg.brb03_curve_active,
+            'brb03_default_curve': cfg.brb03_default_curve,
+            'brb03_default_curve_source': cfg.brb03_default_curve_source,
+        })
+        self.reload_curve_profiles()
+        self.lbl_curve_tool_hint.setText(f'已保存方案「{saved}」')
+        return saved
+
+    def delete_current_curve_profile(self) -> bool:
+        active = self.curve_profile_combo.currentText() or '默认'
+        cfg = self.worker.config
+        if not delete_brb03_profile(cfg, active):
+            return False
+        for scene in getattr(cfg, 'scene_profiles', ()) or ():
+            if isinstance(scene, dict) and scene.get('scheme') == active:
+                scene['scheme'] = ''
+        if hasattr(cfg, 'save'):
+            cfg.save()
+        self._sync_engine_config({
+            'brb03_curve_profiles': cfg.brb03_curve_profiles,
+            'brb03_curve_active': cfg.brb03_curve_active,
+            'scene_profiles': cfg.scene_profiles,
+        })
+        self.reload_curve_profiles()
+        pts, src = resolve_brb03_curve_profile(cfg, '默认')
+        self._show_curve_draft(pts, src, hint=f'已删除方案「{active}」，已切回「默认」')
+        self.sync()
+        return True
+
+    def reset_curve_draft(self):
+        pts = [list(pt) for pt in DEFAULT_BRB03_CURVE]
+        self._show_curve_draft(pts, 0, hint='已恢复默认四点草稿，点击「应用智享曲线」写入设备')
+
+    def copy_share_code(self) -> str:
+        pts, src = self._current_curve_draft()
+        name = self.curve_profile_combo.currentText() or '默认'
+        code = encode_brb03_share_code(name, pts, src)
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(code)
+        self.lbl_curve_tool_hint.setText(f'已复制「{name}」分享码（4 点，可与 Pro 互通）')
+        return code
+
+    def import_share_code(self, raw_code: str | None = None) -> bool:
+        text = raw_code
+        if text is None:
+            prefill = ''
+            cb = QApplication.clipboard()
+            if cb is not None:
+                clip = (cb.text() or '').strip()
+                if clip.startswith('ALP1:'):
+                    prefill = clip
+            value, ok = QInputDialog.getText(
+                self,
+                '导入风扇曲线分享码',
+                '请粘贴 ALP1: 开头的曲线分享码（支持 Pro/BRB03 互通）：',
+                QLineEdit.Normal,
+                prefill,
+            )
+            if not ok:
+                return False
+            text = value
+        try:
+            decoded = decode_brb03_share_code(text)
+        except ValueError as exc:
+            self.lbl_curve_tool_hint.setText(f'导入失败：{exc}')
+            if raw_code is None:
+                QMessageBox.warning(self, '导入分享码失败', str(exc))
+            return False
+        cfg = self.worker.config
+        existing = getattr(cfg, 'brb03_curve_profiles', None) or {}
+        base = decoded['name'] or '导入方案'
+        cand = base
+        idx = 1
+        while cand == '默认' or cand in existing:
+            suffix = '(导入)' if idx == 1 else f'(导入{idx})'
+            cand = f'{base[: max(1, 24 - len(suffix))]}{suffix}'
+            idx += 1
+        saved = save_brb03_profile(cfg, cand, decoded['points'], decoded['source'])
+        self._sync_engine_config({
+            'brb03_curve_profiles': cfg.brb03_curve_profiles,
+            'brb03_curve_active': cfg.brb03_curve_active,
+        })
+        self.reload_curve_profiles()
+        self._show_curve_draft(
+            decoded['points'],
+            decoded['source'],
+            hint=f'已导入方案「{saved}」（来自 {decoded["origin_model"]}，已自动拟合为 BRB03 4 点）',
+        )
+        self.sync()
+        return True
+
+    def resonance_dialog(self):
+        cfg = self.worker.config
+        dlg = QDialog(self)
+        dlg.setWindowTitle('风扇共振区间避让 (BRB03)')
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+        desc = QLabel('设置产生异响或共振的转速区间，确定后将四点曲线落入该区间的点位向两侧移出。')
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
+        form = QHBoxLayout()
+        sp_min = QSpinBox()
+        sp_min.setRange(MIN_RPM, MAX_RPM - 50)
+        sp_min.setSingleStep(50)
+        sp_min.setSuffix(' RPM')
+        cur_min = int(getattr(cfg, 'resonance_avoid_min', 0) or 0)
+        sp_min.setValue(max(MIN_RPM, min(MAX_RPM - 50, cur_min)) if cur_min >= MIN_RPM else 2200)
+        sp_max = QSpinBox()
+        sp_max.setRange(MIN_RPM + 50, MAX_RPM)
+        sp_max.setSingleStep(50)
+        sp_max.setSuffix(' RPM')
+        cur_max = int(getattr(cfg, 'resonance_avoid_max', 0) or 0)
+        sp_max.setValue(max(MIN_RPM + 50, min(MAX_RPM, cur_max)) if cur_max >= MIN_RPM + 50 else 2600)
+        form.addWidget(QLabel('下限'))
+        form.addWidget(sp_min)
+        form.addWidget(QLabel('上限'))
+        form.addWidget(sp_max)
+        lay.addLayout(form)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        try:
+            if dlg.exec() == QDialog.Accepted:
+                self.apply_resonance_band(sp_min.value(), sp_max.value())
+        finally:
+            dlg.deleteLater()
+
+    def apply_resonance_band(self, low_rpm: int, high_rpm: int) -> int:
+        low, high = sorted((int(low_rpm), int(high_rpm)))
+        low = max(MIN_RPM, min(MAX_RPM - 50, low))
+        high = max(low + 50, min(MAX_RPM, high))
+        cfg = self.worker.config
+        cfg.resonance_avoid_min = low
+        cfg.resonance_avoid_max = high
+        pts, src = self._current_curve_draft()
+        new_pts, changed = apply_resonance_to_brb03_points(pts, low, high)
+        if hasattr(cfg, 'save'):
+            cfg.save()
+        self._sync_engine_config({'resonance_avoid_min': low, 'resonance_avoid_max': high})
+        self._show_curve_draft(new_pts, src, hint=f'已避开 {low}–{high} RPM 共振区间（调整 {changed} 点）')
+        return changed
+
+    def _scene_enabled_changed(self, on: bool):
+        cfg = self.worker.config
+        cfg.scene_enabled = bool(on)
+        if hasattr(cfg, 'save'):
+            cfg.save()
+        self._sync_engine_config({'scene_enabled': cfg.scene_enabled})
+
+    def _scene_row_changed(self, row_idx: int, key: str, value):
+        cfg = self.worker.config
+        profs = list(getattr(cfg, 'scene_profiles', None) or [])
+        while len(profs) <= row_idx:
+            profs.append({'name': f'配置{chr(65 + len(profs))}', 'enabled': False, 'rpm': 0, 'scheme': '', 'light_mode': -1, 'processes': []})
+        profs[row_idx] = dict(profs[row_idx])
+        profs[row_idx][key] = value
+        cfg.scene_profiles = profs
+        if hasattr(cfg, 'save'):
+            cfg.save()
+        self._sync_engine_config({'scene_profiles': cfg.scene_profiles})
+
+    def quick_switch_gear(self, gear: int) -> bool:
+        try:
+            g = int(gear)
+        except (TypeError, ValueError):
+            return False
+        if g not in (1, 2, 3, 4) or not self.connected or self.busy:
+            return False
+        selector = getattr(self.worker, 'select_brb03_gear', None)
+        if callable(selector):
+            return bool(selector(g))
+        cfg = self.worker.config
+        if getattr(self.worker.device, 'allow_controls', False) is not True:
+            self.worker.set_brb03_controls(True)
+        if g == 4:
+            pts, src = resolve_brb03_curve_profile(cfg)
+            return self.submit('curve', points=pts, temperature_source=src)
+        cfg.brb03_last_fixed_gear = g
+        if hasattr(cfg, 'save'):
+            cfg.save()
+        rpm = resolve_brb03_fixed_rpm(cfg, g, getattr(self.worker.device, 'last_cooling', None))
+        return self.submit('fixed', gear=g, rpm=rpm)
+
+    def quick_set_smart(self, on: bool) -> bool:
+        target = 4 if on else int(getattr(self.worker.config, 'brb03_last_fixed_gear', 2) or 2)
+        if target not in (1, 2, 3, 4):
+            target = 2
+        return self.quick_switch_gear(target)
+
     def refresh_graph(self):
         gear = self.gear.currentData()
+        for idx, btn in enumerate(getattr(self, 'gear_quick_btns', ())):
+            btn.blockSignals(True)
+            btn.setChecked(self.gear.currentIndex() == idx)
+            btn.blockSignals(False)
         curve = gear == 4
         fixed = gear in (1, 2, 3)
         self.curve_box.setVisible(curve)
@@ -527,6 +962,17 @@ class Brb03Controls(QWidget):
         self.manual_panel.setEnabled(fixed_ready)
         self.buttons[3].setEnabled(diagnostics.BRB03_LOGO_WRITES_ENABLED and ready and self.loaded
                                    and self.enable.isChecked() and self.logo_mode.currentData() is not None)
+        for btn in getattr(self, 'gear_quick_btns', ()):
+            btn.setEnabled(ready and self.loaded)
+        if hasattr(self, 'curve_profile_combo'):
+            self.curve_profile_combo.setEnabled(not self.busy)
+            self.btn_curve_new.setEnabled(not self.busy)
+            self.btn_curve_save.setEnabled(not self.busy)
+            self.btn_curve_del.setEnabled(not self.busy and self.curve_profile_combo.currentText() != '默认')
+            self.btn_curve_reset.setEnabled(not self.busy)
+            self.btn_share_code.setEnabled(not self.busy)
+            self.btn_import_code.setEnabled(not self.busy)
+            self.btn_resonance.setEnabled(not self.busy)
         for w in (self.gear,self.rpm,self.preset,self.slot,self.logo_group,self.logo_slot,self.logo_mode,*self.brightness.values(),*self.color_buttons.values(),self.smart,self.power):w.setEnabled(ready and self.loaded)
         if hasattr(self, 'audio_sens'):
             self.audio_sens.setEnabled(ready and self.loaded and self.preset.currentData() == 7)
@@ -583,8 +1029,19 @@ class Brb03Controls(QWidget):
         rpm = preset.get('rpm')
         if result.get('ok') and preset and preset.get('level') == gear:
             self.load_fixed_preset(gear, rpm)
+            record_brb03_fixed_preset(self.worker.config, gear, rpm, save=True)
+        if result.get('ok') and isinstance(cooling, dict) and cooling.get('mode') == 'fixed':
+            if cooling.get('level') in (1, 2, 3) and isinstance(cooling.get('rpm'), int) and cooling['rpm'] > 0:
+                record_brb03_fixed_preset(self.worker.config, cooling['level'], cooling['rpm'], save=True)
         if gear == 4 and result.get('ok') and data.get('curve_preset'):
             self.load_curve(data['curve_preset'])
+        if result.get('ok') and result.get('action') in ('curve', 'curve_preset'):
+            curve_src = data.get('curve_preset') or (cooling if isinstance(cooling, dict) and cooling.get('mode') == 'curve' else None)
+            if isinstance(curve_src, dict) and curve_src.get('curve') and getattr(self.worker.config, 'brb03_curve_active', '默认') == '默认':
+                self.worker.config.brb03_default_curve = [list(pt) for pt in curve_src['curve']]
+                self.worker.config.brb03_default_curve_source = 1 if curve_src.get('index') == 1 else 0
+                if hasattr(self.worker.config, 'save'):
+                    self.worker.config.save()
         self.refresh_graph()
         gear_light=data.get('gear_light')
         if gear_light:

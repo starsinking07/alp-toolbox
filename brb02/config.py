@@ -37,6 +37,12 @@ class Config:
     brb03_ble_address: str = ''
     brb03_fan_percent: bool = False
     brb03_curve_plan: list[int] = field(default_factory=list)
+    brb03_curve_profiles: dict = field(default_factory=dict)
+    brb03_curve_active: str = '默认'
+    brb03_default_curve: list = field(default_factory=lambda: [[20, 1400], [45, 2000], [65, 2800], [80, 3600]])
+    brb03_default_curve_source: int = 0
+    brb03_fixed_presets: dict = field(default_factory=lambda: {'1': 1600, '2': 2400, '3': 3400})
+    brb03_last_fixed_gear: int = 2
     appearance_accent: str = 'default'
     appearance_card_style: str = 'solid'
     appearance_background: str = ''
@@ -430,6 +436,20 @@ class Config:
             r_max = max(r_min + 50, min(4800, r_max))
             self.resonance_avoid_min = r_min
             self.resonance_avoid_max = r_max
+        from brb02.brb03_profiles import (
+            normalize_brb03_fixed_presets, normalize_brb03_points,
+            normalize_brb03_profiles, normalize_brb03_source,
+        )
+        self.brb03_curve_profiles = normalize_brb03_profiles(getattr(self, 'brb03_curve_profiles', {}))
+        active_3 = str(getattr(self, 'brb03_curve_active', '默认') or '默认').strip()
+        if active_3 != '默认' and active_3 not in self.brb03_curve_profiles:
+            active_3 = '默认'
+        self.brb03_curve_active = active_3
+        self.brb03_default_curve = normalize_brb03_points(getattr(self, 'brb03_default_curve', None))
+        self.brb03_default_curve_source = normalize_brb03_source(getattr(self, 'brb03_default_curve_source', 0))
+        self.brb03_fixed_presets = normalize_brb03_fixed_presets(getattr(self, 'brb03_fixed_presets', None))
+        last_g = _clamp(getattr(self, 'brb03_last_fixed_gear', 2), 1, 3, 2)
+        self.brb03_last_fixed_gear = last_g
 
     _save_lock = threading.Lock()
 

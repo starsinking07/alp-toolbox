@@ -1226,6 +1226,16 @@ class MainWindow(QMainWindow):
         """温控曲线子菜单: 每次展开时按当前方案重建"""
         m = self.menu_curve
         m.clear()
+        if model_info(self.worker.device)['model'] == 'BRB03':
+            from brb02.brb03_profiles import list_brb03_profile_names
+            active = getattr(self.cfg, 'brb03_curve_active', '默认')
+            for name in list_brb03_profile_names(self.cfg):
+                a = QAction(name, self)
+                a.setCheckable(True)
+                a.setChecked(name == active)
+                a.triggered.connect(lambda _=False, n=name: self._switch_profile(n))
+                m.addAction(a)
+            return
         active = self.cfg.curve_active
         for name in ['默认'] + sorted(self.cfg.curve_profiles.keys()):
             a = QAction(name, self)
@@ -1236,6 +1246,13 @@ class MainWindow(QMainWindow):
 
     def _switch_profile(self, name):
         """托盘切换曲线方案: 与曲线页同一入口, 编辑器/缓存自动同步"""
+        if model_info(self.worker.device)['model'] == 'BRB03':
+            try:
+                controls = self.pages['control'].brb03_panel.controls
+                controls.apply_curve_profile_by_name(name, apply_now=self.is_connected)
+            except Exception:
+                pass
+            return
         try:
             self.pages['curve']._profile_switched(name)
         except Exception:
@@ -1257,6 +1274,19 @@ class MainWindow(QMainWindow):
     def _sync_tray_mode_actions(self):
         """托盘三项与配置同步; 已激活的保持可点 (以便取消), 其余置灰 (用户要求)。"""
         cfg = self.cfg
+        if model_info(getattr(getattr(self, 'worker', None), 'device', None))['model'] == 'BRB03':
+            cooling = getattr(getattr(self.worker, 'device', None), 'last_cooling', None) or {}
+            is_curve = (cooling.get('mode') == 'curve')
+            self._tray_curve_action.blockSignals(True)
+            self._tray_curve_action.setChecked(is_curve)
+            self._tray_curve_action.blockSignals(False)
+            self._tray_curve_action.setEnabled(bool(self.is_connected))
+            for act in (self._tray_tec_action, self._tray_follow_action):
+                act.blockSignals(True)
+                act.setChecked(False)
+                act.blockSignals(False)
+                act.setEnabled(False)
+            return
         active = ('curve' if cfg.curve_enabled else
                   'tec' if cfg.tec_auto_enabled else
                   'follow' if cfg.button_follow_enabled else None)
@@ -1266,7 +1296,7 @@ class MainWindow(QMainWindow):
             act.blockSignals(True)
             act.setChecked(bool(val))
             act.blockSignals(False)
-            act.setEnabled(getattr(self.worker.device, 'model_id', '') != 'BRB03' and active in (None, key))
+            act.setEnabled(active in (None, key))
 
     def sync_curve_toggle(self, on: bool):
         self._tray_curve(on)
@@ -1279,7 +1309,15 @@ class MainWindow(QMainWindow):
         档位自动切换 (温度定档位)。"手动固定转速" = 三者都不开的兜底状态, 没有独立开关。
         """
         cfg = self.cfg
-        if model_info(getattr(getattr(self, 'worker', None), 'device', None))['model'] == 'BRB03': return
+        if model_info(getattr(getattr(self, 'worker', None), 'device', None))['model'] == 'BRB03':
+            if mode in ('curve', 'manual'):
+                try:
+                    controls = self.pages['control'].brb03_panel.controls
+                    controls.quick_set_smart(mode == 'curve')
+                except Exception:
+                    pass
+                self._sync_tray_mode_actions()
+            return
         if mode == 'follow':
             cfg.button_follow_enabled = True
             cfg.curve_enabled = False
@@ -1310,7 +1348,11 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
         try:
-            self._tray_curve(self.cfg.curve_enabled)      # 标题栏模式徽章 + 各页开关回填
+            if model_info(getattr(getattr(self, 'worker', None), 'device', None))['model'] == 'BRB03':
+                cooling = getattr(getattr(self.worker, 'device', None), 'last_cooling', None) or {}
+                self.titlebar.on_mode(cooling.get('mode') == 'curve')
+            else:
+                self._tray_curve(self.cfg.curve_enabled)      # 标题栏模式徽章 + 各页开关回填
             self._sync_tray_mode_actions()
         except Exception:
             pass

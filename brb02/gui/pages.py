@@ -482,13 +482,21 @@ class StatusPage(QWidget):
         ⚠️ 必须回填开关本身 (旧版只置灰) —— 否则从托盘改配置后页面开关不动。
         """
         cfg = self.ctx['cfg']
+        if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03':
+            conn = bool(self.ctx['main'].is_connected)
+            cooling = getattr(self.ctx['worker'].device, 'last_cooling', None) or {}
+            is_curve = (cooling.get('mode') == 'curve')
+            self.tgl_smart.blockSignals(True)
+            self.tgl_smart.setChecked(is_curve)
+            self.tgl_smart.blockSignals(False)
+            self.tgl_smart.setEnabled(conn)
+            self.tgl_smart.setToolTip('开启按智享温控曲线运行；关闭切回固定转速档位' if conn else '请先连接黑鲨风神')
+            return
         self.tgl_smart.blockSignals(True)
         self.tgl_smart.setChecked(bool(cfg.curve_enabled))
         self.tgl_smart.blockSignals(False)
         blocked, why = False, ''
-        if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03':
-            blocked, why = True, 'BRB03 自动控制尚待验证，手动控制位于设置 → 设备设置'
-        elif getattr(cfg, 'button_follow_enabled', False):
+        if getattr(cfg, 'button_follow_enabled', False):
             blocked, why = True, '已开启「物理按键控制」—— 智能变频开关已停用'
         elif getattr(cfg, 'tec_auto_enabled', False):
             blocked, why = True, '已开启「档位自动切换」—— 智能变频开关已停用'
@@ -584,6 +592,17 @@ class StatusPage(QWidget):
             self.btn_disconnect.setText('断开')
 
     def _smart_toggled(self, on):
+        if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03':
+            control_page = self.ctx['main'].pages.get('control')
+            panel = getattr(control_page, 'brb03_panel', None)
+            controls = getattr(panel, 'controls', None)
+            ok = bool(controls is not None and controls.quick_set_smart(bool(on)))
+            if not ok:
+                cooling = getattr(self.ctx['worker'].device, 'last_cooling', None) or {}
+                self.tgl_smart.blockSignals(True)
+                self.tgl_smart.setChecked(cooling.get('mode') == 'curve')
+                self.tgl_smart.blockSignals(False)
+            return
         if on:
             # 互斥 (2026-10-11): 开启智能变频会自动关掉"物理按键控制/档位自动切换"并置灰
             self.ctx['main'].set_exclusive_mode('curve')
@@ -716,16 +735,23 @@ class StatusPage(QWidget):
         if changed and identity['model'] != 'BRB03': self.refresh_mode_labels()
         if identity['model'] == 'BRB03':
             conn = self.ctx['main'].is_connected
+            cooling = info.get('cooling') or {}
+            is_curve = (cooling.get('mode') == 'curve')
             self.btn_disconnect.setText('断开' if conn else '连接')
             self.lbl_conn.set_state(conn, self.dark)
-            self.tgl_smart.setEnabled(False)
+            self.tgl_smart.blockSignals(True)
+            self.tgl_smart.setChecked(is_curve)
+            self.tgl_smart.blockSignals(False)
+            self.tgl_smart.setEnabled(bool(conn))
+            self.tgl_smart.setToolTip('开启按智享温控曲线运行；关闭切回固定转速档位' if conn else '请先连接黑鲨风神')
+            if hasattr(self.ctx['main'], 'titlebar'):
+                self.ctx['main'].titlebar.on_mode(is_curve)
             from brb02.device_models import gear_state
-            current=gear_state((info.get('cooling') or {}).get('level'))
+            current=gear_state(cooling.get('level'))
             from brb02.brb03_cooling import mode_text
-            self.lbl_mode.setText(mode_text(info.get('cooling'))+' · 机身按键换档自动同步')
-            self.stat_lbls['控制模式'].setText('设备曲线' if (info.get('cooling') or {}).get('mode')=='curve' else '手动设置')
+            self.lbl_mode.setText(mode_text(cooling)+' · 机身按键换档自动同步')
+            self.stat_lbls['控制模式'].setText('设备曲线' if is_curve else '手动设置')
             self.stat_lbls['工作模式'].setText(current['name'])
-            cooling = info.get('cooling') or {}
             self.stat_lbls['目标转速'].setText(f'{cooling["rpm"]} RPM' if cooling.get('rpm') else '--')
             return
         conn = self.ctx['main'].is_connected
@@ -1474,6 +1500,17 @@ class CurvePage(QWidget):
                 why or '智能变频运行中 — 手动挡位暂不可调 (关闭「智能变频」后可调)')
 
     def _smart_toggled(self, on):
+        if getattr(self.ctx['worker'].device, 'model_id', '') == 'BRB03':
+            control_page = self.ctx['main'].pages.get('control')
+            panel = getattr(control_page, 'brb03_panel', None)
+            controls = getattr(panel, 'controls', None)
+            ok = bool(controls is not None and controls.quick_set_smart(bool(on)))
+            if not ok:
+                cooling = getattr(self.ctx['worker'].device, 'last_cooling', None) or {}
+                self.tgl_smart.blockSignals(True)
+                self.tgl_smart.setChecked(cooling.get('mode') == 'curve')
+                self.tgl_smart.blockSignals(False)
+            return
         if on:
             # 互斥 (2026-10-11): 开启智能变频会自动关掉"物理按键控制/档位自动切换"并置灰
             self.ctx['main'].set_exclusive_mode('curve')

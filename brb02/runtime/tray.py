@@ -19,6 +19,7 @@ import win32con
 import win32gui
 
 from .dgpu_guard import GPU_STATE_NOT_POLLED
+from brb02.brb03_profiles import DEFAULT_BRB03_FIXED_PRESETS
 
 
 def _default_icon_path() -> Path | None:
@@ -72,6 +73,7 @@ class NativeTray:
     DEV_PREVIEW = 1012
     INFO_BASE = 1100
     CURVE_PROFILE_BASE = 2000
+    BRB03_GEAR_BASE = 2200
 
     # Keep legacy constant aliases for backward compatibility with callers/tests.
     TOGGLE_CURVE = MODE_CURVE
@@ -83,6 +85,7 @@ class NativeTray:
         on_toggle_curve=None,
         on_toggle_mode=None,
         on_select_curve_profile=None,
+        on_select_brb03_gear=None,
         on_restart_admin=None,
         on_dev_preview=None,
         on_toggle_overlay=None,
@@ -116,6 +119,7 @@ class NativeTray:
         if on_open_capture is not None:
             self.actions[self.OPEN_CAPTURE] = on_open_capture
         self._on_select_curve_profile = on_select_curve_profile
+        self._on_select_brb03_gear = on_select_brb03_gear
         self._overlay_enabled_fn = overlay_enabled_fn
         self._menu_state_fn = menu_state_fn
         self._on_power_suspend = on_power_suspend
@@ -237,8 +241,11 @@ class NativeTray:
             'follow' if button_follow_enabled else None
         )
         is_brb03 = (model == 'BRB03')
-        profiles = ['默认'] + sorted(str(k) for k in (st.get('curve_profiles') or ()) if str(k) != '默认')
-        curve_active = str(st.get('curve_active') or '默认')
+        profile_src = st.get('brb03_curve_profiles') if is_brb03 else st.get('curve_profiles')
+        profiles = ['默认'] + sorted(str(k) for k in (profile_src or ()) if str(k) != '默认')
+        curve_active = str(
+            (st.get('brb03_curve_active') if is_brb03 else st.get('curve_active')) or '默认'
+        )
         if curve_active not in profiles:
             curve_active = '默认'
 
@@ -260,42 +267,79 @@ class NativeTray:
             {'kind': 'info', 'id': self.INFO_BASE + 5,
              'label': f'风扇转速: {rpm} RPM' if rpm else '风扇转速: 无数据'},
             {'kind': 'separator'},
-            {
+        ]
+        if is_brb03:
+            brb03_level = st.get('brb03_level')
+            brb03_mode = str(st.get('brb03_mode') or '')
+            presets = dict(DEFAULT_BRB03_FIXED_PRESETS)
+            raw_presets = st.get('brb03_fixed_presets') or {}
+            if isinstance(raw_presets, dict):
+                for gk in ('1', '2', '3'):
+                    if gk in raw_presets:
+                        presets[gk] = int(raw_presets[gk])
+                    elif int(gk) in raw_presets:
+                        presets[gk] = int(raw_presets[int(gk)])
+            gear_labels = (
+                (1, f'低噪 ({presets["1"]} RPM)'),
+                (2, f'平衡 ({presets["2"]} RPM)'),
+                (3, f'强效 ({presets["3"]} RPM)'),
+                (4, '智享 (温控曲线)'),
+            )
+            items.append({
                 'kind': 'submenu',
-                'label': '温控曲线',
+                'label': '风扇档位',
                 'items': [
                     {
-                        'kind': 'profile',
-                        'id': self.CURVE_PROFILE_BASE + idx,
-                        'name': name,
-                        'label': name,
-                        'checked': (name == curve_active),
-                        'enabled': True,
+                        'kind': 'brb03_gear',
+                        'id': self.BRB03_GEAR_BASE + (gear - 1),
+                        'gear': gear,
+                        'label': label,
+                        'checked': (brb03_level == gear),
+                        'enabled': connected,
                     }
-                    for idx, name in enumerate(profiles)
+                    for gear, label in gear_labels
                 ],
-            },
-            {
-                'kind': 'item',
-                'id': self.MODE_CURVE,
-                'label': '智能变频',
-                'checked': curve_enabled,
-                'enabled': (not is_brb03) and (active_mode in (None, 'curve')),
-            },
-            {
-                'kind': 'item',
-                'id': self.MODE_TEC,
-                'label': '档位自动切换',
-                'checked': tec_auto_enabled,
-                'enabled': (not is_brb03) and (active_mode in (None, 'tec')),
-            },
-            {
-                'kind': 'item',
-                'id': self.MODE_FOLLOW,
-                'label': '物理按键控制',
-                'checked': button_follow_enabled,
-                'enabled': (not is_brb03) and (active_mode in (None, 'follow')),
-            },
+            })
+        items.append({
+            'kind': 'submenu',
+            'label': '温控曲线',
+            'items': [
+                {
+                    'kind': 'profile',
+                    'id': self.CURVE_PROFILE_BASE + idx,
+                    'name': name,
+                    'label': name,
+                    'checked': (name == curve_active),
+                    'enabled': True,
+                }
+                for idx, name in enumerate(profiles)
+            ],
+        })
+        items.append({
+            'kind': 'item',
+            'id': self.MODE_CURVE,
+            'label': '智能变频',
+            'checked': (st.get('brb03_mode') == 'curve') if is_brb03 else curve_enabled,
+            'enabled': connected if is_brb03 else (active_mode in (None, 'curve')),
+        })
+        if not is_brb03:
+            items.extend([
+                {
+                    'kind': 'item',
+                    'id': self.MODE_TEC,
+                    'label': '档位自动切换',
+                    'checked': tec_auto_enabled,
+                    'enabled': active_mode in (None, 'tec'),
+                },
+                {
+                    'kind': 'item',
+                    'id': self.MODE_FOLLOW,
+                    'label': '物理按键控制',
+                    'checked': button_follow_enabled,
+                    'enabled': active_mode in (None, 'follow'),
+                },
+            ])
+        items.extend([
             {'kind': 'separator'},
             {
                 'kind': 'item',
@@ -320,7 +364,7 @@ class NativeTray:
                 'enabled': self.TOGGLE_PAGE_PREVIEW in self.actions,
             },
             {'kind': 'separator'},
-        ]
+        ])
         if self.TOGGLE_OVERLAY in self.actions:
             admin_index = next(index for index, item in enumerate(items)
                                if item.get('id') == self.RESTART_ADMIN)
@@ -406,6 +450,7 @@ class NativeTray:
         menu = win32gui.CreatePopupMenu()
         submenus = []
         profile_map: dict[int, str] = {}
+        gear_map: dict[int, int] = {}
         try:
             for entry in self.build_menu_model():
                 kind = entry['kind']
@@ -421,7 +466,10 @@ class NativeTray:
                         flags |= win32con.MF_CHECKED if child.get('checked') else win32con.MF_UNCHECKED
                         if not child.get('enabled', True):
                             flags |= win32con.MF_GRAYED
-                        profile_map[child['id']] = child['name']
+                        if child.get('kind') == 'brb03_gear':
+                            gear_map[child['id']] = int(child['gear'])
+                        else:
+                            profile_map[child['id']] = child['name']
                         win32gui.AppendMenu(sub, flags, child['id'], child['label'])
                     win32gui.AppendMenu(menu, win32con.MF_POPUP, sub, entry['label'])
                 elif kind == 'item':
@@ -439,7 +487,10 @@ class NativeTray:
                 win32con.TPM_RIGHTBUTTON | win32con.TPM_RETURNCMD,
                 x, y, 0, self.hwnd, None,
             )
-            if action in profile_map:
+            if action in gear_map:
+                if callable(self._on_select_brb03_gear):
+                    self._run_action(self._on_select_brb03_gear, gear_map[action])
+            elif action in profile_map:
                 if callable(self._on_select_curve_profile):
                     self._run_action(self._on_select_curve_profile, profile_map[action])
             elif action in self.actions:

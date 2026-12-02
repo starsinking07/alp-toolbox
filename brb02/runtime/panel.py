@@ -561,6 +561,19 @@ class PanelWorkerProxy(PreviewWorker):
             return data if ok and isinstance(data, dict) else None
         return None
 
+    def select_brb03_gear(self, gear: int) -> bool:
+        return bool(self._send('select_brb03_gear', gear=int(gear)))
+
+    def toggle_brb03_smart(self, on: bool | None = None) -> bool:
+        if on is None:
+            return bool(self._send('toggle_brb03_smart'))
+        return bool(self._send('toggle_brb03_smart', on=bool(on)))
+
+    def sync_config_patch(self, patch_data: dict) -> bool:
+        if not isinstance(patch_data, dict):
+            return False
+        return bool(self._send('sync_config', patch=patch_data))
+
 
 class PanelWindow(MainWindow):
     """MainWindow hosted inside the on-demand Alp Control Panel process."""

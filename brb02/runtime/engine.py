@@ -24,6 +24,10 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 from brb02.config import Config, DEFAULT_PRESETS
 from brb02.brb03_light_stream import Brb03LightStreamController
+from brb02.brb03_profiles import (
+    record_brb03_fixed_preset, resolve_brb03_curve_profile, resolve_brb03_fixed_rpm,
+)
+from brb02.brb03_scene import Brb03SceneController
 from brb02.device_models import is_manual_disconnect_cancel_error, model_info
 from brb02.diagnostics import IS_PREVIEW_BUILD
 from brb02.hotkeys import (
@@ -189,6 +193,8 @@ class AlpEngine(QObject):
         self._tray_close_hint_shown = False
         self._last_log_version = -1
         self._last_device_rgb_on: bool | None = None
+        self._last_brb03_rgb_effect: dict | None = None
+        self._last_brb03_scene_ts = 0.0
         self._power_suspended = False
         self._power_restore_rgb = False
         self._power_resume_attempts = 0
@@ -205,6 +211,15 @@ class AlpEngine(QObject):
             simulated=self.simulated,
             collecting=bool(getattr(worker.config, 'protocol_collection_only', False)),
             async_send=True,
+            log=LOGBUF.write,
+        )
+        self._brb03_scene = Brb03SceneController(
+            lambda: self.worker.config,
+            lambda: {
+                'cooling': getattr(self.worker.device, 'last_cooling', None),
+                'rgb_effect': self._last_brb03_rgb_effect,
+            },
+            self._dispatch_brb03_scene_control,
             log=LOGBUF.write,
         )
 
@@ -261,6 +276,7 @@ class AlpEngine(QObject):
             on_toggle_curve=self.toggle_curve,
             on_toggle_mode=self.toggle_exclusive_mode,
             on_select_curve_profile=self.select_curve_profile,
+            on_select_brb03_gear=self.select_brb03_gear,
             on_toggle_overlay=self.toggle_overlay if self.overlay_installed else None,
             overlay_enabled_fn=lambda: self.worker.config.overlay_enabled,
             on_open_capture=self.open_capture,
@@ -299,6 +315,7 @@ class AlpEngine(QObject):
         cfg = self.worker.config
         identity = model_info(dev) if dev is not None else {'model': '', 'device_name': '黑鲨风神Pro'}
         rpm = int((getattr(self.worker, '_last_status', None) or {}).get('rpm') or 0)
+        cooling = getattr(dev, 'last_cooling', None) or {}
         return {
             'device_name': identity.get('device_name', '黑鲨风神Pro'),
             'model': identity.get('model', ''),
@@ -311,6 +328,11 @@ class AlpEngine(QObject):
             'gpu_source': getattr(temps, 'gpu_temp_source', None) if temps is not None else None,
             'curve_profiles': list((getattr(cfg, 'curve_profiles', None) or {}).keys()),
             'curve_active': getattr(cfg, 'curve_active', '默认'),
+            'brb03_curve_profiles': list((getattr(cfg, 'brb03_curve_profiles', None) or {}).keys()),
+            'brb03_curve_active': getattr(cfg, 'brb03_curve_active', '默认'),
+            'brb03_level': cooling.get('level'),
+            'brb03_mode': cooling.get('mode', ''),
+            'brb03_fixed_presets': dict(getattr(cfg, 'brb03_fixed_presets', None) or {}),
             'curve_enabled': bool(getattr(cfg, 'curve_enabled', False)),
             'tec_auto_enabled': bool(getattr(cfg, 'tec_auto_enabled', False)),
             'button_follow_enabled': bool(getattr(cfg, 'button_follow_enabled', False)),
@@ -540,6 +562,24 @@ class AlpEngine(QObject):
     def _on_brb03_result(self, result):
         if result.get('action') == 'refresh':
             self._brb03_refreshed_clients.update(self.clients)
+        snap = result.get('snapshot') if isinstance(result, dict) else None
+        if isinstance(snap, dict) and 'rgb_effect' in snap:
+            self._last_brb03_rgb_effect = dict(snap['rgb_effect'])
+        if isinstance(result, dict) and result.get('ok') and isinstance(snap, dict):
+            cfg = self.worker.config
+            cooling = snap.get('fixed_preset') or snap.get('cooling')
+            if isinstance(cooling, dict) and cooling.get('mode') == 'fixed':
+                lvl, rpm = cooling.get('level'), cooling.get('rpm')
+                if isinstance(lvl, int) and 1 <= lvl <= 3 and isinstance(rpm, int) and rpm > 0:
+                    record_brb03_fixed_preset(cfg, lvl, rpm, save=True)
+            curve_data = snap.get('curve_preset') or (
+                snap.get('cooling') if isinstance(snap.get('cooling'), dict) and snap['cooling'].get('mode') == 'curve' else None
+            )
+            if isinstance(curve_data, dict) and curve_data.get('mode') == 'curve' and curve_data.get('curve'):
+                if getattr(cfg, 'brb03_curve_active', '默认') == '默认':
+                    cfg.brb03_default_curve = [list(pt) for pt in curve_data['curve']]
+                    cfg.brb03_default_curve_source = 1 if curve_data.get('index') == 1 else 0
+                    cfg.save()
         stream = getattr(self, '_brb03_light_stream', None)
         if (
             stream is not None
@@ -547,11 +587,39 @@ class AlpEngine(QObject):
             and result.get('ok')
             and result.get('action') in ('refresh', 'rgb_switch', 'rgb_effect')
         ):
-            snap = result.get('snapshot')
             if isinstance(snap, dict):
                 stream.update_from_snapshot(snap)
         self._broadcast({'type': 'brb03_result', 'result': result})
         self.publish()
+
+    def _dispatch_brb03_scene_control(self, action: str, values: dict) -> bool:
+        worker = getattr(self, 'worker', None)
+        dev = getattr(worker, 'device', None) if worker is not None else None
+        if worker is None or dev is None or getattr(dev, 'model_id', '') != 'BRB03' or not getattr(dev, 'connected', False):
+            return False
+        if getattr(dev, 'allow_controls', False) is not True:
+            worker.set_brb03_controls(True)
+        return bool(worker.request_brb03_control(action, values))
+
+    def _tick_brb03_scene(self):
+        scene = getattr(self, '_brb03_scene', None)
+        if scene is None:
+            return
+        now = time.monotonic()
+        if now - self._last_brb03_scene_ts < 1.0:
+            return
+        self._last_brb03_scene_ts = now
+        worker = self.worker
+        dev = getattr(worker, 'device', None)
+        model_id = str(getattr(dev, 'model_id', '') or '') if dev is not None else ''
+        connected = bool(getattr(dev, 'connected', False)) if dev is not None else False
+        busy = bool(getattr(worker, '_brb03_queue', None) is not None and worker._brb03_queue.qsize() > 0)
+        capturing = getattr(worker, '_protocol_capture', None) is not None
+        paused = bool(getattr(worker, '_paused', False))
+        scene.tick(
+            connected, model_id,
+            busy=busy, paused=paused, capturing=capturing, simulated=self.simulated,
+        )
 
     def _prime_brb03_panel(self):
         # The worker may have delivered the first readback before the panel existed.
@@ -648,7 +716,20 @@ class AlpEngine(QObject):
 
     def _cycle_fixed_gear(self):
         cfg = self.worker.config
-        if (getattr(self.worker.device, 'model_id', '') != 'BRB02'
+        model_id = getattr(self.worker.device, 'model_id', '')
+        if model_id == 'BRB03':
+            if getattr(self.worker, '_paused', False) or not getattr(self.worker.device, 'connected', False):
+                return
+            cooling = getattr(self.worker.device, 'last_cooling', None) or {}
+            cur_level = cooling.get('level') if isinstance(cooling.get('level'), int) else int(getattr(cfg, 'brb03_last_fixed_gear', 2))
+            next_gear = (cur_level % 4) + 1
+            if self.select_brb03_gear(next_gear):
+                from brb02.device_models import GEAR_NAMES
+                label = GEAR_NAMES[next_gear - 1]
+                detail = '温控曲线' if next_gear == 4 else f'{resolve_brb03_fixed_rpm(cfg, next_gear)} RPM'
+                self._tray_show_message('挡位切换', f'{label} · {detail}')
+            return
+        if (model_id != 'BRB02'
                 or cfg.button_follow_enabled or cfg.tec_auto_enabled
                 or getattr(self.worker, '_paused', False)
                 or getattr(self.worker, '_uploading', False)):
@@ -682,9 +763,51 @@ class AlpEngine(QObject):
         else:
             QProcess.startDetached(sys.executable, ['-B', str(Path(__file__).resolve().parents[2] / 'main.py'), '--developer-preview'])
 
+    def select_brb03_gear(self, gear: int) -> bool:
+        dev = getattr(self.worker, 'device', None)
+        if dev is None or getattr(dev, 'model_id', '') != 'BRB03' or not getattr(dev, 'connected', False):
+            return False
+        try:
+            g = int(gear)
+        except (TypeError, ValueError):
+            return False
+        if g not in (1, 2, 3, 4):
+            return False
+        cfg = self.worker.config
+        if getattr(dev, 'allow_controls', False) is not True:
+            self.worker.set_brb03_controls(True)
+        if g == 4:
+            points, source = resolve_brb03_curve_profile(cfg)
+            ok = bool(self.worker.request_brb03_control('curve', {'points': points, 'temperature_source': source}))
+        else:
+            cfg.brb03_last_fixed_gear = g
+            cfg.save()
+            self.config_revision += 1
+            self._send_config()
+            rpm = resolve_brb03_fixed_rpm(cfg, g, getattr(dev, 'last_cooling', None))
+            ok = bool(self.worker.request_brb03_control('fixed', {'gear': g, 'rpm': rpm}))
+        if ok:
+            self.publish()
+            self._update_tooltip()
+        return ok
+
+    def toggle_brb03_smart(self, on: bool | None = None) -> bool:
+        dev = getattr(self.worker, 'device', None)
+        if dev is None or getattr(dev, 'model_id', '') != 'BRB03' or not getattr(dev, 'connected', False):
+            return False
+        cooling = getattr(dev, 'last_cooling', None) or {}
+        is_curve = (cooling.get('mode') == 'curve')
+        target_on = (not is_curve) if on is None else bool(on)
+        target_gear = 4 if target_on else int(getattr(self.worker.config, 'brb03_last_fixed_gear', 2) or 2)
+        if target_gear not in (1, 2, 3, 4):
+            target_gear = 2
+        return self.select_brb03_gear(target_gear)
+
     def set_exclusive_mode(self, mode: str):
         """Three mutually exclusive control modes (matches v6 MainWindow.set_exclusive_mode)."""
         if getattr(self.worker.device, 'model_id', '') == 'BRB03':
+            if mode in ('curve', 'manual'):
+                self.toggle_brb03_smart(mode == 'curve')
             return
         cfg = self.worker.config
         if mode == 'follow':
@@ -713,6 +836,10 @@ class AlpEngine(QObject):
         self._update_tooltip()
 
     def toggle_exclusive_mode(self, mode: str):
+        if getattr(self.worker.device, 'model_id', '') == 'BRB03':
+            if mode == 'curve':
+                self.toggle_brb03_smart()
+            return
         cfg = self.worker.config
         current = (
             'curve' if cfg.curve_enabled else
@@ -726,6 +853,18 @@ class AlpEngine(QObject):
         if not name:
             return
         cfg = self.worker.config
+        if getattr(self.worker.device, 'model_id', '') == 'BRB03':
+            if name != '默认' and name not in (cfg.brb03_curve_profiles or {}):
+                return
+            cfg.brb03_curve_active = name
+            cfg.save()
+            self.config_revision += 1
+            self._send_config()
+            if getattr(self.worker.device, 'connected', False):
+                self.select_brb03_gear(4)
+            else:
+                self.publish()
+            return
         if name != '默认' and name not in (cfg.curve_profiles or {}):
             return
         cfg.curve_active = name
@@ -900,13 +1039,18 @@ class AlpEngine(QObject):
         gpu = getattr(self.worker.temps, 'gpu', 0) or 0
         cpu_text = f'{cpu:.0f}°C' if cpu else '—'
         gpu_text = f'{gpu:.0f}°C' if gpu else '—'
-        follow = getattr(dev, 'model_id', '') == 'BRB02' and self.worker.config.button_follow_enabled
-        mode = (
-            '物理按键跟随' if follow else
-            '智能变频' if self.worker.config.curve_enabled else
-            '档位自动切换' if self.worker.config.tec_auto_enabled else
-            '手动模式'
-        )
+        model_id = getattr(dev, 'model_id', '')
+        follow = model_id == 'BRB02' and self.worker.config.button_follow_enabled
+        if model_id == 'BRB03':
+            from brb02.brb03_cooling import mode_text
+            mode = mode_text(getattr(dev, 'last_cooling', None))
+        else:
+            mode = (
+                '物理按键跟随' if follow else
+                '智能变频' if self.worker.config.curve_enabled else
+                '档位自动切换' if self.worker.config.tec_auto_enabled else
+                '手动模式'
+            )
         self.tray.set_tooltip(
             f'Alp 工具箱 {mode}\n'
             f'风扇 {rpm} RPM\n'
@@ -1391,6 +1535,13 @@ class AlpEngine(QObject):
             if cmd == 'select_curve_profile':
                 self.select_curve_profile(str(msg.get('name', '默认')))
                 return True, ''
+            if cmd == 'select_brb03_gear':
+                ok = self.select_brb03_gear(int(msg.get('gear', 2)))
+                return ok, '' if ok else 'brb03 gear unavailable'
+            if cmd == 'toggle_brb03_smart':
+                val = msg['on'] if 'on' in msg else None
+                ok = self.toggle_brb03_smart(val)
+                return ok, '' if ok else 'brb03 smart unavailable'
             if cmd == 'set_gpu_read_mode':
                 self.set_gpu_read_mode(str(msg.get('mode', 'auto')))
                 return True, ''
@@ -1528,6 +1679,7 @@ class AlpEngine(QObject):
 
     def publish(self):
         self._prime_brb03_panel()
+        self._tick_brb03_scene()
         self._broadcast(self.build_snapshot())
         if self.clients:
             self._send_logs()
