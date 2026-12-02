@@ -1,6 +1,7 @@
 """Manual BRB03 controls using captured layouts and independent readback."""
 from . import brb03_protocol as wire, diagnostics
 from .brb03_cooling import CURVE_TEMPERATURE_SOURCES
+from .lighting_specs import strip_spec
 
 READ_ACTIONS=frozenset(('refresh','curve_preset','fixed_preset','read_logo','read_gear_light','read_rgb_preset','read_power_good','read_extended_status'))
 ACTIONS=frozenset(('curve_preset','fixed_preset','read_logo','read_gear_light','read_rgb_preset','read_power_good','read_extended_status','logo_profile','refresh','curve','fixed','switches','scene_lock','fan_switch','temperature_source','rgb_switch','rgb_effect','decorative','gear_light'))
@@ -128,8 +129,12 @@ def execute(device,action,values):
     elif action=='rgb_effect':
         preset=wire.integer(values['preset'],1,8,'preset');p=bytearray(query(0x14,preset))
         if len(p)!=8 or p[0]!=preset:raise ValueError('RGB预设返回不匹配，未下发')
+        spec=strip_spec(preset)
         p[3]=wire.integer(values['brightness'],0,100,'brightness')
-        if 'color_mode' in values and values['color_mode'] is not None:
+        if spec['force_single_color']:
+            # 固件实锤：常亮(preset=4) 下 color_flag=0x0A 会锁定固定绿光且亮度死锁 80%，必须强制 0x01。
+            p[4] = 1
+        elif 'color_mode' in values and values['color_mode'] is not None:
             cm = int(values['color_mode'])
             if cm not in (1, 0x0A):
                 raise ValueError('RGB颜色模式仅支持单色(0x01)或彩色(0x0A)')
@@ -137,7 +142,7 @@ def execute(device,action,values):
         elif p[4] not in (1, 0x0A):
             p[4] = 1
         if 'speed' in values and values['speed'] is not None:
-            p[1:3] = wire.integer(int(values['speed']), 300, 10000, 'speed').to_bytes(2, 'little')
+            p[1:3] = wire.integer(int(values['speed']), 250, 15000, 'speed').to_bytes(2, 'little')
         p[5:8]=wire._rgb(values['rgb'])
         packet=wire.build(0x12,p);verify=(0x13,());name='rgb_effect'
     elif action=='logo_profile':
@@ -145,7 +150,12 @@ def execute(device,action,values):
         if group not in (0,1,2):raise ValueError('未知LOGO配置类别')
         wire.integer(slot,0,wire.DECORATIVE_GROUP_SIZES[group]-1,'slot');p=bytearray(query(0x18,current[0],group|(slot<<2)))
         if len(p)!=9 or p[0]!=current[0] or p[1]&0x1f!=group|(slot<<2):raise ValueError('LOGO配置不匹配，未下发')
-        p[2]=wire.integer(values['mode'],0,4,'mode');p[5]=wire.integer(values['brightness'],0,100,'brightness');p[6:9]=wire._rgb(values['rgb'])
+        mode = wire.integer(values['mode'], 0, 4, 'mode')
+        p[2] = mode
+        if 'speed' in values and values['speed'] is not None:
+            min_speed = 1 if mode == 4 else 0
+            p[3:5] = wire.integer(int(values['speed']), min_speed, 65535, 'speed').to_bytes(2, 'little')
+        p[5]=wire.integer(values['brightness'],0,100,'brightness');p[6:9]=wire._rgb(values['rgb'])
         packet=wire.build(0x17,p);verify=(0x18,(p[0],p[1]&0x1f));name='decorative'
     elif action=='decorative':
         p=bytearray(query(0x29))

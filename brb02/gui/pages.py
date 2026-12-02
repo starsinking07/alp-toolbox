@@ -32,6 +32,7 @@ from brb02 import protocol
 from brb02.curve_share import avoid_resonance_band, decode_curve_code, encode_curve_code
 from brb02.diagnostics import APP_VERSION, BUILD_LABEL
 from brb02.device_models import model_info
+from brb02.lighting_specs import period_to_slider, slider_to_period, strip_spec
 from brb02.github_mirror import MIRROR_OPTIONS, resolve_mirror_prefix, rewrite_github_url, validate_mirror_prefix
 from brb02 import overlay_extension
 from brb02.overlay_extension import INSTALLER_NAME, overlay_extension_info
@@ -2380,7 +2381,8 @@ class ControlPage(QWidget):
             {'high': 0, 'medium': 1, 'low': 2}.get(
                 getattr(self.ctx.get('cfg'), 'audio_sens', 'medium'), 1))
         self.cmb_audio_sens.currentIndexChanged.connect(self._audio_sens_changed)
-        cv4.addWidget(_setting_row('音频灵敏度', '音频同步模式的分档阈值; 觉得"总是满档"就往下调', '🔉', self.cmb_audio_sens))
+        self.light_audio_sens_row = _setting_row('音频灵敏度', '音频同步模式的分档阈值; 觉得"总是满档"就往下调', '🔉', self.cmb_audio_sens)
+        cv4.addWidget(self.light_audio_sens_row)
         # 转速校准 (2026-10-22): 设备实测比目标高 (低速 +300 / 高速 -100), 是压缩映射,
         # 所以"固定偏移"只适合临时试, 长期用"自动校准"(用 0x06 实测闭环)。
         self.cmb_trim = QComboBox()
@@ -2393,7 +2395,8 @@ class ControlPage(QWidget):
         self.cmb_light_cm = QComboBox()
         self.cmb_light_cm.addItems(['单色', '彩色'])
         self.cmb_light_cm.currentIndexChanged.connect(self._light_apply)
-        cv4.addWidget(_setting_row('颜色模式', '彩色=循环变色 (色调忽略), 单色=使用下方色调', '🎚️', self.cmb_light_cm))
+        self.light_cm_row = _setting_row('颜色模式', '彩色=循环变色 (色调忽略), 单色=使用下方色调', '🎚️', self.cmb_light_cm)
+        cv4.addWidget(self.light_cm_row)
 
         def _light_slider_row(title, hint, icon, rng, init, lbl):
             # 滑条行: 滑条撑满 + 右侧定宽标签。_setting_row 会把控件设成 Fixed,
@@ -2422,6 +2425,7 @@ class ControlPage(QWidget):
         self.lbl_swatch.setStyleSheet('border-radius: 4px;')
         hue_row, self.sld_hue = _light_slider_row(
             '色调', '松手生效; 挡位灯联动会临时覆盖颜色', '🎨', (0, 359), 255, self.lbl_swatch)
+        self.light_hue_row = hue_row
         cv4.addWidget(hue_row)
         self.lbl_bri = QLabel('80')
         self.lbl_bri.setObjectName('StatVal')
@@ -2430,6 +2434,7 @@ class ControlPage(QWidget):
         self.lbl_spd = QLabel('3.0s')
         self.lbl_spd.setObjectName('StatVal')
         spd_row, self.sld_spd = _light_slider_row('速度', '左慢右快', '⚡', (0, 100), 50, self.lbl_spd)
+        self.light_speed_row = spd_row
         cv4.addWidget(spd_row)
         self.cmb_color_opt = QComboBox()
         for txt, val in [('配色 0 · 彩虹', 0), ('配色 1 · 蓝紫追逐', 1), ('配色 2 · 黄绿', 2),
@@ -2437,7 +2442,8 @@ class ControlPage(QWidget):
             self.cmb_color_opt.addItem(txt, val)
         self.cmb_color_opt.setToolTip('在彩色流动模式下选择配色')
         self.cmb_color_opt.currentIndexChanged.connect(self._light_apply)
-        cv4.addWidget(_setting_row('配色选项', '彩色流动模式可用', '🌈', self.cmb_color_opt))
+        self.light_color_opt_row = _setting_row('配色选项', '彩色流动模式可用', '🌈', self.cmb_color_opt)
+        cv4.addWidget(self.light_color_opt_row)
         self.btn_light_apply = QPushButton('应用到设备')
         self.btn_light_apply.setObjectName('Primary')
         self.btn_light_apply.clicked.connect(self._light_apply)
@@ -3115,7 +3121,8 @@ class ControlPage(QWidget):
     # ---- 灯效面板 ----
     def _light_ui_values(self, *, preview=False):
         mode = self._light_modes[max(0, self.cmb_light_mode.currentIndex())][1]
-        color_mode = (protocol.RGB_COLOR_SINGLE if self.cmb_light_cm.currentIndex() == 0
+        spec = strip_spec(mode)
+        color_mode = (protocol.RGB_COLOR_SINGLE if (spec['force_single_color'] or self.cmb_light_cm.currentIndex() == 0)
                       else protocol.RGB_COLOR_MULTI)
 
         def slider_value(slider):
@@ -3123,7 +3130,7 @@ class ControlPage(QWidget):
 
         hue = slider_value(self.sld_hue)
         rgb = tuple(int(value * 255) for value in colorsys.hsv_to_rgb(hue / 360.0, 1, 1))
-        speed = 5000 - slider_value(self.sld_spd) * 40
+        speed = slider_to_period(slider_value(self.sld_spd), spec['period_range'], default=3000)
         palette = self.cmb_color_opt.currentData() if mode == protocol.RGB_MODE_FLOW else None
         return mode, speed, slider_value(self.sld_bri), color_mode, rgb, palette
 
@@ -3137,12 +3144,26 @@ class ControlPage(QWidget):
         connected = getattr(self.ctx.get('main'), 'is_connected', False)
         ready = bool(connected and model_info(self.ctx['worker'].device)['model'] == 'BRB02')
         mode = self._light_modes[max(0, self.cmb_light_mode.currentIndex())][1]
-        for control in (self.tgl_light_on, self.cmb_light_mode, self.cmb_light_cm,
-                        self.sld_bri, self.sld_spd, self.btn_light_apply):
+        spec = strip_spec(mode)
+        for control in (self.tgl_light_on, self.cmb_light_mode, self.sld_bri, self.btn_light_apply):
             control.setEnabled(ready)
+        self.cmb_light_cm.setEnabled(ready and spec['supports_color_mode'])
+        self.sld_spd.setEnabled(ready and spec['period_range'] is not None)
         self.cmb_color_opt.setEnabled(ready and mode == protocol.RGB_MODE_FLOW)
-        self.sld_hue.setEnabled(ready and self.cmb_light_cm.currentIndex() == 0)
+        self.sld_hue.setEnabled(
+            ready and spec['supports_rgb'] and (spec['force_single_color'] or self.cmb_light_cm.currentIndex() == 0)
+        )
         self.cmb_audio_sens.setEnabled(ready and mode == protocol.RGB_MODE_AUDIO)
+        if hasattr(self, 'light_color_opt_row'):
+            self.light_color_opt_row.setVisible(mode == protocol.RGB_MODE_FLOW)
+        if hasattr(self, 'light_audio_sens_row'):
+            self.light_audio_sens_row.setVisible(mode == protocol.RGB_MODE_AUDIO)
+        if hasattr(self, 'light_cm_row'):
+            self.light_cm_row.setVisible(spec['supports_color_mode'])
+        if hasattr(self, 'light_hue_row'):
+            self.light_hue_row.setVisible(spec['supports_rgb'])
+        if hasattr(self, 'light_speed_row'):
+            self.light_speed_row.setVisible(spec['period_range'] is not None)
         self.lbl_light_connection.setVisible(not ready)
         return ready
 
@@ -3225,7 +3246,7 @@ class ControlPage(QWidget):
             hue = int(colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[0] * 360) if max(r, g, b) else 0
             self.sld_hue.setValue(max(0, min(359, hue)))
             self.sld_bri.setValue(max(0, min(100, eff['brightness'])))
-            self.sld_spd.setValue(max(0, min(100, (5000 - eff['speed']) // 40)))
+            self.sld_spd.setValue(period_to_slider(eff['speed'], strip_spec(mode_raw)['period_range']))
         finally:
             for c in ctrls:
                 c.blockSignals(False)

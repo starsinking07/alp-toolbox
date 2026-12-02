@@ -20,6 +20,7 @@ from brb02.brb03_profiles import (
 from brb02.device_models import GEAR_NAMES, gear_state
 from brb02.brb03_protocol import DECORATIVE_MODES, MAX_RPM, MIN_RPM
 from brb02.brb03_cooling import CURVE_TEMPERATURE_SOURCES, estimate_rpm, recognized
+from brb02.lighting_specs import logo_spec, strip_spec
 from brb02.logbuf import LOGBUF
 from brb02.runtime.dgpu_guard import GPU_STATE_NOT_POLLED
 
@@ -152,17 +153,17 @@ class Brb03Controls(QWidget):
         dev_layout.addLayout(ctrl_top)
 
         self.smart = Toggle(False)
-        self.smart.setToolTip('设备端启停，由散热器固件执行；与电脑温度阈值启停不同')
+        self.smart.setToolTip('USB 停滞约 5 秒 / BLE 断链即自动停转熄灯；与通电自启任一开启时冷启动即进入工作态')
         self.power = Toggle(False)
-        self.power.setToolTip('散热器接入电源后自动开启；不是 Windows 启动工具箱')
+        self.power.setToolTip('接入电源后自动开启（与智能启停均关闭时冷启动才保持待机，非 Windows 开机自启）')
         self.fan_switch_toggle = Toggle(True)
         self.fan_switch_toggle.setAccessibleName('独立风扇开关')
         self.fan_switch_toggle.toggled = self._toggle_fan_switch
         self.scene_lock_toggle = Toggle(False)
         self.scene_lock_toggle.setAccessibleName('锁定机身短按')
         self.scene_lock_toggle.toggled = self._toggle_scene_lock
-        dev_layout.addWidget(_setting_row('设备智能启停', '由散热器固件自动控制启停（独立于电脑温控曲线）', '⚡', self.smart))
-        dev_layout.addWidget(_setting_row('设备通电自启', '散热器接入电源后自动开启（非 Windows 开机自启）', '🔌', self.power))
+        dev_layout.addWidget(_setting_row('设备智能启停', 'USB 停滞约 5 秒 / BLE 断链即自动停转熄灯（独立于温控；与通电自启任一开启时冷启动即工作）', '⚡', self.smart))
+        dev_layout.addWidget(_setting_row('设备通电自启', '接入电源后自动开机（与智能启停均关闭时冷启动才保持待机，非 Windows 开机自启）', '🔌', self.power))
         dev_layout.addWidget(_setting_row('独立风扇开关', '点击直接写入 0x20 启停风扇；标志灯为档位联动时固件可能会重新开启风扇', '🌀', self.fan_switch_toggle))
         dev_layout.addWidget(_setting_row('锁定机身短按', '点击写入 0x08 场景状态，启用后屏蔽部分机身短按切换防误触', '🔒', self.scene_lock_toggle))
 
@@ -214,6 +215,7 @@ class Brb03Controls(QWidget):
         self.brightness = {}
         self.colors = {}
         self.color_buttons = {}
+        self.color_rows = {}
         self.light_rows = {}
         light_meta = [
             ('rgb_effect', '机身 RGB 灯带', '设置灯效预设、音频律动灵敏度、亮度与色调'),
@@ -242,7 +244,8 @@ class Brb03Controls(QWidget):
                 sens_idx = self.audio_sens.findData(current_sens)
                 self.audio_sens.setCurrentIndex(sens_idx if sens_idx >= 0 else 1)
                 self.audio_sens.currentIndexChanged.connect(self._audio_sens_changed)
-                section.addWidget(_setting_row('律动灵敏度', '仅在「律动（0x15）」生效；觉得总是满档可往下调', '🔉', self.audio_sens))
+                self.rgb_audio_sens_row = _setting_row('律动灵敏度', '仅在「律动（0x15）」生效；觉得总是满档可往下调', '🔉', self.audio_sens)
+                section.addWidget(self.rgb_audio_sens_row)
 
                 self._observed_rgb_color_mode = None
                 self._rgb_color_mode_dirty = False
@@ -251,11 +254,13 @@ class Brb03Controls(QWidget):
                 self.rgb_color_mode.setAccessibleName('机身 RGB 颜色模式')
                 self.rgb_color_mode.addItem('单色', 1)
                 self.rgb_color_mode.addItem('彩色', 0x0A)
-                self.rgb_color_mode.setToolTip('对应固件色表标志：单色(0x01) 使用下方自选色调，彩色(0x0A) 使用内置渐变')
-                self.rgb_color_mode.currentIndexChanged.connect(
-                    lambda _idx: setattr(self, '_rgb_color_mode_dirty', True)
-                )
-                section.addWidget(_setting_row('颜色模式', '彩色(0x0A)=内置循环变色，单色(0x01)=使用下方自选色调', '🎚️', self.rgb_color_mode))
+                self.rgb_color_mode.setToolTip('对应固件色表标志：单色(0x01) 使用下方自选色调，彩色(0x0A) 使用内置渐变（常亮仅单色有效）')
+                self.rgb_color_mode.currentIndexChanged.connect(lambda _idx: (
+                    setattr(self, '_rgb_color_mode_dirty', True),
+                    self._sync_rgb_preset_controls(),
+                ))
+                self.rgb_color_mode_row = _setting_row('颜色模式', '彩色(0x0A)=内置循环变色，单色(0x01)=使用下方自选色调', '🎚️', self.rgb_color_mode)
+                section.addWidget(self.rgb_color_mode_row)
 
                 self._observed_rgb_speed = None
                 self._rgb_speed_dirty = False
@@ -264,22 +269,23 @@ class Brb03Controls(QWidget):
                 sph.setContentsMargins(0, 0, 0, 0)
                 sph.setSpacing(10)
                 self.rgb_speed = QSlider(Qt.Horizontal)
-                self.rgb_speed.setRange(300, 5000)
+                self.rgb_speed.setRange(250, 15000)
                 self.rgb_speed.setSingleStep(50)
                 self.rgb_speed.setValue(1000)
                 self.rgb_speed.setAccessibleName('机身 RGB 动画周期')
-                self.rgb_speed.setToolTip('固件动画周期（300–5000），数值越小动画越快；「响应」模式调小可缩短脉冲冷却时间')
+                self.rgb_speed.setToolTip('按当前预设生效的固件周期区间调节，数值越小动画越快')
                 self.rgb_speed.setMinimumWidth(140)
-                speed_lbl = QLabel('1000')
-                speed_lbl.setMinimumWidth(46)
-                speed_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                self.rgb_speed.valueChanged.connect(lambda v, lbl=speed_lbl: (
-                    lbl.setText(str(v)),
+                self.rgb_speed_label = QLabel('1000')
+                self.rgb_speed_label.setMinimumWidth(46)
+                self.rgb_speed_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.rgb_speed.valueChanged.connect(lambda v: (
+                    self.rgb_speed_label.setText(str(v)),
                     setattr(self, '_rgb_speed_dirty', True),
                 ))
                 sph.addWidget(self.rgb_speed, 1)
-                sph.addWidget(speed_lbl)
-                section.addWidget(_setting_row('动画周期', '数值越小越快；「响应(0x16)」模式调至 300 可显著提速', '⏱️', speed_wrap, expand_widget=True))
+                sph.addWidget(self.rgb_speed_label)
+                self.rgb_speed_row = _setting_row('动画周期', '数值越小越快；「响应(0x16)」调至 300 可显著提速', '⏱️', speed_wrap, expand_widget=True)
+                section.addWidget(self.rgb_speed_row)
             elif key == 'decorative':
                 self.logo_group = QComboBox()
                 self.logo_group.setMinimumWidth(160)
@@ -296,12 +302,36 @@ class Brb03Controls(QWidget):
                 for mode, name in enumerate(DECORATIVE_MODES):
                     self.logo_mode.addItem(name, mode)
                 self.logo_mode.setPlaceholderText('未知模式（请选择支持的模式）')
-                self.logo_mode.currentIndexChanged.connect(lambda _index: self.sync())
+                self.logo_mode.currentIndexChanged.connect(lambda _index: (self._sync_logo_mode_controls(), self.sync()))
                 self.logo_group.currentIndexChanged.connect(self.logo_group_changed)
                 self.logo_slot.currentIndexChanged.connect(self.read_logo)
                 section.addWidget(_setting_row('联动方式', '支持随系统温度区间、控制模式（固定/曲线）或风扇档位切换', '🎛', self.logo_group))
                 section.addWidget(_setting_row('分段 / 档位', '分别编辑各温度段、控制模式或档位下的标志灯效果', '🔖', self.logo_slot))
                 section.addWidget(_setting_row('显示模式', '设置标志灯呼吸、常亮或响应等显示效果', '✨', self.logo_mode))
+                self._observed_logo_speed = None
+                self._logo_speed_dirty = False
+                l_wrap = QWidget()
+                lh = QHBoxLayout(l_wrap)
+                lh.setContentsMargins(0, 0, 0, 0)
+                lh.setSpacing(10)
+                self.logo_speed = QSlider(Qt.Horizontal)
+                self.logo_speed.setRange(200, 15000)
+                self.logo_speed.setSingleStep(100)
+                self.logo_speed.setValue(3000)
+                self.logo_speed.setAccessibleName('标志灯动画周期')
+                self.logo_speed.setToolTip('标志灯原始周期参数（约 1 ms/刻），数值越小越快；彩色循环需大于 0')
+                self.logo_speed.setMinimumWidth(140)
+                self.logo_speed_label = QLabel('3000')
+                self.logo_speed_label.setMinimumWidth(46)
+                self.logo_speed_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.logo_speed.valueChanged.connect(lambda v: (
+                    self.logo_speed_label.setText(str(v)),
+                    setattr(self, '_logo_speed_dirty', True),
+                ))
+                lh.addWidget(self.logo_speed, 1)
+                lh.addWidget(self.logo_speed_label)
+                self.logo_speed_row = _setting_row('动画周期', '数值越小越快（常亮无需周期，彩色循环需为正周期）', '⏱️', l_wrap, expand_widget=True)
+                section.addWidget(self.logo_speed_row)
                 if not diagnostics.BRB03_LOGO_WRITES_ENABLED:
                     info = QLabel('此测试版标志灯只读，暂不应用灯效。')
                     info.setObjectName('CardHint')
@@ -371,7 +401,9 @@ class Brb03Controls(QWidget):
             self.color_buttons[key] = color
             self._apply_color_button(key)
             color.clicked.connect(lambda checked=False, k=key: self.choose_color(k))
-            section.addWidget(_setting_row('色调', '点击选择当前灯区自定义 RGB 颜色', '🎨', color))
+            color_row = _setting_row('色调', '点击选择当前灯区自定义 RGB 颜色', '🎨', color)
+            self.color_rows[key] = color_row
+            section.addWidget(color_row)
 
             act_row = QHBoxLayout()
             act_row.addStretch(1)
@@ -385,6 +417,8 @@ class Brb03Controls(QWidget):
         self.light_status.setObjectName('CardHint')
         self.light_status.setWordWrap(True)
         lights.addWidget(self.light_status)
+        self._sync_rgb_preset_controls()
+        self._sync_logo_mode_controls()
         box.addWidget(self.light_section)
 
         # ---- 风扇控制页（透明多卡片容器，1:1 对齐 BRB02 风扇曲线界面）----
@@ -813,15 +847,21 @@ class Brb03Controls(QWidget):
     def apply_light(self,key):
         data={'brightness':self.brightness[key].value(),'rgb':self.colors[key]}
         if key=='rgb_effect':
-            data['preset']=self.preset.currentData()
-            if hasattr(self, 'rgb_color_mode') and (
+            preset_id = self.preset.currentData()
+            data['preset'] = preset_id
+            spec = strip_spec(preset_id or 4)
+            if spec['force_single_color']:
+                if (getattr(self, '_observed_rgb_color_mode', None) in (1, 0x0A)
+                        or getattr(self, '_rgb_color_mode_dirty', False)):
+                    data['color_mode'] = 1
+            elif spec['supports_color_mode'] and hasattr(self, 'rgb_color_mode') and (
                 getattr(self, '_rgb_color_mode_dirty', False)
                 or getattr(self, '_observed_rgb_color_mode', None) in (1, 0x0A)
             ):
                 data['color_mode'] = self.rgb_color_mode.currentData()
-            if hasattr(self, 'rgb_speed') and (
+            if spec['period_range'] is not None and hasattr(self, 'rgb_speed') and (
                 getattr(self, '_rgb_speed_dirty', False)
-                or (isinstance(getattr(self, '_observed_rgb_speed', None), int) and 300 <= self._observed_rgb_speed <= 10000)
+                or (isinstance(getattr(self, '_observed_rgb_speed', None), int) and 250 <= self._observed_rgb_speed <= 15000)
             ):
                 data['speed'] = self.rgb_speed.value()
         if key=='gear_light':
@@ -834,8 +874,60 @@ class Brb03Controls(QWidget):
             ):
                 data['speed'] = self.gear_cycle_speed.value()
         if key=='decorative':
-            data.update(group=self.logo_group.currentData(),slot=self.logo_slot.currentIndex(),mode=self.logo_mode.currentData());key='logo_profile'
+            mode_val = self.logo_mode.currentData()
+            data.update(group=self.logo_group.currentData(),slot=self.logo_slot.currentIndex(),mode=mode_val)
+            lspec = logo_spec(0 if mode_val is None else mode_val)
+            if lspec['period_range'] is not None and hasattr(self, 'logo_speed') and (
+                getattr(self, '_logo_speed_dirty', False)
+                or (isinstance(getattr(self, '_observed_logo_speed', None), int) and self._observed_logo_speed > 0)
+                or (mode_val == 4 and self._observed_logo_speed == 0)
+            ):
+                data['speed'] = self.logo_speed.value()
+            key='logo_profile'
         self.submit(key,**data)
+
+    def _sync_rgb_preset_controls(self):
+        preset = self.preset.currentData() or 4
+        spec = strip_spec(preset)
+        if hasattr(self, 'rgb_audio_sens_row'):
+            self.rgb_audio_sens_row.setVisible(preset == 7)
+        if hasattr(self, 'rgb_color_mode_row'):
+            self.rgb_color_mode_row.setVisible(spec['supports_color_mode'])
+        color_row = getattr(self, 'color_rows', {}).get('rgb_effect')
+        if color_row is not None:
+            use_rgb = spec['supports_rgb'] and (spec['force_single_color'] or self.rgb_color_mode.currentData() == 1)
+            color_row.setVisible(use_rgb)
+        if hasattr(self, 'rgb_speed_row'):
+            rng = spec['period_range']
+            self.rgb_speed_row.setVisible(rng is not None)
+            if rng is not None:
+                lo, default, hi = rng
+                self.rgb_speed.blockSignals(True)
+                self.rgb_speed.setRange(lo, hi)
+                cur = self.rgb_speed.value()
+                if cur < lo or cur > hi:
+                    self.rgb_speed.setValue(default)
+                self.rgb_speed.blockSignals(False)
+                self.rgb_speed_label.setText(str(self.rgb_speed.value()))
+
+    def _sync_logo_mode_controls(self):
+        mode = self.logo_mode.currentData()
+        spec = logo_spec(0 if mode is None else mode)
+        color_row = getattr(self, 'color_rows', {}).get('decorative')
+        if color_row is not None:
+            color_row.setVisible(spec['supports_rgb'])
+        if hasattr(self, 'logo_speed_row'):
+            rng = spec['period_range']
+            self.logo_speed_row.setVisible(rng is not None)
+            if rng is not None:
+                lo, default, hi = rng
+                self.logo_speed.blockSignals(True)
+                self.logo_speed.setRange(lo, hi)
+                cur = self.logo_speed.value()
+                if cur < lo or cur > hi:
+                    self.logo_speed.setValue(default)
+                self.logo_speed.blockSignals(False)
+                self.logo_speed_label.setText(str(self.logo_speed.value()))
 
     def _enabled(self,on):
         self.worker.set_brb03_controls(on);self.sync()
@@ -1310,6 +1402,8 @@ class Brb03Controls(QWidget):
             self._update_telemetry(self.worker.device.last_cooling, status)
             if status.get('power_good') is False:
                 self.fan_status.setText('⚡ 设备报告供电不足（0x06 power_good=0）：强效/智享档将被固件自动降回低噪档，请换独立供电')
+            elif status.get('status_byte') == 0 and status.get('rpm') == 0:
+                self.fan_status.setText('设备处于运行状态机待机/停机态（0x06 status=0）；实时转速为 0 RPM')
 
     def _update_telemetry(self, cooling, status):
         cpu, gpu = self.worker.temps.snapshot()
@@ -1406,6 +1500,10 @@ class Brb03Controls(QWidget):
         for extra_w in (getattr(self, 'rgb_color_mode', None), getattr(self, 'rgb_speed', None)):
             if extra_w is not None:
                 extra_w.setEnabled(ready and self.loaded)
+        if hasattr(self, 'logo_speed'):
+            self.logo_speed.setEnabled(ready and self.loaded and diagnostics.BRB03_LOGO_WRITES_ENABLED)
+        self._sync_rgb_preset_controls()
+        self._sync_logo_mode_controls()
         if not diagnostics.BRB03_LOGO_WRITES_ENABLED:
             self.logo_mode.setEnabled(False)
             self.brightness['decorative'].setEnabled(False)
@@ -1518,13 +1616,23 @@ class Brb03Controls(QWidget):
                 self.brightness[key].setValue(data[key]['brightness']);self.colors[key]=tuple(data[key]['rgb'])
                 self._apply_color_button(key)
                 if key=='decorative':
-                    item=data[key];self.logo_group.blockSignals(True);self.logo_slot.blockSignals(True)
+                    item=data[key];self.logo_group.blockSignals(True);self.logo_slot.blockSignals(True);self.logo_mode.blockSignals(True)
                     group_val = item.get('group', 2)
                     grp_idx = self.logo_group.findData(group_val)
                     self.logo_group.setCurrentIndex(grp_idx if grp_idx >= 0 else 0);self.logo_slot.clear()
                     for name in self._logo_slot_names(group_val):self.logo_slot.addItem(name)
                     self.logo_slot.setCurrentIndex(item.get('slot',0));self.logo_mode.setCurrentIndex(self.logo_mode.findData(item.get('mode',0)))
-                    self.logo_group.blockSignals(False);self.logo_slot.blockSignals(False)
+                    self.logo_group.blockSignals(False);self.logo_slot.blockSignals(False);self.logo_mode.blockSignals(False)
+                    self._sync_logo_mode_controls()
+                    if hasattr(self, 'logo_speed') and isinstance(item.get('speed'), int):
+                        lsp = item['speed']
+                        self._observed_logo_speed = lsp
+                        clamped = max(self.logo_speed.minimum(), min(self.logo_speed.maximum(), lsp))
+                        self.logo_speed.blockSignals(True)
+                        self.logo_speed.setValue(clamped)
+                        self.logo_speed.blockSignals(False)
+                        self.logo_speed_label.setText(str(clamped))
+                        self._logo_speed_dirty = False
                 if key == 'rgb_effect':
                     index = self.preset.findData(data[key]['effect'])
                     if index >= 0:
@@ -1540,13 +1648,16 @@ class Brb03Controls(QWidget):
                             self.rgb_color_mode.setCurrentIndex(cm_idx)
                             self.rgb_color_mode.blockSignals(False)
                         self._rgb_color_mode_dirty = False
+                    self._sync_rgb_preset_controls()
                     if hasattr(self, 'rgb_speed') and isinstance(data[key].get('speed'), int):
                         sp_val = data[key]['speed']
                         self._observed_rgb_speed = sp_val
-                        if 300 <= sp_val <= self.rgb_speed.maximum():
+                        if 250 <= sp_val <= 15000:
+                            clamped = max(self.rgb_speed.minimum(), min(self.rgb_speed.maximum(), sp_val))
                             self.rgb_speed.blockSignals(True)
-                            self.rgb_speed.setValue(sp_val)
+                            self.rgb_speed.setValue(clamped)
                             self.rgb_speed.blockSignals(False)
+                            self.rgb_speed_label.setText(str(clamped))
                         self._rgb_speed_dirty = False
         message = result.get('message', '操作结束')
         if result.get('action') == 'curve':
