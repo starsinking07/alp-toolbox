@@ -371,7 +371,20 @@ class PanelWorkerProxy(PreviewWorker):
             self.uploadProgress.emit(int(msg.get('cur', 0)), int(msg.get('tot', 1)))
         elif kind == 'upload_finished':
             self.last_upload_kind = str(msg.get('kind', self.last_upload_kind) or 'manual')
-            self.uploadFinished.emit(msg.get('result') or {})
+            res = dict(msg.get('result') or {})
+            hist = res.get('status_hist')
+            if isinstance(hist, dict):
+                norm_hist = {}
+                for k, v in hist.items():
+                    if isinstance(k, int):
+                        norm_hist[k] = v
+                    else:
+                        try:
+                            norm_hist[int(str(k), 0)] = v
+                        except (TypeError, ValueError):
+                            norm_hist[k] = v
+                res['status_hist'] = norm_hist
+            self.uploadFinished.emit(res)
         elif kind == 'screen_read_finished':
             self.screenReadFinished.emit(msg.get('result') or {})
         elif kind == 'device_gear':

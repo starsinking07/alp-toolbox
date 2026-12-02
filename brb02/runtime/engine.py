@@ -1108,7 +1108,16 @@ class AlpEngine(QObject):
         text = LOGBUF.text()
         if len(text) > 120000:
             text = text[-120000:]
+        budget = MAX_SNAPSHOT - 1024
         msg = {'type': 'engine_logs', 'version': ver, 'text': text}
+        encoded_len = len(json.dumps(_json_safe(msg), separators=(',', ':')).encode('ascii'))
+        while encoded_len > budget and text:
+            keep = max(1, int(len(text) * budget / encoded_len * 0.9))
+            if keep >= len(text):
+                keep = max(0, len(text) - 512)
+            text = text[-keep:] if keep else ''
+            msg['text'] = text
+            encoded_len = len(json.dumps(_json_safe(msg), separators=(',', ':')).encode('ascii'))
         if sock is not None:
             self._write_packet(sock, msg)
         else:

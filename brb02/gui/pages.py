@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from PySide6.QtCore import QRectF, Qt, QTimer, QSize, Signal
+from PySide6.QtCore import QRectF, QStandardPaths, Qt, QTimer, QSize, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QIcon
 from PySide6.QtWidgets import QGraphicsOpacityEffect
 from PySide6.QtWidgets import (
@@ -5604,12 +5604,25 @@ class AboutPage(QWidget):
         from brb02.logbuf import LOGBUF as _LB
         QApplication.clipboard().setText(_LB.text())
 
+    def _default_diag_save_path(self) -> str:
+        name = f'alp-diagnostics-{time.strftime("%Y%m%d-%H%M%S")}.zip'
+        for loc in (
+            QStandardPaths.StandardLocation.DesktopLocation,
+            QStandardPaths.StandardLocation.DownloadLocation,
+        ):
+            base = QStandardPaths.writableLocation(loc)
+            if base:
+                return str(Path(base) / name)
+        return str(Path.home() / name)
+
     def _export_diag(self):
         from PySide6.QtWidgets import QFileDialog
-        default = f'alp-diagnostics-{time.strftime("%Y%m%d-%H%M%S")}.zip'
+        default = self._default_diag_save_path()
         path, _ = QFileDialog.getSaveFileName(self, '导出诊断包', default, '诊断包 (*.zip)')
         if not path:
             return
+        if not path.lower().endswith('.zip'):
+            path = f'{path}.zip'
         try:
             from brb02.diagnostics import export_diagnostics
             extra = {}
@@ -5660,8 +5673,14 @@ class AboutPage(QWidget):
                 out = export_diagnostics(self.ctx['cfg'], worker_obj,
                                          LOGBUF.text(), path, extra=extra)
             LOGBUF.write(f'[诊断] 已导出: {out}')
+            QMessageBox.information(self, '诊断包已导出', f'已保存到：\n{out}')
         except Exception as e:
             LOGBUF.write(f'[诊断] 导出失败: {e!r}')
+            QMessageBox.warning(
+                self,
+                '诊断包导出失败',
+                f'无法保存诊断包：{e}\n\n请改选桌面或下载目录后重试。',
+            )
 
     def _clear_log(self):
         from brb02.logbuf import LOGBUF as _LB
@@ -6228,12 +6247,25 @@ class ScreenPage(QWidget):
         if res.get('ok'):
             self.bar.setValue(self.bar.maximum())
         hist = res.get('status_hist') or {}
-        hist_txt = ', '.join(f'{k:#04x}×{v}' for k, v in sorted(hist.items())) or '无'
+        hist_items = []
+        for k, v in hist.items():
+            try:
+                ki = k if isinstance(k, int) else int(str(k), 0)
+                hist_items.append((0, ki, f'{ki:#04x}×{v}'))
+            except (TypeError, ValueError):
+                hist_items.append((1, str(k), f'{k}×{v}'))
+        hist_items.sort(key=lambda item: (item[0], item[1]))
+        hist_txt = ', '.join(item[2] for item in hist_items) or '无'
         lines = [f'结果: {res.get("reason", "")}',
                  f'C6 应答 {res.get("c6_total", 0)} 条 · 状态 {{{hist_txt}}}',
                  f'C4 ACK {res.get("c4_ack_ms", 0.0):.0f}ms · '
                  f'耗时 {res.get("elapsed_ms", 0.0) / 1000:.1f}s']
         fb = res.get('first_bad')
         if fb:
-            lines.append(f'首个非 00: C6#{fb[0]} = {fb[1]:#04x}')
+            try:
+                fb_val = fb[1] if isinstance(fb[1], int) else int(str(fb[1]), 0)
+                fb_txt = f'{fb_val:#04x}'
+            except (TypeError, ValueError):
+                fb_txt = str(fb[1])
+            lines.append(f'首个非 00: C6#{fb[0]} = {fb_txt}')
         self.result.setText('\n'.join(lines))
