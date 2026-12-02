@@ -95,6 +95,7 @@ class AudioLevelTracker:
         self._env_floor = 0.0
         self._active_windows = 0
         self._silent_windows = 0
+        self._cur_wire_level = 0
 
     def set_thresholds(self, th) -> None:
         with self._lock:
@@ -112,6 +113,7 @@ class AudioLevelTracker:
             self._env_floor = 0.0
             self._active_windows = 0
             self._silent_windows = 0
+            self._cur_wire_level = 0
 
     def _effective_thresholds_locked(self) -> tuple[float, float, float]:
         t1, t2, t3 = self._th
@@ -135,65 +137,101 @@ class AudioLevelTracker:
         eff_t3 = max(eff_t3, eff_t2 * 1.08)
         return (t1, eff_t2, eff_t3)
 
+    def to_wire_level(self, level: int) -> int:
+        """Map internal 0-3 tier to firmware-verified 0x15 binary trigger (0x01=lit, 0x00=decay)."""
+        with self._lock:
+            return self._to_wire_level_locked(level)
+
+    def _to_wire_level_locked(self, level: int) -> int:
+        if level <= 0:
+            self._cur_wire_level = 0
+            return 0
+        # BRB02 3.0.3 / BRB03 1.1.2 renderers only treat 0x01 as lit; >=0x02 decays to dark!
+        t1, _t2, t3 = self._th
+        if (
+            self._active_windows >= 3
+            and self._env_peak > max(t1 * 2.5, self._env_floor * 1.45)
+            and self._smoothed_rms is not None
+        ):
+            ratio = 0.35 if t3 <= 0.035 else (0.65 if t3 >= 0.090 else 0.50)
+            beat_th = self._env_floor + (self._env_peak - self._env_floor) * ratio
+            if self._cur_wire_level == 1:
+                self._cur_wire_level = 1 if self._smoothed_rms >= beat_th * 0.88 else 0
+            else:
+                self._cur_wire_level = 1 if self._smoothed_rms >= beat_th else 0
+            return self._cur_wire_level
+        self._cur_wire_level = 1
+        return 1
+
+    def _feed_locked(self, rms: float, now: float) -> tuple[int, int] | None:
+        clean_rms = float(rms) if math.isfinite(rms) and rms > 0.0 else 0.0
+        self._window_sum_sq += clean_rms * clean_rms
+        self._window_count += 1
+        if clean_rms > self._window_peak:
+            self._window_peak = clean_rms
+        if self._last_push is not None and (now - self._last_push) < self.push_interval:
+            return None
+        win_rms = math.sqrt(self._window_sum_sq / self._window_count)
+        win_energy = 0.65 * self._window_peak + 0.35 * win_rms
+        self._window_sum_sq = 0.0
+        self._window_count = 0
+        self._window_peak = 0.0
+
+        t1 = self._th[0]
+        if win_energy < t1:
+            self._silent_windows += 1
+            if self._silent_windows >= 3:
+                self._env_peak *= 0.80
+                self._env_floor *= 0.80
+            if self._silent_windows >= 8:
+                self._env_peak = 0.0
+                self._env_floor = 0.0
+                self._active_windows = 0
+        else:
+            self._silent_windows = 0
+            self._active_windows += 1
+            if self._env_peak <= 0.0:
+                self._env_peak = win_energy
+            else:
+                alpha_p = 0.35 if win_energy > self._env_peak else 0.06
+                self._env_peak += alpha_p * (win_energy - self._env_peak)
+            if self._env_floor <= 0.0:
+                self._env_floor = win_energy
+            else:
+                alpha_f = 0.28 if win_energy < self._env_floor else 0.04
+                self._env_floor += alpha_f * (win_energy - self._env_floor)
+
+        eff_th = self._effective_thresholds_locked()
+        if self._smoothed_rms is None:
+            self._smoothed_rms = win_energy
+        elif win_energy >= self._smoothed_rms:
+            self._smoothed_rms += self.attack_alpha * (win_energy - self._smoothed_rms)
+        else:
+            self._smoothed_rms += self.release_alpha * (win_energy - self._smoothed_rms)
+        if win_energy < t1 * 0.5 and self._silent_windows >= 2:
+            self._smoothed_rms = min(self._smoothed_rms * 0.1, t1 * 0.5)
+
+        level = _level_with_hysteresis(
+            self._smoothed_rms,
+            self._cur_level,
+            eff_th,
+            hysteresis_ratio=self.hysteresis_ratio,
+        )
+        self._cur_level = level
+        self._last_push = now
+        return level, self._to_wire_level_locked(level)
+
     def feed_rms(self, rms: float, now: float) -> int | None:
         """喂入单帧归一化 RMS, 未到发送节拍返回 None, 到点则返回平滑后的 0-3 档位。"""
-        clean_rms = float(rms) if math.isfinite(rms) and rms > 0.0 else 0.0
         with self._lock:
-            self._window_sum_sq += clean_rms * clean_rms
-            self._window_count += 1
-            if clean_rms > self._window_peak:
-                self._window_peak = clean_rms
-            if self._last_push is not None and (now - self._last_push) < self.push_interval:
-                return None
-            win_rms = math.sqrt(self._window_sum_sq / self._window_count)
-            win_energy = 0.65 * self._window_peak + 0.35 * win_rms
-            self._window_sum_sq = 0.0
-            self._window_count = 0
-            self._window_peak = 0.0
+            res = self._feed_locked(rms, now)
+            return None if res is None else res[0]
 
-            t1 = self._th[0]
-            if win_energy < t1:
-                self._silent_windows += 1
-                if self._silent_windows >= 3:
-                    self._env_peak *= 0.80
-                    self._env_floor *= 0.80
-                if self._silent_windows >= 8:
-                    self._env_peak = 0.0
-                    self._env_floor = 0.0
-                    self._active_windows = 0
-            else:
-                self._silent_windows = 0
-                self._active_windows += 1
-                if self._env_peak <= 0.0:
-                    self._env_peak = win_energy
-                else:
-                    alpha_p = 0.35 if win_energy > self._env_peak else 0.06
-                    self._env_peak += alpha_p * (win_energy - self._env_peak)
-                if self._env_floor <= 0.0:
-                    self._env_floor = win_energy
-                else:
-                    alpha_f = 0.28 if win_energy < self._env_floor else 0.04
-                    self._env_floor += alpha_f * (win_energy - self._env_floor)
-
-            eff_th = self._effective_thresholds_locked()
-            if self._smoothed_rms is None:
-                self._smoothed_rms = win_energy
-            elif win_energy >= self._smoothed_rms:
-                self._smoothed_rms += self.attack_alpha * (win_energy - self._smoothed_rms)
-            else:
-                self._smoothed_rms += self.release_alpha * (win_energy - self._smoothed_rms)
-            if win_energy < t1 * 0.5 and self._silent_windows >= 2:
-                self._smoothed_rms = min(self._smoothed_rms * 0.1, t1 * 0.5)
-
-            level = _level_with_hysteresis(
-                self._smoothed_rms,
-                self._cur_level,
-                eff_th,
-                hysteresis_ratio=self.hysteresis_ratio,
-            )
-            self._cur_level = level
-            self._last_push = now
-            return level
+    def feed_wire_level(self, rms: float, now: float) -> int | None:
+        """喂入单帧归一化 RMS, 到点返回适配固件 0x15 渲染器的二态字节 (0 或 1)。"""
+        with self._lock:
+            res = self._feed_locked(rms, now)
+            return None if res is None else res[1]
 
 
 class AudioLevelPusher:
@@ -271,7 +309,7 @@ class AudioLevelPusher:
             self.log(f'[音频] loopback 采集: {cur_name} @{rate}Hz')
 
             last_dev_check = time.monotonic()
-            stats_counts = [0, 0, 0, 0]
+            stats_counts = [0, 0]
             stats_min = 1.0
             stats_max = 0.0
             stats_total = 0
@@ -317,18 +355,18 @@ class AudioLevelPusher:
                     stats_min = rms
                 if rms > stats_max:
                     stats_max = rms
-                level = self._tracker.feed_rms(rms, time.monotonic())
+                level = self._tracker.feed_wire_level(rms, time.monotonic())
                 if level is None:
                     continue
-                stats_counts[level] += 1
+                stats_counts[1 if level > 0 else 0] += 1
                 stats_total += 1
                 if stats_total >= 50:
                     if stats_max >= self._th[0]:
                         self.log(
                             f'[音频] 0x15 统计(50帧): 0={stats_counts[0]} 1={stats_counts[1]} '
-                            f'2={stats_counts[2]} 3={stats_counts[3]} rms={stats_min:.4f}..{stats_max:.4f}'
+                            f'rms={stats_min:.4f}..{stats_max:.4f}'
                         )
-                    stats_counts = [0, 0, 0, 0]
+                    stats_counts = [0, 0]
                     stats_min = 1.0
                     stats_max = 0.0
                     stats_total = 0

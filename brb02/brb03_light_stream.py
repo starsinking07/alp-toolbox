@@ -11,10 +11,11 @@ from .keypress_sync import KeyPressPusher
 
 BRB03_EFFECT_REACTIVE = 6
 BRB03_EFFECT_AUDIO = 7
+BRB03_LOGO_MODE_REACTIVE = 3
 
 
 class Brb03LightStreamController:
-    """Manage BRB03 0x15 audio and 0x16 keypress streams without impacting device IO."""
+    """Manage BRB03 0x15 audio and 0x16 strip/logo keypress streams without impacting device IO."""
 
     def __init__(
         self,
@@ -43,9 +44,13 @@ class Brb03LightStreamController:
         self._model_id = ''
         self._rgb_on: bool | None = None
         self._effect: int | None = None
+        self._logo_mode: int | None = None
         self._capturing = False
         self._paused = False
         self._active_mode: str | None = None
+        self._active_keypress_zone: int | None = None
+        self._audio_pusher = None
+        self._keypress_pusher = None
         self._pusher = None
 
         self._pending_keypress: bytes | None = None
@@ -77,6 +82,7 @@ class Brb03LightStreamController:
             if not self._connected or self._model_id != 'BRB03':
                 self._rgb_on = None
                 self._effect = None
+                self._logo_mode = None
             thread_to_join = self._sync_locked()
         if thread_to_join is not None:
             thread_to_join.join(timeout=1.0)
@@ -91,6 +97,12 @@ class Brb03LightStreamController:
             if isinstance(rgb_effect, dict) and 'effect' in rgb_effect:
                 try:
                     self._effect = int(rgb_effect['effect'])
+                except (TypeError, ValueError):
+                    pass
+            decor = snapshot.get('decorative') or snapshot.get('logo_profile')
+            if isinstance(decor, dict) and 'mode' in decor:
+                try:
+                    self._logo_mode = int(decor['mode'])
                 except (TypeError, ValueError):
                     pass
             thread_to_join = self._sync_locked()
@@ -115,7 +127,7 @@ class Brb03LightStreamController:
         name = str(sensitivity or 'medium').lower()
         with self._lock:
             self._sensitivity = name
-            pusher = self._pusher if self._active_mode == 'audio' else None
+            pusher = self._audio_pusher
         if pusher is not None and hasattr(pusher, 'set_sensitivity'):
             pusher.set_sensitivity(name)
 
@@ -126,7 +138,7 @@ class Brb03LightStreamController:
         if thread_to_join is not None and thread_to_join is not threading.current_thread():
             thread_to_join.join(timeout=1.5)
 
-    def _desired_mode_locked(self) -> str | None:
+    def _desired_targets_locked(self) -> tuple[bool, int | None]:
         if (
             self._simulated
             or self._collecting
@@ -134,14 +146,20 @@ class Brb03LightStreamController:
             or self._model_id != 'BRB03'
             or self._capturing
             or self._paused
-            or self._rgb_on is not True
         ):
-            return None
-        if self._effect == BRB03_EFFECT_AUDIO:
-            return 'audio'
-        if self._effect == BRB03_EFFECT_REACTIVE:
-            return 'keypress'
-        return None
+            return False, None
+        need_audio = (self._rgb_on is True and self._effect == BRB03_EFFECT_AUDIO)
+        strip_reactive = (self._rgb_on is True and self._effect == BRB03_EFFECT_REACTIVE)
+        logo_reactive = (self._logo_mode == BRB03_LOGO_MODE_REACTIVE)
+        if strip_reactive and logo_reactive:
+            kp_zone = 2
+        elif strip_reactive:
+            kp_zone = 0
+        elif logo_reactive:
+            kp_zone = 1
+        else:
+            kp_zone = None
+        return need_audio, kp_zone
 
     def _ensure_dispatcher_locked(self) -> None:
         if not self._async_send:
@@ -165,35 +183,64 @@ class Brb03LightStreamController:
         self._dispatch_event.set()
         return thread
 
+    @staticmethod
+    def _stop_pusher_quiet(pusher) -> None:
+        if pusher is None:
+            return
+        try:
+            pusher.stop()
+        except Exception:
+            pass
+
     def _sync_locked(self) -> threading.Thread | None:
-        desired = self._desired_mode_locked()
-        if desired == self._active_mode:
+        need_audio, kp_zone = self._desired_targets_locked()
+        need_kp = (kp_zone is not None)
+        had_audio = (self._audio_pusher is not None)
+        had_kp = (self._keypress_pusher is not None)
+        old_zone = self._active_keypress_zone
+
+        if need_audio == had_audio and need_kp == had_kp:
+            if need_kp and old_zone != kp_zone:
+                self._active_keypress_zone = kp_zone
+                self._log(f'[BRB03 灯效] 响应目标切换为 0x16 [{kp_zone:02d}]')
             return None
-        old = self._pusher
-        self._pusher = None
-        self._active_mode = None
-        if old is not None:
-            try:
-                old.stop()
-            except Exception:
-                pass
-        self._pending_keypress = None
-        self._pending_audio = None
-        if desired is None:
+
+        if had_audio and not need_audio:
+            self._stop_pusher_quiet(self._audio_pusher)
+            self._audio_pusher = None
+            self._pending_audio = None
+        if had_kp and not need_kp:
+            self._stop_pusher_quiet(self._keypress_pusher)
+            self._keypress_pusher = None
+            self._pending_keypress = None
+        self._active_keypress_zone = kp_zone
+
+        if not need_audio and not need_kp:
+            self._pusher = None
+            self._active_mode = None
             return self._stop_dispatcher_locked()
+
         self._ensure_dispatcher_locked()
-        if desired == 'audio':
-            pusher = self._audio_factory(self._push_audio_level, log=self._log, sensitivity=self._sensitivity)
-            pusher.start()
-            self._pusher = pusher
-            self._active_mode = 'audio'
+        if need_audio and self._audio_pusher is None:
+            ap = self._audio_factory(self._push_audio_level, log=self._log, sensitivity=self._sensitivity)
+            ap.start()
+            self._audio_pusher = ap
             self._log('[BRB03 灯效] 已启动音频律动电平推送 (0x15)')
-        elif desired == 'keypress':
-            pusher = self._keypress_factory(self._push_keypress, log=self._log)
-            pusher.start()
-            self._pusher = pusher
+        if need_kp and self._keypress_pusher is None:
+            kp = self._keypress_factory(self._push_keypress, log=self._log)
+            kp.start()
+            self._keypress_pusher = kp
+            self._log(f'[BRB03 灯效] 已启动按键响应事件推送 (0x16 [{kp_zone:02d}])')
+
+        if self._audio_pusher is not None and self._keypress_pusher is not None:
+            self._active_mode = 'audio+keypress'
+            self._pusher = self._audio_pusher
+        elif self._audio_pusher is not None:
+            self._active_mode = 'audio'
+            self._pusher = self._audio_pusher
+        else:
             self._active_mode = 'keypress'
-            self._log('[BRB03 灯效] 已启动按键响应事件推送 (0x16)')
+            self._pusher = self._keypress_pusher
         return None
 
     def _invoke_send(self, packet: bytes, lock_timeout: float) -> bool:
@@ -226,25 +273,28 @@ class Brb03LightStreamController:
 
     def _push_audio_level(self, level: int) -> None:
         try:
-            packet = wire.audio_level(level)
-        except ValueError:
+            wire_lvl = 1 if int(level) > 0 else 0
+            packet = wire.audio_level(wire_lvl)
+        except (TypeError, ValueError):
             return
         if not self._async_send:
             self._invoke_send(packet, 0.0)
             return
         with self._lock:
-            if self._active_mode != 'audio':
+            if self._audio_pusher is None:
                 return
             self._pending_audio = packet
             self._dispatch_event.set()
 
     def _push_keypress(self) -> None:
-        packet = wire.keypress(0)
-        if not self._async_send:
-            self._invoke_send(packet, 0.0)
-            return
         with self._lock:
-            if self._active_mode != 'keypress':
+            zone = self._active_keypress_zone
+            async_send = self._async_send
+            if zone is None:
                 return
-            self._pending_keypress = packet
-            self._dispatch_event.set()
+            packet = wire.keypress(zone)
+            if async_send:
+                self._pending_keypress = packet
+                self._dispatch_event.set()
+                return
+        self._invoke_send(packet, 0.0)

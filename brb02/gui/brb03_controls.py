@@ -229,6 +229,43 @@ class Brb03Controls(QWidget):
                 self.audio_sens.setCurrentIndex(sens_idx if sens_idx >= 0 else 1)
                 self.audio_sens.currentIndexChanged.connect(self._audio_sens_changed)
                 section.addWidget(_setting_row('律动灵敏度', '仅在「律动（0x15）」生效；觉得总是满档可往下调', '🔉', self.audio_sens))
+
+                self._observed_rgb_color_mode = None
+                self._rgb_color_mode_dirty = False
+                self.rgb_color_mode = QComboBox()
+                self.rgb_color_mode.setMinimumWidth(140)
+                self.rgb_color_mode.setAccessibleName('机身 RGB 颜色模式')
+                self.rgb_color_mode.addItem('单色', 1)
+                self.rgb_color_mode.addItem('彩色', 0x0A)
+                self.rgb_color_mode.setToolTip('对应固件色表标志：单色(0x01) 使用下方自选色调，彩色(0x0A) 使用内置渐变')
+                self.rgb_color_mode.currentIndexChanged.connect(
+                    lambda _idx: setattr(self, '_rgb_color_mode_dirty', True)
+                )
+                section.addWidget(_setting_row('颜色模式', '彩色(0x0A)=内置循环变色，单色(0x01)=使用下方自选色调', '🎚️', self.rgb_color_mode))
+
+                self._observed_rgb_speed = None
+                self._rgb_speed_dirty = False
+                speed_wrap = QWidget()
+                sph = QHBoxLayout(speed_wrap)
+                sph.setContentsMargins(0, 0, 0, 0)
+                sph.setSpacing(10)
+                self.rgb_speed = QSlider(Qt.Horizontal)
+                self.rgb_speed.setRange(300, 5000)
+                self.rgb_speed.setSingleStep(50)
+                self.rgb_speed.setValue(1000)
+                self.rgb_speed.setAccessibleName('机身 RGB 动画周期')
+                self.rgb_speed.setToolTip('固件动画周期（300–5000），数值越小动画越快；「响应」模式调小可缩短脉冲冷却时间')
+                self.rgb_speed.setMinimumWidth(140)
+                speed_lbl = QLabel('1000')
+                speed_lbl.setMinimumWidth(46)
+                speed_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.rgb_speed.valueChanged.connect(lambda v, lbl=speed_lbl: (
+                    lbl.setText(str(v)),
+                    setattr(self, '_rgb_speed_dirty', True),
+                ))
+                sph.addWidget(self.rgb_speed, 1)
+                sph.addWidget(speed_lbl)
+                section.addWidget(_setting_row('动画周期', '数值越小越快；「响应(0x16)」模式调至 300 可显著提速', '⏱️', speed_wrap, expand_widget=True))
             elif key == 'decorative':
                 self.logo_group = QComboBox()
                 self.logo_group.setMinimumWidth(160)
@@ -721,7 +758,18 @@ class Brb03Controls(QWidget):
 
     def apply_light(self,key):
         data={'brightness':self.brightness[key].value(),'rgb':self.colors[key]}
-        if key=='rgb_effect':data['preset']=self.preset.currentData()
+        if key=='rgb_effect':
+            data['preset']=self.preset.currentData()
+            if hasattr(self, 'rgb_color_mode') and (
+                getattr(self, '_rgb_color_mode_dirty', False)
+                or getattr(self, '_observed_rgb_color_mode', None) in (1, 0x0A)
+            ):
+                data['color_mode'] = self.rgb_color_mode.currentData()
+            if hasattr(self, 'rgb_speed') and (
+                getattr(self, '_rgb_speed_dirty', False)
+                or (isinstance(getattr(self, '_observed_rgb_speed', None), int) and 300 <= self._observed_rgb_speed <= 10000)
+            ):
+                data['speed'] = self.rgb_speed.value()
         if key=='gear_light':data['slot']=self.slot.currentData()
         if key=='decorative':
             data.update(group=self.logo_group.currentData(),slot=self.logo_slot.currentIndex(),mode=self.logo_mode.currentData());key='logo_profile'
@@ -1266,6 +1314,9 @@ class Brb03Controls(QWidget):
         for w in (self.gear,self.rpm,self.preset,self.slot,self.logo_group,self.logo_slot,self.logo_mode,*self.brightness.values(),*self.color_buttons.values(),self.smart,self.power):w.setEnabled(ready and self.loaded)
         if hasattr(self, 'audio_sens'):
             self.audio_sens.setEnabled(ready and self.loaded and self.preset.currentData() == 7)
+        for extra_w in (getattr(self, 'rgb_color_mode', None), getattr(self, 'rgb_speed', None)):
+            if extra_w is not None:
+                extra_w.setEnabled(ready and self.loaded)
         if not diagnostics.BRB03_LOGO_WRITES_ENABLED:
             self.logo_mode.setEnabled(False)
             self.brightness['decorative'].setEnabled(False)
@@ -1362,6 +1413,23 @@ class Brb03Controls(QWidget):
                         self.preset.blockSignals(True)
                         self.preset.setCurrentIndex(index)
                         self.preset.blockSignals(False)
+                    if hasattr(self, 'rgb_color_mode') and 'color_mode' in data[key]:
+                        cm_val = data[key]['color_mode']
+                        self._observed_rgb_color_mode = cm_val
+                        cm_idx = self.rgb_color_mode.findData(cm_val)
+                        if cm_idx >= 0:
+                            self.rgb_color_mode.blockSignals(True)
+                            self.rgb_color_mode.setCurrentIndex(cm_idx)
+                            self.rgb_color_mode.blockSignals(False)
+                        self._rgb_color_mode_dirty = False
+                    if hasattr(self, 'rgb_speed') and isinstance(data[key].get('speed'), int):
+                        sp_val = data[key]['speed']
+                        self._observed_rgb_speed = sp_val
+                        if 300 <= sp_val <= self.rgb_speed.maximum():
+                            self.rgb_speed.blockSignals(True)
+                            self.rgb_speed.setValue(sp_val)
+                            self.rgb_speed.blockSignals(False)
+                        self._rgb_speed_dirty = False
         message = result.get('message', '操作结束')
         if result.get('action') == 'curve':
             LOGBUF.write(f'[BRB03 智享] {message}')

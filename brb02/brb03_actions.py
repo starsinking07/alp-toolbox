@@ -11,7 +11,8 @@ def _cooling(p):
 
 def _light(p,decor=False):
     return {'page':p[0],'brightness':p[5] if decor else p[3],'rgb':list(p[6:9] if decor else p[5:8]),
-            **({'mode':p[2],'speed':int.from_bytes(p[3:5],'little'),'group':p[1]&3,'slot':(p[1]>>2)&7,'packed':p[1]} if decor else {})}
+            **({'mode':p[2],'speed':int.from_bytes(p[3:5],'little'),'group':p[1]&3,'slot':(p[1]>>2)&7,'packed':p[1]}
+               if decor else {'speed':int.from_bytes(p[1:3],'little'),'color_mode':p[4]})}
 
 def execute(device,action,values):
     if action not in ACTIONS:raise ValueError('未知控制操作')
@@ -87,7 +88,17 @@ def execute(device,action,values):
     elif action=='rgb_effect':
         preset=wire.integer(values['preset'],1,8,'preset');p=bytearray(query(0x14,preset))
         if len(p)!=8 or p[0]!=preset:raise ValueError('RGB预设返回不匹配，未下发')
-        p[3]=wire.integer(values['brightness'],0,100,'brightness');p[4]=1;p[5:8]=wire._rgb(values['rgb'])
+        p[3]=wire.integer(values['brightness'],0,100,'brightness')
+        if 'color_mode' in values and values['color_mode'] is not None:
+            cm = int(values['color_mode'])
+            if cm not in (1, 0x0A):
+                raise ValueError('RGB颜色模式仅支持单色(0x01)或彩色(0x0A)')
+            p[4] = cm
+        elif p[4] not in (1, 0x0A):
+            p[4] = 1
+        if 'speed' in values and values['speed'] is not None:
+            p[1:3] = wire.integer(int(values['speed']), 300, 10000, 'speed').to_bytes(2, 'little')
+        p[5:8]=wire._rgb(values['rgb'])
         packet=wire.build(0x12,p);verify=(0x13,());name='rgb_effect'
     elif action=='logo_profile':
         current=query(0x29);group=values['group'];slot=values['slot']
@@ -109,15 +120,19 @@ def execute(device,action,values):
         p[2]=wire.integer(values['brightness'],0,100,'brightness');p[5:8]=wire._rgb(values['rgb'])
         packet=wire.build(0x19,p);verify=(0x28,(p[0],slot));name='gear_light'
     ack=device.brb03_request(packet,allow_control=True)
+    ack_rejected = (len(ack.payload) == 1 and ack.payload[0] == 1)
     wanted=wire.parse(packet).payload
     expected=wanted[1:2] if action=='rgb_switch' else wanted
-    reply=query(verify[0],*verify[1]);verified=reply==expected
-    if action=='fixed':
+    reply=query(verify[0],*verify[1]);verified=(not ack_rejected) and (reply==expected)
+    if action=='fixed' and not ack_rejected:
         verified=len(reply)==5 and reply[0] in (0,1) and reply[1:]==wanted[1:]
     data=snapshot(name,reply)
     if verified and action=='logo_profile':device.brb03_temperature_sync=values['group']==0
     evidence = {}
-    message = '配置回读一致' if verified else '收到应答，但配置回读不一致；未重复发送，请保留诊断报告'
+    if ack_rejected:
+        message = '设备固件拒绝参数（ACK=0x01），配置未生效；请保留诊断报告'
+    else:
+        message = '配置回读一致' if verified else '收到应答，但配置回读不一致；未重复发送，请保留诊断报告'
     if action == 'curve':
         requested_source = CURVE_TEMPERATURE_SOURCES[source]
         observed_source = data['cooling'].get('temperature_source')

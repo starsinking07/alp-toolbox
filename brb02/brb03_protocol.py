@@ -5,6 +5,7 @@ Source: BlackSharkEquipmentBox 1.0.9.9 / BRB_PROTOCOL_v2.md, supplemented
 names; building a frame does not authorize sending it. Runtime policy lives
 in brb03_connection.
 """
+import binascii
 from dataclasses import dataclass
 import math
 import struct
@@ -52,6 +53,33 @@ class Frame:
     payload: bytes
     tail: int | None = None
     raw: bytes = b''
+    checksum_kind: str = ''
+
+
+def rx_crc(body: bytes) -> int:
+    """CRC-16/XMODEM low byte used on all BRB02/BRB03 RX command replies except 0x06."""
+    return binascii.crc_hqx(bytes(body), 0) & 0xFF
+
+
+def rx_checksum_kind(packet: bytes) -> str:
+    """Classify RX frame tail per 2026-12-02 firmware disassembly (0x06=SUM, others=CRC)."""
+    data = bytes(packet)
+    if len(data) < 4 or data[0] != 0xA5 or data[1] != len(data):
+        return 'invalid'
+    tail = data[-1]
+    body = data[:-1]
+    cmd = data[2]
+    if cmd == 0x06:
+        return 'sum' if (sum(body) & 0xFF) == tail else 'invalid'
+    if rx_crc(body) == tail:
+        return 'rx_crc'
+    if (sum(body) & 0xFF) == tail:
+        return 'tx_sum_legacy'
+    return 'invalid'
+
+
+def rx_checksum_ok(packet: bytes) -> bool:
+    return rx_checksum_kind(packet) != 'invalid'
 
 
 def build(command, payload=b''):
@@ -61,6 +89,17 @@ def build(command, payload=b''):
         raise ValueError('A5 payload exceeds 251 bytes')
     body = bytes((0xA5, len(payload)+4, command))+payload
     return body+bytes((sum(body) & 255,))
+
+
+def build_reply(command, payload=b''):
+    """Build a firmware-accurate RX reply (0x06=SUM, all other replies=CRC-16/XMODEM low byte)."""
+    byte(command, 'command')
+    payload = bytes(payload)
+    if len(payload) > 251:
+        raise ValueError('A5 payload exceeds 251 bytes')
+    body = bytes((0xA5, len(payload) + 4, command)) + payload
+    tail = (sum(body) & 0xFF) if command == 0x06 else rx_crc(body)
+    return body + bytes((tail,))
 
 
 def parse(packet):
@@ -76,16 +115,15 @@ def parse(packet):
     return Frame(data[2], data[3:-1])
 
 
-def parse_received(packet):
-    """RX tail algorithm is unknown. Use LEN, retain tail; never apply TX SUM.
-
-    This does not authenticate a response. The session additionally checks CMD
-    and the command-specific payload shape. Outgoing parse() stays strict.
-    """
+def parse_received(packet, *, strict_checksum: bool = False):
+    """Decode RX frame using LEN and classify tail via firmware CRC-16/XMODEM vs 0x06 SUM."""
     packet = bytes(packet)
     if len(packet) < 4 or packet[0] != 0xA5 or packet[1] != len(packet):
         raise ValueError('Invalid/truncated BRB03 RX frame')
-    return Frame(packet[2], packet[3:-1], packet[-1], packet)
+    kind = rx_checksum_kind(packet)
+    if strict_checksum and kind not in ('rx_crc', 'sum'):
+        raise ValueError('BRB03 RX checksum mismatch')
+    return Frame(packet[2], packet[3:-1], packet[-1], packet, kind)
 
 
 class ReceiveBuffer:
@@ -126,8 +164,8 @@ class ReceiveBuffer:
 
 
 def reply_matches(wanted, received):
-    """Generic one-byte ACKs must not masquerade as structured query data."""
-    if wanted.command != received.command:
+    """Generic one-byte ACKs and corrupted RX checksums must not satisfy queries."""
+    if wanted.command != received.command or received.checksum_kind == 'invalid':
         return False
     if wanted.command == 0x01:
         try:

@@ -83,7 +83,7 @@ class PreviewCooler:
             reply = b'\x00'
         else:
             raise ValueError('此模拟操作未开放')
-        return wire.parse_received(wire.build(command, reply))
+        return wire.parse_received(wire.build_reply(command, reply))
 
     def _read_brb03(self, command, payload):
         replies = {0x01: self.firmware.encode('ascii'), 0x03: self._switches, 0x11: bytes((self.rgb_on,)),

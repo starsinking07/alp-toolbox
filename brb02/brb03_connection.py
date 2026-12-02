@@ -109,7 +109,7 @@ class Brb03Session:
             valid=wire.system_info(entries)==packet
         elif c==2 and len(p)==2:valid=all(v in (0,1) for v in p)
         elif c==0x10 and len(p)==2:valid=p[0]==0 and p[1] in (0,1)
-        elif c==0x12 and len(p)==8:valid=1<=p[0]<=15 and p[3]<=100 and p[4]==1
+        elif c==0x12 and len(p)==8:valid=1<=p[0]<=15 and p[3]<=100 and p[4] in (1, 0x0A)
         elif c==0x17 and len(p)==9:
             group=p[1]&3;slot=(p[1]>>2)&7
             valid=p[0]>0 and group<3 and slot<wire.DECORATIVE_GROUP_SIZES[group] and p[1]&0xe0 in (0,0x40) and p[2]<=4 and p[5]<=100
@@ -126,7 +126,7 @@ class Brb03Session:
         c = frame.command
         if c == 0x15 and len(p) == 1 and 0 <= p[0] <= 3:
             return frame
-        if c == 0x16 and len(p) == 1:
+        if c == 0x16 and len(p) == 1 and 0 <= p[0] <= 2:
             return frame
         raise ValueError('仅允许 0x15 音频档位或 0x16 按键触发流')
 
