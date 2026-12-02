@@ -106,8 +106,8 @@ class Config:
     learning_offsets: list = field(default_factory=list)   # 每锚点偏移(%), 与19锚点对齐
     # 温升预判
     prediction_enabled: bool = False
-    # 温度墙 (0.1.9): 过热保护, 优先级高于一切控制 (含智能启停)
-    temp_wall_enabled: bool = True
+    # 温度墙 (0.1.9): 过热保护, 优先级高于一切控制 (含智能启停); 默认关
+    temp_wall_enabled: bool = False
     temp_wall_temp: float = 92.0        # 触发温度°C, 降 3°C 滞回解除
     # RGB
     rgb_on: bool = True
@@ -334,6 +334,8 @@ class Config:
             self.start_stop_off_below + 2,
             _temperature(self.start_stop_on_above, 35, 90, 50.0),
         )
+        self.temp_wall_enabled = bool(self.temp_wall_enabled)
+        self.temp_wall_temp = _temperature(self.temp_wall_temp, 70.0, 100.0, 92.0)
         if self.temp_smoothing not in (1, 2, 3, 5, 10):
             self.temp_smoothing = 3
         if self.learning_bias not in ('balanced', 'cooling', 'quiet'):

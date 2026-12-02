@@ -653,6 +653,7 @@ class PanelWindow(MainWindow):
         prev_overlay = self.cfg.overlay_enabled
         prev_fast = self.cfg.motion_fast_mode
         prev_preview = self.cfg.page_motion_preview
+        prev_wall = (bool(self.cfg.temp_wall_enabled), float(self.cfg.temp_wall_temp))
         prev_curve_key = (self.cfg.curve_active, list(self.cfg.curve), dict(self.cfg.curve_profiles))
         if self.cfg.apply_remote(patch_data):
             object.__setattr__(self.cfg, '_suppress_sync', True)
@@ -662,6 +663,15 @@ class PanelWindow(MainWindow):
                 modes = (self.cfg.curve_enabled, self.cfg.button_follow_enabled, self.cfg.tec_auto_enabled)
                 if modes != prev_modes:
                     self.sync_mode_exclusivity()
+                if (bool(self.cfg.temp_wall_enabled), float(self.cfg.temp_wall_temp)) != prev_wall:
+                    ctrl = self.pages.get('control')
+                    if ctrl is not None:
+                        if hasattr(ctrl, 'tgl_wall'):
+                            ctrl.tgl_wall.setChecked(bool(self.cfg.temp_wall_enabled))
+                        if hasattr(ctrl, 'spin_wall'):
+                            ctrl.spin_wall.blockSignals(True)
+                            ctrl.spin_wall.setValue(int(round(self.cfg.temp_wall_temp)))
+                            ctrl.spin_wall.blockSignals(False)
                 if self.cfg.motion_fast_mode != prev_fast:
                     self._set_fast_mode(self.cfg.motion_fast_mode)
                 if self.cfg.page_motion_preview != prev_preview:

@@ -433,6 +433,12 @@ class AlpEngine(QObject):
                 return
         self._brb03_refreshed_clients.clear()
         self._last_conn_text = msg
+        worker = getattr(self, 'worker', None)
+        if worker is not None:
+            worker._temp_wall_active = False
+            temp_state = getattr(worker, '_temp_state', None)
+            if isinstance(temp_state, dict):
+                temp_state.clear()
         stream = getattr(self, '_brb03_light_stream', None)
         if stream is not None:
             dev = getattr(self.worker, 'device', None)
@@ -1357,6 +1363,8 @@ class AlpEngine(QObject):
                     return False, 'invalid patch'
                 changed = False
                 hotkeys_before = cfg.hotkeys_enabled
+                wall_enabled_before = bool(cfg.temp_wall_enabled)
+                wall_temp_before = float(cfg.temp_wall_temp)
                 for key, value in patch_data.items():
                     if key in SYNCABLE_CONFIG_KEYS and hasattr(cfg, key) and getattr(cfg, key) != value:
                         setattr(cfg, key, value)
@@ -1364,6 +1372,14 @@ class AlpEngine(QObject):
                 cfg._normalize()
                 cfg.save()
                 if changed:
+                    if (not cfg.temp_wall_enabled) or (float(cfg.temp_wall_temp) != wall_temp_before):
+                        was_wall_active = bool(getattr(worker, '_temp_wall_active', False))
+                        worker._temp_wall_active = False
+                        if was_wall_active or (wall_enabled_before and not cfg.temp_wall_enabled) or (
+                            float(cfg.temp_wall_temp) != wall_temp_before
+                        ):
+                            worker._last_sent_rpm = None
+                            worker._manual_until = 0.0
                     if cfg.hotkeys_enabled != hotkeys_before:
                         self._sync_hotkeys()
                     stream = getattr(self, '_brb03_light_stream', None)
