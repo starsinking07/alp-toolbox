@@ -102,6 +102,56 @@ def _json_safe(value):
     return value
 
 
+def _reconcile_brb02_protection(worker, *, wall_enabled_before: bool, wall_temp_before: float,
+                                start_stop_before: bool) -> None:
+    if getattr(worker.device, 'model_id', '') == 'BRB03':
+        return
+
+    cfg = worker.config
+    was_stopped = bool(getattr(worker, '_ss_stopped', False))
+    was_wall_active = bool(getattr(worker, '_temp_wall_active', False))
+    resume_after_stop = start_stop_before and not cfg.start_stop_enabled and was_stopped and not was_wall_active
+    if not cfg.start_stop_enabled and was_stopped:
+        worker._ss_stopped = False
+
+    threshold_changed = float(cfg.temp_wall_temp) != wall_temp_before
+    reset_wall = not cfg.temp_wall_enabled or threshold_changed
+    if reset_wall:
+        worker._temp_wall_active = False
+    if resume_after_stop or (reset_wall and (
+        was_wall_active or threshold_changed or (wall_enabled_before and not cfg.temp_wall_enabled)
+    )):
+        worker._last_sent_rpm = None
+        worker._manual_until = 0.0
+
+    resume_after_wall = was_wall_active and (
+        not cfg.temp_wall_enabled or float(cfg.temp_wall_temp) > wall_temp_before
+    )
+    if not (resume_after_stop or resume_after_wall):
+        return
+    if (
+        cfg.curve_enabled or cfg.button_follow_enabled
+        or (cfg.start_stop_enabled and was_stopped)
+        or getattr(worker, '_uploading', False)
+        or getattr(worker, '_paused', False)
+        or getattr(cfg, 'protocol_collection_only', False)
+        or getattr(worker, '_protocol_capture', None) is not None
+        or not getattr(worker.device, 'connected', False)
+        or not hasattr(worker, 'apply_fixed_rpm')
+    ):
+        return
+
+    if cfg.temp_wall_enabled:
+        try:
+            cpu, gpu = worker.temps.snapshot()
+            temperature = worker._pick_temp(cpu, gpu)
+        except (AttributeError, OSError, TypeError, ValueError):
+            temperature = None
+        if temperature is not None and temperature >= cfg.temp_wall_temp:
+            return
+    worker.apply_fixed_rpm(int(cfg.fixed_rpm), manual=False, quiet=True)
+
+
 def _is_admin() -> bool:
     if os.name != 'nt':
         return False
@@ -220,6 +270,7 @@ class AlpEngine(QObject):
                 'rgb_effect': self._last_brb03_rgb_effect,
             },
             self._dispatch_brb03_scene_control,
+            verify_restore=True,
             log=LOGBUF.write,
         )
 
@@ -432,6 +483,8 @@ class AlpEngine(QObject):
                 self.publish()
                 return
         self._brb03_refreshed_clients.clear()
+        if not ok and getattr(self, '_brb03_scene', None) is not None:
+            self._brb03_scene.reset()
         self._last_conn_text = msg
         worker = getattr(self, 'worker', None)
         if worker is not None:
@@ -566,6 +619,9 @@ class AlpEngine(QObject):
             self._power_resume_timer.stop()
 
     def _on_brb03_result(self, result):
+        scene = getattr(self, '_brb03_scene', None)
+        if scene is not None:
+            scene.on_control_result(result)
         if result.get('action') == 'refresh':
             self._brb03_refreshed_clients.update(self.clients)
         snap = result.get('snapshot') if isinstance(result, dict) else None
@@ -1363,6 +1419,7 @@ class AlpEngine(QObject):
                     return False, 'invalid patch'
                 changed = False
                 hotkeys_before = cfg.hotkeys_enabled
+                start_stop_before = bool(cfg.start_stop_enabled)
                 wall_enabled_before = bool(cfg.temp_wall_enabled)
                 wall_temp_before = float(cfg.temp_wall_temp)
                 for key, value in patch_data.items():
@@ -1372,38 +1429,10 @@ class AlpEngine(QObject):
                 cfg._normalize()
                 cfg.save()
                 if changed:
-                    if (not cfg.temp_wall_enabled) or (float(cfg.temp_wall_temp) != wall_temp_before):
-                        was_wall_active = bool(getattr(worker, '_temp_wall_active', False))
-                        worker._temp_wall_active = False
-                        if was_wall_active or (wall_enabled_before and not cfg.temp_wall_enabled) or (
-                            float(cfg.temp_wall_temp) != wall_temp_before
-                        ):
-                            worker._last_sent_rpm = None
-                            worker._manual_until = 0.0
-                        if (
-                            was_wall_active
-                            and getattr(worker.device, 'model_id', '') != 'BRB03'
-                            and not cfg.curve_enabled
-                            and not cfg.button_follow_enabled
-                            and not getattr(worker, '_ss_stopped', False)
-                            and not getattr(worker, '_uploading', False)
-                            and not getattr(worker, '_paused', False)
-                            and hasattr(worker, 'apply_fixed_rpm')
-                        ):
-                            should_restore = not cfg.temp_wall_enabled
-                            if not should_restore and float(cfg.temp_wall_temp) > wall_temp_before:
-                                pick_fn = getattr(worker, '_pick_temp', None)
-                                temps = getattr(worker, 'temps', None)
-                                cur_temp = None
-                                if callable(pick_fn) and temps is not None:
-                                    try:
-                                        cpu_raw, gpu_raw = temps.snapshot()
-                                        cur_temp = pick_fn(cpu_raw, gpu_raw)
-                                    except Exception:
-                                        cur_temp = None
-                                should_restore = (cur_temp is None or cur_temp <= 1 or cur_temp < float(cfg.temp_wall_temp))
-                            if should_restore:
-                                worker.apply_fixed_rpm(int(cfg.fixed_rpm), manual=False, quiet=True)
+                    _reconcile_brb02_protection(
+                        worker, wall_enabled_before=wall_enabled_before,
+                        wall_temp_before=wall_temp_before, start_stop_before=start_stop_before,
+                    )
                     if cfg.hotkeys_enabled != hotkeys_before:
                         self._sync_hotkeys()
                     stream = getattr(self, '_brb03_light_stream', None)

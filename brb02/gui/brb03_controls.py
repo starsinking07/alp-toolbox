@@ -19,7 +19,7 @@ from brb02.brb03_profiles import (
 )
 from brb02.device_models import GEAR_NAMES, gear_state
 from brb02.brb03_protocol import DECORATIVE_MODES, MAX_RPM, MIN_RPM
-from brb02.brb03_cooling import CURVE_TEMPERATURE_SOURCES, estimate_rpm, is_curve_plan, recognized
+from brb02.brb03_cooling import CURVE_TEMPERATURE_SOURCES, estimate_rpm, recognized
 from brb02.lighting_specs import logo_spec, strip_spec
 from brb02.logbuf import LOGBUF
 from brb02.runtime.dgpu_guard import GPU_STATE_NOT_POLLED
@@ -1122,7 +1122,7 @@ class Brb03Controls(QWidget):
         cfg = self.worker.config
         plan = (
             list(self._draft_curve_plan)
-            if is_curve_plan(self._draft_curve_plan)
+            if self._draft_curve_plan is not None
             else resolve_brb03_curve_plan(cfg, self._active_profile_name())
         )
         saved = save_brb03_profile(cfg, name, pts, src, plan)
@@ -1141,7 +1141,7 @@ class Brb03Controls(QWidget):
         cfg = self.worker.config
         plan = (
             list(self._draft_curve_plan)
-            if is_curve_plan(self._draft_curve_plan)
+            if self._draft_curve_plan is not None
             else resolve_brb03_curve_plan(cfg, active)
         )
         saved = save_brb03_profile(cfg, active, pts, src, plan)

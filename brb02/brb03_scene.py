@@ -9,6 +9,8 @@ from typing import Callable
 from .brb03_profiles import DEFAULT_BRB03_CURVE, resolve_brb03_curve_profile
 from .brb03_protocol import MAX_RPM, MIN_RPM
 
+_MAX_RESTORE_ATTEMPTS = 2
+
 # Map Pro/config light_mode IDs (0x11=17 flow, 2=cycle, 3=breath, 4=steady, 5=blink, 6=reactive, 8=refresh)
 # as well as native BRB03 presets (1..8) into valid BRB03 1..8 presets.
 _LIGHT_MODE_TO_BRB03_PRESET = {
@@ -105,11 +107,13 @@ class Brb03SceneController:
         dispatch_control: Callable[[str, dict], bool],
         *,
         foreground_fn: Callable[[], str] = foreground_process_name,
+        verify_restore: bool = False,
         log: Callable[[str], None] | None = None,
     ):
         self._get_config = get_config
         self._get_device_state = get_device_state
         self._dispatch = dispatch_control
+        self._verify_restore = verify_restore
         self._foreground_fn = foreground_fn
         self._log = log or (lambda _msg: None)
         self._active_idx: int | None = None
@@ -118,6 +122,9 @@ class Brb03SceneController:
         self._saved_rgb_effect: dict | None = None
         self._scene_applied: bool = False
         self._restoring: bool = False
+        self._restore_attempts = 0
+        self._restore_sequence = 0
+        self._restore_request: int | None = None
         self._pending_steps: list[tuple[str, dict]] = []
 
     @property
@@ -131,6 +138,8 @@ class Brb03SceneController:
         self._saved_rgb_effect = None
         self._scene_applied = False
         self._restoring = False
+        self._restore_attempts = 0
+        self._restore_request = None
         self._pending_steps.clear()
 
     def _capture_snapshot_if_missing(self, dev_state: dict) -> None:
@@ -141,7 +150,8 @@ class Brb03SceneController:
         if not self._saved_rgb_effect and isinstance(rgb_eff, dict) and rgb_eff:
             self._saved_rgb_effect = dict(rgb_eff)
 
-    def _enqueue_restore(self, cfg) -> None:
+    def _enqueue_restore(self) -> None:
+        self._restore_attempts = 0
         self._pending_steps.clear()
         saved_c = self._saved_cooling or {}
         if saved_c.get('mode') == 'curve':
@@ -193,6 +203,35 @@ class Brb03SceneController:
                 'rgb': tuple(int(c) for c in rgb[:3]),
             }))
 
+    def _finish_restore_step(self) -> None:
+        self._pending_steps.pop(0)
+        self._restore_attempts = 0
+        if not self._pending_steps:
+            self._restoring = False
+            self._scene_applied = False
+            self._saved_cooling = None
+            self._saved_rgb_effect = None
+
+    def on_control_result(self, result: dict) -> None:
+        """Commit a restore step only after the worker verifies the device readback."""
+        if self._restore_request is None:
+            return
+        values = result.get('request_values') or {}
+        if values.get('_scene_restore_request') != self._restore_request:
+            if result.get('ok') is False and not result.get('action'):
+                # The worker clears its queue when the connection is released.
+                self.reset()
+            return
+        if result.get('action') != self._pending_steps[0][0]:
+            return
+        self._restore_request = None
+        if result.get('verified') is True:
+            self._finish_restore_step()
+        elif self._restore_attempts < _MAX_RESTORE_ATTEMPTS:
+            self._log('[BRB03 情景] 恢复回读未通过，保留原配置并等待重试')
+        else:
+            self._log('[BRB03 情景] 恢复失败，已保留原配置快照，请核对设备档位')
+
     def tick(
         self,
         connected: bool,
@@ -208,6 +247,9 @@ class Brb03SceneController:
                 self.reset()
             return None
 
+        if self._restore_request is not None:
+            return None
+
         cfg = self._get_config()
         if cfg is None:
             return None
@@ -217,7 +259,7 @@ class Brb03SceneController:
                 self._active_idx = None
                 self._active_prof = None
                 if self._scene_applied:
-                    self._enqueue_restore(cfg)
+                    self._enqueue_restore()
                     self._log('[BRB03 情景] 已关闭情景联动，准备恢复原配置')
                 else:
                     self._pending_steps.clear()
@@ -244,7 +286,7 @@ class Brb03SceneController:
                     self._active_idx = None
                     self._active_prof = None
                     if self._scene_applied:
-                        self._enqueue_restore(cfg)
+                        self._enqueue_restore()
                         self._log('[BRB03 情景] 已离开情景，恢复原配置')
                     else:
                         self._pending_steps.clear()
@@ -253,6 +295,8 @@ class Brb03SceneController:
                         self._restoring = False
 
         if busy or not self._pending_steps:
+            return None
+        if self._restoring and self._restore_attempts >= _MAX_RESTORE_ATTEMPTS:
             return None
         action, values = self._pending_steps[0]
         if not self._restoring and not self._scene_applied:
@@ -265,15 +309,20 @@ class Brb03SceneController:
                     'brightness': _resolve_brightness(cur_rgb),
                     'rgb': tuple(int(c) for c in (cur_rgb.get('rgb') or [0, 255, 0])[:3]),
                 }
-        if self._dispatch(action, values):
-            self._pending_steps.pop(0)
-            if self._restoring:
-                if not self._pending_steps:
-                    self._restoring = False
-                    self._scene_applied = False
-                    self._saved_cooling = None
-                    self._saved_rgb_effect = None
-            else:
-                self._scene_applied = True
+        if self._restoring and self._verify_restore:
+            self._restore_sequence += 1
+            request = self._restore_sequence
+            if not self._dispatch(action, {**values, '_scene_restore_request': request}):
+                return None
+            self._restore_request = request
+            self._restore_attempts += 1
             return action
-        return None
+
+        if not self._dispatch(action, values):
+            return None
+        if self._restoring:
+            self._finish_restore_step()
+        else:
+            self._pending_steps.pop(0)
+            self._scene_applied = True
+        return action
