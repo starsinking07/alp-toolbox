@@ -2,20 +2,33 @@
 
 Alp 是黑鲨风神 Pro（BRB02）和黑鲨风神（BRB03）的第三方 Windows 散热器工具箱，支持 USB 与蓝牙 BLE 连接。
 
-## 下载 v0.2.2
+## 下载与版本通道（Release vs Beta）
 
-适用于 Windows 10 / 11（64 位）。两种机型均可使用同一个安装包。
+适用于 Windows 10 / 11（64 位），两种机型共用同一个安装包。从 `v0.2.3-beta-1226` 起，**Beta 预发布测试版同步发布至 GitHub Releases（标记为 Pre-release）**。
+
+> **通道定位说明**：
+> - **Release（正式版）不一定是最稳定的**：正式版仅代表阶段性打包快照，发布频率较低，未必包含最新问题修复；
+> - **Beta（预发布测试版）更新最频繁，包含更多新功能与最新修复**：推荐愿意尝鲜或需要最新修复的用户下载使用。软件内「关于 → 更新通道」切换为 **预发布** 即可自动检查 Beta 更新。
+
+### Beta 预发布版 · `v0.2.3-beta-1226`（更新最频繁 · 更多新功能）
+
+- [下载安装包（推荐）](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.3-beta-1226/Alp-toolbox-setup-v0.2.3-beta-1226.exe)
+- [下载便携版](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.3-beta-1226/Alp-toolbox-portable-v0.2.3-beta-1226.zip)
+- [发行说明与 SHA-256](https://github.com/starsinking07/alp-toolbox/releases/tag/v0.2.3-beta-1226) · [本地归档说明](docs/releases/RELEASE-NOTES-v0.2.3-beta-1226.md)
+
+### Release 正式版 · `v0.2.2`（阶段性快照 · 不一定最新/最稳）
 
 - [下载安装包](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.2/Alp-toolbox-setup-v0.2.2-release.exe)
 - [下载便携版](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.2/Alp-toolbox-portable-v0.2.2.zip)
-- [发行说明与 SHA-256](https://github.com/starsinking07/alp-toolbox/releases/tag/v0.2.2) · [隐私与权限说明](PRIVACY.md)
+- [发行说明](https://github.com/starsinking07/alp-toolbox/releases/tag/v0.2.2) · [全部版本列表](https://github.com/starsinking07/alp-toolbox/releases) · [隐私与权限说明](PRIVACY.md)
 
 ## 功能
 
-- **风神 Pro（BRB02）**支持手动档位、智能变频、物理按键跟随、灯效与 USB 屏幕图传。
-- **风神（BRB03）**支持固定档、智享四点温控曲线、CPU／GPU 温源、机身灯带、标志灯和档位灯。可调范围以设备回读为准。
-- **后台和电源保护**由散热器控制、传感器和按需启动的控制面板分工。支持托盘驻留、Windows 睡眠联动和独显休眠保护。
-- **性能浮窗**可从「设置 → 扩展」按需安装，显示帧率、温度及转速。[Alp 扩展中心](https://github.com/starsinking07/alp-toolbox-plugins)
+- **风神 Pro（BRB02）**：支持 USB／BLE、手动档位、主机 19 点智能曲线（自动 / CPU / GPU 温控源）、板载四点曲线、物理按键 4 档跟随、灯效与 USB 屏幕图传。
+- **风神（BRB03）**：支持 USB／BLE、固定档、智享四点温控曲线、CPU／GPU 温源、机身灯带、标志灯和档位灯。可调范围以设备回读为准。
+- **后台和电源保护**：由散热器控制、传感器和按需启动的控制面板分工；支持托盘驻留、Windows 睡眠联动、独显休眠保护、温度墙与智能启停。
+- **扩展插件与外观**：支持实色 / 柔透 / 液态玻璃主题热加载；可在「设置 → 扩展」按需启用内置可选「AI 助手」（默认关闭、自带 API Key 经 DPAPI 加密隔离、修改均需前后对比确认并支持一键撤销）或按需安装「性能浮窗」。[Alp 扩展中心](https://github.com/starsinking07/alp-toolbox-plugins)
+- **整洁安装目录**：新版安装包采用 `app/`、`docs/`、`tools/`、根快捷方式与 `Uninstall.exe` 5 项结构，覆盖升级旧版自动清理残留并迁移旧自启路径。
 
 ## 界面预览
 

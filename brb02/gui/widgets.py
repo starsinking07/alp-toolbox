@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import math
+import time
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter,
                            QPainterPath, QPen, QPixmap, QPolygonF)
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QStyle,
+                               QStyleOptionButton, QStylePainter, QVBoxLayout, QWidget)
+
+from . import motion
+from .theme import DARK, LIGHT, theme_colors
 
 
 def temp_color(temp, dark=False) -> str:
@@ -92,11 +97,21 @@ def draw_icon_pixmap(kind: str, size: int, color: str,
         p.drawLine(QPointF(-7.5 * u, 0.2 * u), QPointF(-3.5 * u, 0.2 * u))
         p.drawEllipse(QPointF(5 * u, -1.2 * u), 1.15 * u, 1.15 * u)
         p.drawEllipse(QPointF(7.2 * u, 1.6 * u), 1.15 * u, 1.15 * u)
+    elif k == 'usb':
+        # USB 三叉标志：主干顶端箭头，侧枝分别以圆点和方块收尾。
+        p.drawLine(QPointF(0, 6 * u), QPointF(0, -9 * u))
+        p.drawPolyline([QPointF(-2.5 * u, -6 * u), QPointF(0, -9 * u),
+                        QPointF(2.5 * u, -6 * u)])
+        p.drawPolyline([QPointF(0, 4 * u), QPointF(-6 * u, -u), QPointF(-6 * u, -4 * u)])
+        p.drawPolyline([QPointF(0, u), QPointF(6 * u, -3 * u), QPointF(6 * u, -5 * u)])
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(0, 8 * u), 1.7 * u, 1.7 * u)
+        p.drawEllipse(QPointF(-6 * u, -4 * u), 1.1 * u, 1.1 * u)
+        p.drawRect(QRectF(5 * u, -7 * u, 2 * u, 2 * u))
     elif k == 'bluetooth':
-        p.drawLine(QPointF(-2 * u, -8 * u), QPointF(4.5 * u, -3.5 * u))
-        p.drawLine(QPointF(4.5 * u, -3.5 * u), QPointF(-4 * u, 3 * u))
-        p.drawLine(QPointF(-4 * u, 3 * u), QPointF(4 * u, 8 * u))
-        p.drawLine(QPointF(-2 * u, 8 * u), QPointF(-2 * u, -8 * u))
+        p.drawPolyline([QPointF(-6 * u, -5 * u), QPointF(5 * u, 4 * u),
+                        QPointF(0, 9 * u), QPointF(0, -9 * u),
+                        QPointF(5 * u, -4 * u), QPointF(-6 * u, 5 * u)])
     elif k == 'wifi_off':
         p.drawEllipse(QPointF(0, 2 * u), 8 * u, 8 * u)
         p.drawLine(QPointF(-9 * u, -8 * u), QPointF(9 * u, 9 * u))
@@ -189,6 +204,15 @@ def draw_icon_pixmap(kind: str, size: int, color: str,
         p.drawPolyline([QPointF(-6 * u, 1 * u), QPointF(-2.5 * u, 1 * u),
                         QPointF(-0.5 * u, -3 * u), QPointF(2 * u, 3 * u),
                         QPointF(4 * u, -1 * u), QPointF(6 * u, -1 * u)])
+    elif k == 'ai':                        # four-point sparkle + secondary star
+        star = QPainterPath(QPointF(-1 * u, -8.5 * u))
+        star.quadTo(QPointF(-1 * u, -1 * u), QPointF(6.5 * u, -1 * u))
+        star.quadTo(QPointF(-1 * u, -1 * u), QPointF(-1 * u, 6.5 * u))
+        star.quadTo(QPointF(-1 * u, -1 * u), QPointF(-8.5 * u, -1 * u))
+        star.quadTo(QPointF(-1 * u, -1 * u), QPointF(-1 * u, -8.5 * u))
+        p.drawPath(star)
+        p.drawLine(QPointF(5.5 * u, 4 * u), QPointF(5.5 * u, 8.2 * u))
+        p.drawLine(QPointF(3.4 * u, 6.1 * u), QPointF(7.6 * u, 6.1 * u))
     p.end()
     pm.setDevicePixelRatio(dpr)
     pm._icon_meta = (kind, size, color, dpr)
@@ -228,6 +252,7 @@ class Badge(QWidget):
         self.active = active
         self.icon_kind = icon_kind
         self.setObjectName('TitleBadgeActive' if active else 'TitleBadge')
+        self.setAttribute(Qt.WA_StyledBackground, True)
         h = QHBoxLayout(self)
         h.setContentsMargins(14, 7, 14, 7)
         h.setSpacing(7)
@@ -247,21 +272,23 @@ class Badge(QWidget):
         h.addWidget(self.text_lbl)
 
     def _color(self):
-        if self.active:
-            return '#ff4b26' if self.dark else '#2f6df6'
-        return '#98a2b3'
+        from .theme import theme_colors
+        colors = theme_colors(self.dark)
+        return colors['primary'] if self.active else colors['muted_fg']
 
     def set_state(self, text: str, active: bool, icon_kind: str | None = None, dark: bool | None = None):
         if dark is not None:
             self.dark = dark
         kind = icon_kind or self.icon_kind
-        cur = (text, active, kind, self.dark)
+        self.active = active
+        color = self._color()
+        cur = (text, active, kind, self.dark, color)
         if cur == getattr(self, '_last', None):
             return
         self._last = cur
         if self.text_lbl.text() != text:
             self.text_lbl.setText(text)
-        style_key = (active, kind, self.dark)
+        style_key = (active, kind, self.dark, color)
         if style_key != getattr(self, '_last_style', None):
             self._last_style = style_key
             self.active = active
@@ -269,9 +296,9 @@ class Badge(QWidget):
             self.setObjectName('TitleBadgeActive' if active else 'TitleBadge')
             self.icon_lbl.setVisible(bool(kind))
             if kind:
-                self.icon_lbl.setPixmap(draw_icon_pixmap(kind, 15, self._color()))
+                self.icon_lbl.setPixmap(draw_icon_pixmap(kind, 15, color))
             self.text_lbl.setStyleSheet(
-                f'background: transparent; font-size: 13px; font-weight: 600; color: {self._color()};')
+                f'background: transparent; font-size: 13px; font-weight: 600; color: {color};')
             self.style().unpolish(self)
             self.style().polish(self)
 
@@ -464,11 +491,27 @@ class SemiGauge(QWidget):
         self.update()
 
     def paintEvent(self, ev):
+        from .theme import active_theme, theme_colors
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        t = QColor('#1a2029' if self.dark else '#edf2f9')
-        muted = QColor('#98a2b3' if self.dark else '#66758a')
+        pack = active_theme()
+        colors = theme_colors(self.dark)
+        _TRACKS = {
+            'cyberpunk2077': QColor(36, 150, 214, 150),
+            'doro': QColor('#f1dfe7'),
+            'maodie': QColor('#ead8c2'),
+            'miku-01': QColor('#cceceb'),
+            'xiaoba': QColor('#d6edf7'),
+            'shinchan': QColor('#fde0a6'),
+        }
+        if pack is not None and pack.id in _TRACKS:
+            t = _TRACKS[pack.id]
+        elif pack is not None:
+            t = QColor(colors['muted'])
+        else:
+            t = QColor('#1a2029' if self.dark else '#edf2f9')
+        muted = QColor(colors['muted_fg'])
         cx = w / 2
         arc_cy = h - 26                    # 圆心在下方, 弧是上半圆
         r = min(w / 2 - 26, (h - 78) / 2 + 20)
@@ -477,7 +520,7 @@ class SemiGauge(QWidget):
         p.setFont(f)
         p.setPen(muted)
         if self.icon_kind:
-            ic_color = '#2f6df6' if not self.dark else '#ff4b26'
+            ic_color = colors['primary']
             ic_key = (self.icon_kind, ic_color)
             if getattr(self, '_cached_ic_key', None) != ic_key:
                 self._cached_ic_key = ic_key
@@ -487,11 +530,12 @@ class SemiGauge(QWidget):
         p.drawText(QRectF(0, 8, w, 18), Qt.AlignCenter, self.title)
         # 背景弧: 上半圆 = 从 180° 顺时针走 180° (Qt: 负跨度)
         rect = QRectF(cx - r, arc_cy - r, r * 2, r * 2)
-        p.setPen(_pen(t, 10))
+        arc_w = 11 if (pack is not None and pack.id == 'cyberpunk2077') else 10
+        p.setPen(_pen(t, arc_w))
         p.drawArc(rect, 180 * 16, -180 * 16)
         ratio = max(0.0, min(1.0, self._anim_value / 100.0))
         if ratio > 0.004:
-            p.setPen(_pen(QColor(self.color), 10))
+            p.setPen(_pen(QColor(self.color), arc_w))
             p.drawArc(rect, 180 * 16, int(-180 * 16 * ratio))
         # 数字 (弧内, Manrope 半粗 + 等宽数字); 无数据时画脉冲骨架块 (§9)
         if self.value is None:
@@ -591,23 +635,23 @@ class FanIcon(QWidget):
 
 
 class Toggle(QWidget):
-    """iOS 风格开关 (对应原版 ToggleSwitch)。"""
+    """开关的主题色随滑块在轨道内展开与收回。"""
 
     toggled = None
 
-    def __init__(self, checked=False, color='#2f6df6', parent=None):
+    def __init__(self, checked=False, color=LIGHT['primary'], parent=None):
         super().__init__(parent)
         self.checked = checked
         self.color = QColor(color)
+        self._dark = False
         self._pos = 1.0 if checked else 0.0
         self._anim_start = self._pos
         self._anim_target = self._pos
-        self._anim_t0 = 0.0
-        self._anim_ms = 150
         self._timer = QTimer(self)
-        self._timer.timeout.connect(self._animate)
+        self._animation = motion.FrameAnimation(self, self._set_position, timer=self._timer)
         self.setFixedSize(46, 26)
         self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
 
     def isChecked(self):
         return self.checked
@@ -618,24 +662,26 @@ class Toggle(QWidget):
             self.sync_motion()
 
     def sync_motion(self):
-        import time as _t
-        from . import motion
         target = 1.0 if self.checked else 0.0
-        if motion.reduced_motion() or not self.isVisible():
-            self._timer.stop()
-            self._pos = target
-            self._anim_start = target
+        if motion.reduced_motion() or not motion.visible_for_motion(self):
+            self._snap_to(target)
+        elif abs(self._pos - target) <= 1e-4:
+            if self._timer.isActive():
+                self._snap_to(target)
+        elif self._anim_target != target or not self._timer.isActive():
+            self._anim_start = self._pos
             self._anim_target = target
-            self.update()
-        elif abs(self._pos - target) > 1e-4 or self._timer.isActive():
-            if self._anim_target != target or not self._timer.isActive():
-                base_ms = max(1, motion.duration(motion.MS_MICRO))
-                self._anim_start = self._pos
-                self._anim_target = target
-                self._anim_ms = max(60, int(round(base_ms * max(0.2, abs(target - self._pos)))))
-                self._anim_t0 = _t.monotonic()
-            if not self._timer.isActive():
-                self._timer.start(16)
+            ms = max(60, round(motion.MS_MICRO * abs(target - self._pos)))
+            self._animation.start(self._anim_start, target, ms)
+
+    def _snap_to(self, target):
+        self._animation.stop()
+        self._anim_start = self._anim_target = target
+        self._set_position(target)
+
+    def _set_position(self, position):
+        self._pos = position
+        self.update()
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -643,48 +689,228 @@ class Toggle(QWidget):
 
     def hideEvent(self, ev):
         super().hideEvent(ev)
-        self.sync_motion()
+        self._snap_to(float(self.checked))
 
     def set_dark(self, dark: bool, accent: str | None = None):
-        self.color = QColor(accent or ('#ff4b26' if dark else '#2f6df6'))
+        self._dark = bool(dark)
+        primary = theme_colors(self._dark, accent or 'default')['primary']
+        self.color = QColor(accent if accent and accent.startswith('#') else primary)
         self.update()
 
     def mousePressEvent(self, ev):
+        self._toggle()
+
+    def keyPressEvent(self, ev):
+        if ev.key() not in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter) or not self.isEnabled():
+            return super().keyPressEvent(ev)
+        if not ev.isAutoRepeat():
+            self._toggle()
+        ev.accept()
+
+    def _toggle(self):
+        if not self.isEnabled():
+            return
         self.setChecked(not self.checked)
         if self.toggled:
             self.toggled(self.checked)
-
-    def _animate(self):
-        import time as _t
-        from . import motion
-        u = min(1.0, max(0.0, (_t.monotonic() - self._anim_t0) * 1000.0 / max(1, self._anim_ms)))
-        if u >= 1.0:
-            self._pos = self._anim_target
-            self._timer.stop()
-        else:
-            eased = motion.ease(motion.EASE_SIGNATURE).valueForProgress(u)
-            self._pos = self._anim_start + (self._anim_target - self._anim_start) * eased
-        self.update()
 
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         t = max(0.0, min(1.0, self._pos))
-        off = QColor('#d5dae3')
-        on = QColor(self.color)
-        track = QColor(
-            round(off.red() + (on.red() - off.red()) * t),
-            round(off.green() + (on.green() - off.green()) * t),
-            round(off.blue() + (on.blue() - off.blue()) * t),
-        )
+        track_rect = QRectF(0, 0, w, h)
+        if self.hasFocus():
+            ring = track_rect.adjusted(1.25, 1.25, -1.25, -1.25)
+            p.setPen(QPen(self.color, 1.5))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(ring, ring.height() / 2, ring.height() / 2)
+            track_rect.adjust(3.25, 3.25, -3.25, -3.25)
+        track = QPainterPath()
+        track.addRoundedRect(track_rect, track_rect.height() / 2, track_rect.height() / 2)
+        off = QColor((DARK if self._dark else LIGHT)['input'])
+        p.fillPath(track, self.color if t == 1.0 else off)
+
+        center = QPointF(h / 2 + (w - h) * t, h / 2)
         p.setPen(Qt.NoPen)
-        p.setBrush(track)
-        p.drawRoundedRect(QRectF(0, 0, w, h), h / 2, h / 2)
-        knob_r = h - 8
-        x = 4 + (w - h) * t
-        p.setBrush(QColor('white'))
-        p.drawEllipse(QPointF(x + knob_r / 2, h / 2), knob_r / 2, knob_r / 2)
+        radius = h / 2 - 4
+        width = radius
+        if 0.0 < t < 1.0:
+            ink_radius = math.hypot(max(center.x(), w - center.x()), center.y()) * t
+            p.save()
+            p.setClipPath(track)
+            p.setBrush(self.color)
+            p.drawEllipse(center, ink_radius, ink_radius)
+            p.restore()
+            if not motion.reduced_motion():
+                width *= 1.0 - 0.12 * (4.0 * t * (1.0 - t))
+        p.setBrush(QColor(LIGHT['card']))
+        p.drawEllipse(center, width, radius)
+
+
+class CopyButton(QPushButton):
+    """标准按钮语义，复制成功后在固定内容区域内滚动反馈。"""
+
+    _ICON_SIZE = 14
+    _ICON_GAP = 6
+    _COPIED_TEXT = '已复制'
+
+    def __init__(self, text: str = '', parent=None):
+        super().__init__(text, parent)
+        self._colors = LIGHT
+        self._copied = False
+        self._copied_text = self._COPIED_TEXT
+        self._progress = 0.0
+        self._hold_ms = 0
+        self._expires_at = None
+        self._animation = motion.FrameAnimation(self, self._on_frame)
+        self._animation.finished.connect(self._finish_transition)
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.timeout.connect(self._reset_feedback)
+
+    def set_dark(self, dark: bool, accent: str | None = None):
+        self._colors = theme_colors(dark, accent or 'default')
+        self.update()
+
+    def trigger_copied(self, copied_text: str = '已复制', hold_ms: int = 1500):
+        self._hold_timer.stop()
+        self._copied_text = copied_text
+        self._hold_ms = max(0, hold_ms)
+        self._expires_at = None
+        self._copied = True
+        self._transition()
+
+    def _transition(self):
+        target = float(self._copied)
+        ms = motion.duration(motion.MS_MICRO)
+        if not ms or not motion.visible_for_motion(self) or self._progress == target:
+            self._animation.stop()
+            self._progress = target
+            self._finish_transition()
+            return
+        self._animation.start(self._progress, target, ms)
+
+    def _on_frame(self, progress):
+        self._progress = progress
+        self.update()
+
+    def _finish_transition(self, *, start_hold=True):
+        if self._copied and self._expires_at is None:
+            self._expires_at = time.monotonic() + self._hold_ms / 1000
+            if start_hold and motion.visible_for_motion(self):
+                # The single expiry also restores the caption in reduced motion.
+                self._hold_timer.start(self._hold_ms)
+        self.update()
+
+    def _reset_feedback(self):
+        self._copied = False
+        self._expires_at = None
+        self._transition()
+
+    def sync_motion(self):
+        if motion.reduced_motion() or not motion.visible_for_motion(self):
+            self._animation.stop()
+            self._progress = float(self._copied)
+            self._finish_transition()
+
+    def hideEvent(self, ev):
+        super().hideEvent(ev)
+        self._hold_timer.stop()
+        self._animation.stop()
+        self._progress = float(self._copied)
+        self._finish_transition(start_hold=False)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self._expires_at is not None and motion.visible_for_motion(self):
+            remaining = math.ceil((self._expires_at - time.monotonic()) * 1000)
+            if remaining > 0:
+                self._hold_timer.start(remaining)
+            else:
+                self._copied = False
+                self._progress = 0.0
+                self._expires_at = None
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        metrics = self.fontMetrics()
+        feedback_width = metrics.horizontalAdvance(self._COPIED_TEXT) - metrics.horizontalAdvance(self.text())
+        size.setWidth(size.width() + self._ICON_SIZE + self._ICON_GAP + max(0, feedback_width))
+        return size
+
+    def paintEvent(self, ev):
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        content = self.style().subElementRect(QStyle.SE_PushButtonContents, option, self)
+        text = option.text
+        option.text = ''
+        option.icon = QIcon()
+        p = QStylePainter(self)
+        p.drawControl(QStyle.CE_PushButton, option)
+
+        metrics = self.fontMetrics()
+        icon_space = self._ICON_SIZE + self._ICON_GAP
+        preferred_width = max(metrics.horizontalAdvance(text), metrics.horizontalAdvance(self._COPIED_TEXT))
+        width = max(0, min(preferred_width, content.width() - icon_space))
+        left = content.x() + (content.width() - width - icon_space) // 2
+        p.setClipRect(content)
+        p.save()
+        p.translate(left + self._ICON_SIZE / 2, content.y() + content.height() / 2)
+        scale = min(1.0, content.height() / self._ICON_SIZE)
+        p.scale(scale, scale)
+        self._draw_icon(p)
+        p.restore()
+
+        height = min(content.height(), metrics.height() + 2)
+        option.rect = QRect(left + icon_space, content.y() + (content.height() - height) // 2, width, height)
+        p.setClipRect(option.rect, Qt.IntersectClip)
+        t = self._progress
+        if t < 1.0:
+            option.text = metrics.elidedText(text, Qt.ElideRight, width)
+            p.save()
+            p.translate(0, -height * t)
+            p.drawControl(QStyle.CE_PushButtonLabel, option)
+            p.restore()
+        if t > 0.0:
+            option.text = metrics.elidedText(self._copied_text, Qt.ElideRight, width)
+            p.translate(0, height * (1.0 - t))
+            p.drawControl(QStyle.CE_PushButtonLabel, option)
+
+    def _draw_icon(self, p):
+        t = self._progress
+        fg = QColor(self._colors['fg' if self.isEnabled() else 'muted_fg'])
+        ok = QColor(self._colors['ok'])
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(Qt.NoBrush)
+        if t < 1.0:
+            p.save()
+            p.setOpacity(1.0 - t)
+            p.setPen(_pen(fg, 1.4))
+            # The top and left edges belong to the sheet behind the front one.
+            back = QPainterPath(QPointF(2.5, -3.5))
+            back.lineTo(2.5, -5)
+            back.quadTo(2.5, -6.5, 1, -6.5)
+            back.lineTo(-4, -6.5)
+            back.quadTo(-5.5, -6.5, -5.5, -5)
+            back.lineTo(-5.5, 1)
+            back.quadTo(-5.5, 2.5, -4, 2.5)
+            back.lineTo(-2.5, 2.5)
+            p.drawPath(back)
+            p.restore()
+
+        sheet = ((-2.5, 0.5), (-2.5, -3.5), (5.5, -3.5), (5.5, 5.5), (-2.5, 5.5), (-2.5, 0.5))
+        check = ((-5, 0), (-3.4, 1.6), (-1.5, 3.5), (1, 1), (3.5, -1.5), (5.5, -3.5))
+        points = [QPointF(x + (u - x) * t, y + (v - y) * t)
+                  for (x, y), (u, v) in zip(sheet, check)]
+        path = QPainterPath(points[0])
+        for before, corner, after in zip(points, points[1:], points[2:]):
+            path.lineTo(corner + (before - corner) * 0.16)
+            path.quadTo(corner, corner + (after - corner) * 0.16)
+        path.lineTo(points[-1])
+        ink = QColor(*(round(a + (b - a) * t) for a, b in zip(fg.getRgb()[:3], ok.getRgb()[:3])))
+        p.setPen(_pen(ink, 1.4 + 0.3 * t))
+        p.drawPath(path)
 
 
 def style_combo_popup(combo, t):

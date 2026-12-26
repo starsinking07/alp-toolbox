@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from . import motion
 from .glass import GlassFrame
 from .widgets import draw_icon_pixmap
 
@@ -262,7 +263,9 @@ class ExtensionsPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
 
-        toolbar = QHBoxLayout()
+        toolbar_host = QWidget(self)
+        toolbar = QHBoxLayout(toolbar_host)
+        toolbar.setContentsMargins(0, 0, 0, 0)
         toolbar.setSpacing(8)
         self.search_input = QLineEdit()
         self.search_input.setObjectName('ExtSearch')
@@ -297,7 +300,12 @@ class ExtensionsPanel(QWidget):
         self.btn_check_updates.setFixedHeight(34)
         self.btn_check_updates.setCursor(Qt.PointingHandCursor)
         toolbar.addWidget(self.btn_check_updates)
-        root.addLayout(toolbar)
+        root.addWidget(toolbar_host)
+        self.filter_slide = motion.attach_selection_slide(
+            toolbar_host, self.filter_group, radius=14, paint_at_rest=False,
+            border_width=1.6, fill_alpha=(24, 32),
+        )
+        self.filter_slide.slidingChanged.connect(self._set_filter_sliding)
 
         self.cards_layout = QVBoxLayout()
         self.cards_layout.setContentsMargins(0, 0, 0, 0)
@@ -320,6 +328,11 @@ class ExtensionsPanel(QWidget):
         self.empty_card.hide()
         root.addWidget(self.empty_card)
         root.addStretch(1)
+
+    def _set_filter_sliding(self, sliding: bool) -> None:
+        for button in self.filter_buttons.values():
+            button.setProperty('selectionSliding', sliding)
+            _repolish(button)
 
     def current_filter(self) -> str:
         for key, btn in self.filter_buttons.items():

@@ -10,6 +10,12 @@ import queue
 import threading
 import time
 from . import brb03_protocol as wire
+from .device_models import ble_direct_target
+
+
+class Brb03RxPending(ValueError):
+    """A BLE notification won the race with a write that never started."""
+    brb03_write_sent = False
 
 
 class Brb03BLE:
@@ -17,6 +23,7 @@ class Brb03BLE:
         self.cancel = cancel if cancel is not None else threading.Event()
         self._rx = queue.Queue(maxsize=128)
         self._decoder = wire.ReceiveBuffer()
+        self._rx_lock = threading.Lock()
         self.last_heartbeat = None
         self.last_heartbeat_at = None
         self._overflow = threading.Event()
@@ -31,6 +38,7 @@ class Brb03BLE:
         self._write_char = None
         self._notify_char = None
         self._loop = asyncio.new_event_loop()
+        self._write_lock = asyncio.Lock()
         self._thread = threading.Thread(target=self._loop_main, name='BRB03-BLE', daemon=True)
         self._thread.start()
 
@@ -93,7 +101,7 @@ class Brb03BLE:
             verify_gap = (getattr(device, 'name', None) != wire.DEVICE_NAME or
                           isinstance(getattr(device,'details',None),dict) and device.details.get('alp_source')=='windows_paired')
         elif address is not None:
-            selected = address
+            selected = ble_direct_target(address)
         else:
             devices = await scanner.discover(timeout=min(6.0, timeout), return_adv=True)
             matches = [dev for dev, advert in devices.values()
@@ -154,13 +162,36 @@ class Brb03BLE:
             await self._disconnect()
             raise
 
+    def has_pending_rx(self) -> bool:
+        with self._rx_lock:
+            return bool(self._decoder.pending)
+
+    def take_pending_rx(self) -> bytes:
+        return self._take_pending_rx_for(None)
+
+    def _take_pending_rx_for(self, command: int | None) -> bytes:
+        with self._rx_lock:
+            pending = self._decoder.pending
+            if command is not None and (len(pending) < 3 or pending[2] != command):
+                return b''
+            tail = bytes(pending)
+            pending.clear()
+            return tail
+
     def _on_rx(self, _characteristic, data):
         if self._closed:
             return
         if self.trace is not None: self.trace.frame('rx', data, layer='ble_notification')
+        # Publish completed frames before the worker can observe an empty tail.
+        with self._rx_lock:
+            self._queue_notification(data)
+
+    def _queue_notification(self, data):
         try:
             for frame in self._decoder.feed(data):
                 if frame.command == 0x06:
+                    if frame.checksum_kind == 'invalid' or wire.parse_heartbeat(frame.payload) is None:
+                        continue
                     # The device reports every second even while the UI is idle.
                     # Preserve only its latest report; never fill the reply queue.
                     self.last_heartbeat = frame
@@ -196,20 +227,37 @@ class Brb03BLE:
         if self._overflow.is_set():
             raise BufferError('BRB03 蓝牙接收缓冲已满，请重新连接')
 
-    def write(self, data):
+    def write(self, data, *, require_idle_rx=False):
         self._check_connection()
         data = bytes(data)
         # Normal write frames are <= 20B (queries, fixed cooling, RGB/gear lights, 0x15/0x16 streams).
         if len(data) > 20:
             raise ValueError('BRB03 蓝牙实验入口不发送长帧')
-        self._run(self._write(data), 5)
+        try:
+            self._run(self._write(data, require_idle_rx), 5)
+        except TimeoutError as error:
+            # A disconnect callback or RX overflow can race the GATT deadline.
+            self._check_connection()
+            if self.trace is not None:
+                self.trace.error('ble_write_timeout', error, command=f'0x{data[2]:02X}')
+            raise
         return len(data)
 
-    async def _write(self, data):
+    async def _write(self, data, require_idle_rx=False):
         # Serialized with callbacks on the BLE loop: stale partial notifications
         # cannot bridge the next command's send boundary.
-        self._decoder.pending.clear()
-        await self._client.write_gatt_char(self._write_char, data, response=True)
+        # A cancelled WinRT write can still be unwinding after _run times out.
+        async with self._write_lock:
+            self._check_connection()
+            with self._rx_lock:
+                if require_idle_rx:
+                    # A notification raced the session's last drain. Leave it
+                    # intact for the next drain and never send a stale decision.
+                    if self._decoder.pending or not self._rx.empty():
+                        raise Brb03RxPending('BRB03 发送前收到新数据，未发送，请重试')
+                else:
+                    self._decoder.pending.clear()
+            await self._client.write_gatt_char(self._write_char, data, response=True)
 
     def read(self, timeout_ms):
         self._check_connection()

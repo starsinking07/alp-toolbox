@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainterPath, QPixmap, QRegion
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QPushButton,
@@ -22,20 +23,25 @@ from brb02.overlay_extension import overlay_extension_binary
 
 _ORIG_OVERLAY_EXTENSION_BINARY = overlay_extension_binary
 
-from .theme import appearance_colors, build_palette, build_qss, temp_color, theme_colors
-from .appearance import AppearanceShell
+from .theme import (active_theme, appearance_colors, build_palette, build_qss, set_active_theme,
+                    temp_color, theme_colors)
+from .theme_store import ThemeStore, migrate_legacy_theme_config
+from .appearance import AppearanceShell, load_theme_image
+from .gear_slider import GearSlider
 from .glass import paint_glass
 from .device_integration import LIGHTS_KEY
+from brb02.ai_assistant import AI_PAGE_KEY
 from . import motion
-from .widgets import Badge, FanIcon, Toggle, nav_icon, style_combo_popup
+from .widgets import Badge, CopyButton, FanIcon, Toggle, nav_icon, style_combo_popup
 from .pages import (AboutPage, ButtonPage, ControlPage, CurvePage, DevicePage,
-                    ScreenPage, StatusPage, MAX_RPM)
+                    ScreenPage, StatusPage, MAX_RPM, brb02_mode_text)
 
 APP_NAME = 'Alp 工具箱'
 DOCK_COLLAPSED = 64      # §2: w-16
 DOCK_EXPANDED = 192     # §2: 192px
 
 NAV = [('状态', 'status', 'status'), ('曲线', 'curve', 'curve'),
+       ('灯效', LIGHTS_KEY, 'light'),
        ('按键', 'buttons', 'buttons'),
        ('屏幕', 'screen', 'screen'),
        ('设置', 'control', 'control'), ('设备', 'devices', 'devices')]
@@ -49,6 +55,17 @@ def _make_app_icon(color='#2f6df6') -> QIcon:
 def _style_refresh(w: QWidget):
     w.style().unpolish(w)
     w.style().polish(w)
+
+
+def _release_theme(owner, temporary):
+    if owner[0] is not None and active_theme() is owner[0]:
+        set_active_theme(None)
+    owner[0] = None
+    if temporary is not None:
+        try:
+            temporary.cleanup()
+        except OSError as exc:
+            LOGBUF.write(f'[主题] 无法释放模拟主题目录：{exc}')
 
 
 class TitleBar(QWidget):
@@ -118,48 +135,61 @@ class TitleBar(QWidget):
         self._max()
 
     def on_status(self, st: dict, dark: bool):
-        self.badge_rpm.set_state(f"{st.get('rpm', 0)} RPM", False, 'fan', dark)
+        rpm = None if st.get('pending') else st.get('rpm')
+        self.badge_rpm.set_state(f'{rpm} RPM' if rpm is not None else '-- RPM', False, 'fan', dark)
 
     def on_conn(self, ok: bool):
+        channel = getattr(self.win.worker.device, 'conn_type', None)
+        icon = {'usb': 'usb', 'ble': 'bluetooth'}.get(channel, 'devices')
         self.badge_conn.set_state('已连接' if ok else '离线', ok,
-                                  'usb' if ok else 'wifi_off', self.win.cfg.dark)
+                                  icon if ok else 'wifi_off', self._dark())
 
     def on_mode(self, smart: bool):
         if getattr(self.win.worker.device, 'model_id', '') == 'BRB03':
             from brb02.brb03_cooling import mode_text
-            self.badge_mode.set_state(mode_text(getattr(self.win.worker.device, 'last_cooling', None)), False, 'sparkles', self.win.cfg.dark)
+            self.badge_mode.set_state(mode_text(getattr(self.win.worker.device, 'last_cooling', None)), False,
+                                      'sparkles', self._dark())
             return
         follow = (getattr(self.win.worker.device, 'model_id', '') == 'BRB02'
                   and self.win.cfg.button_follow_enabled)
-        mode = '物理按键跟随' if follow else '智能变频' if smart else '手动模式'
-        self.badge_mode.set_state(mode, smart or follow, 'sparkles', self.win.cfg.dark)
+        mode = brb02_mode_text(self.win.cfg)
+        self.badge_mode.set_state(mode, smart or follow, 'sparkles', self._dark())
+
+    def _dark(self):
+        pack = active_theme()
+        return pack.dark if pack is not None else self.win.cfg.dark
 
     def on_temps(self, cpu, gpu, dark: bool):
         t = max(cpu or 0, gpu or 0)
         self.win.last_temp = t
         self.badge_temp.set_state(f'{t:.0f}°C' if t else '--°C', False, 'thermometer', dark)
+        if active_theme() is not None:
+            self._temperature_color(t, dark)
 
     def set_dark(self, dark: bool):
         for b in (self.badge_conn, self.badge_mode, self.badge_rpm):
             b.set_dark(dark)
         t = getattr(self.win, 'last_temp', 0) or 0
         self.badge_temp.set_dark(dark)
+        self._temperature_color(t, dark)
+        self.on_status({'rpm': self.win.last_rpm, 'pending': self.win._rpm_pending}, dark)
+        self._apply_win_btn_style()   # 窗口按钮字形颜色随主题
+
+    def _temperature_color(self, temperature, dark):
         self.badge_temp.text_lbl.setStyleSheet(
             f'background: transparent; font-size: 13px; font-weight: 700;'
-            f' color: {temp_color(t, dark)};')
-        self.badge_rpm.set_state(f'{self.win.last_rpm} RPM', False, 'fan', dark)
-        self._apply_win_btn_style()   # 窗口按钮字形颜色随主题
+            f' color: {temp_color(temperature, dark)};')
 
 
 class Sidebar(QWidget):
     """悬浮圆角面板: 图标导航, 激活项药丸高亮。"""
 
     ICON_KIND = {LIGHTS_KEY: 'light', 'status': 'status', 'curve': 'curve', 'control': 'control',
-                 'buttons': 'buttons',
-                 'screen': 'screen', 'devices': 'devices', ABOUT_KEY: 'about'}
+                 'buttons': 'buttons', 'screen': 'screen', 'devices': 'devices',
+                 AI_PAGE_KEY: 'ai', ABOUT_KEY: 'about'}
     LABEL = {LIGHTS_KEY: '灯效', 'status': '状态', 'curve': '曲线', 'control': '设置',
-             'buttons': '按键',
-             'screen': '屏幕', 'devices': '设备', ABOUT_KEY: '关于'}
+             'buttons': '按键', 'screen': '屏幕', 'devices': '设备',
+             AI_PAGE_KEY: 'AI 助手', ABOUT_KEY: '关于'}
 
     def __init__(self, win: 'MainWindow'):
         super().__init__(win)
@@ -180,11 +210,10 @@ class Sidebar(QWidget):
         v.addSpacing(18)
 
         # Keep the highlight directly beneath the currently selected button.
-        self.indicator = QWidget(self)
+        self.indicator = motion.NavIndicator(self)
         self.indicator.setObjectName('NavIndicator')
-        self.indicator.setAttribute(Qt.WA_StyledBackground, True)
-        self.indicator.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.indicator.hide()
+        self._indicator_button = None
 
         self.nav_group = QButtonGroup(self)
         self.nav_btns = []
@@ -192,13 +221,13 @@ class Sidebar(QWidget):
             b = self._make_btn(name, key, kind)
             v.addWidget(b)
             self.nav_btns.append(b)
-            if key == 'curve':
-                lights = self._make_btn('灯效', LIGHTS_KEY, 'light')
-                lights.hide()
-                lights.setEnabled(False)
-                v.addWidget(lights)
-                self.nav_btns.append(lights)
         v.addStretch(1)
+        # Keep theme art outside the layout so the navigation positions stay fixed.
+        self.art_label = QLabel(self)
+        self.art_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.art_label.setScaledContents(True)
+        self.art_label.hide()
+        self._art_pack = None
         self.nav_btns.append(self._make_btn('关于', ABOUT_KEY, 'about'))
         v.addWidget(self.nav_btns[-1])
         self.btn_toggle = QPushButton('»')
@@ -234,14 +263,47 @@ class Sidebar(QWidget):
 
     def apply_theme(self, dark: bool):
         self.dark = dark
-        liquid = self.win.cfg.appearance_card_style == 'liquid'
+        pack = active_theme()
+        liquid = (pack.card_style if pack is not None else self.win.cfg.appearance_card_style) == 'liquid'
         colors = appearance_colors(dark, self.win.appearance_accent(), liquid=liquid)
+        self.indicator.set_color(colors['nav_indicator'])
         active = colors['primary']
-        inactive = colors['muted_fg'] if liquid else '#98a2b3'
+        inactive = colors['muted_fg'] if liquid or pack is not None else '#98a2b3'
         for b in self.nav_btns:
             motion.cancel_icon_pop(b)
             kind = self.ICON_KIND[b._page_key]
             b.setIcon(nav_icon(kind, active if b.isChecked() else inactive, 21))
+        if pack is not self._art_pack:
+            self._art_pack = pack
+            path = pack.sidebar_art_path if pack is not None else ''
+            pixmap = QPixmap.fromImage(load_theme_image(path)) if path else QPixmap()
+            self.art_label.setPixmap(pixmap)
+        self._sync_art_position()
+
+    def _sync_art_position(self):
+        art = self.art_label
+        pixmap = art.pixmap()
+        if pixmap.isNull():
+            art.hide()
+            return
+        layout = self.layout()
+        layout.activate()
+        footer = self.nav_btns[-1]
+        main = next((b for b in reversed(self.nav_btns[:-1]) if not b.isHidden()), self.nav_btns[0])
+        margin = layout.spacing()
+        top = main.geometry().bottom() + 1 + margin
+        bottom = footer.y() - margin
+        margins = layout.contentsMargins()
+        width = self.width() - margins.left() - margins.right()
+        space = QSize(width, bottom - top)
+        if space.isEmpty():
+            art.hide()
+            return
+        size = pixmap.size().scaled(space, Qt.KeepAspectRatio).expandedTo(QSize(1, 1))
+        art.setGeometry(margins.left() + (width - size.width()) // 2,
+                        top + (space.height() - size.height()) // 2,
+                        size.width(), size.height())
+        art.show()
 
     def paintEvent(self, event):
         paint_glass(self, 20)
@@ -250,6 +312,7 @@ class Sidebar(QWidget):
     def mark(self, key: str):
         btn = next((b for b in self.nav_btns if b._page_key == key and not b.isHidden()), None)
         if btn is None:
+            self._indicator_button = None
             motion.cancel_nav_indicator(self.indicator)
             self.indicator.hide()
             return
@@ -270,32 +333,49 @@ class Sidebar(QWidget):
         # 滑块与按钮同框对齐 (旧版多加了 +11 导致滑块整体右偏 11px)
         return QRect(pos.x(), pos.y(), max(24, self.width() - 20), bh)
 
-    def _place_indicator(self, button, animate: bool = False):
+    def _place_indicator(self, button: QPushButton, animate: bool = False):
+        previous, self._indicator_button = self._indicator_button, button
         target = self._target_rect(button)
         was_visible = self.indicator.isVisible()
         self.indicator.show()
         self.indicator.lower()
         width_anim = getattr(self, '_alp_width_anim', None)
-        width_running = False
-        if width_anim is not None:
-            try:
-                width_running = width_anim.state() == 2
-            except RuntimeError:
-                width_running = False
-        if (animate and self.isVisible() and was_visible and not width_running
-                and self.indicator.width() == target.width()):
-            motion.animate_nav_indicator(self.indicator, target, ms=motion.MS_POP)
-        else:
+        width_running = (width_anim is not None
+                         and width_anim.state() == motion.FrameAnimation.State.Running)
+        if (not animate or not was_visible or width_running or previous is None
+                or previous is button or previous.isHidden()
+                or self.indicator.width() != target.width()):
             motion.cancel_nav_indicator(self.indicator)
             self.indicator.setGeometry(target)
+            return
+
+        visible_buttons = [b for b in self.nav_btns if not b.isHidden()]
+        first, last = sorted((visible_buttons.index(previous), visible_buttons.index(button)))
+        path = visible_buttons[first:last + 1]
+        crosses_footer = (previous._page_key == ABOUT_KEY) != (button._page_key == ABOUT_KEY)
+        # 逐段检查，相隔多格但中间按钮连续排列时仍可滑动。
+        has_gap = any(later.geometry().center().y() - earlier.geometry().center().y() > later.height() * 3
+                      for earlier, later in zip(path, path[1:]))
+        if crosses_footer or has_gap:
+            motion.fade_nav_indicator(self.indicator, target)
+        else:
+            ms = motion.MS_POP + min(30, 10 * max(0, last - first - 2))
+            motion.animate_nav_indicator(self.indicator, target, ms=ms, anchor_first_frame=True)
+
+    def _sync_indicator_position(self):
+        btn = self._indicator_button
+        if btn is not None and not btn.isHidden():
+            self._place_indicator(btn)
+        else:
+            motion.cancel_nav_indicator(self.indicator)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        btn = self.nav_group.checkedButton()
-        if btn is not None and not btn.isHidden():
-            self._place_indicator(btn, animate=False)
+        self._sync_indicator_position()
+        self._sync_art_position()
 
     def toggle(self):
+        self._sync_indicator_position()
         self.expanded = not self.expanded
         # 展开方向: 先出文字随宽度逐渐露出; 收起方向: 宽度收完再清文字/居中,
         # 避免动画中途图标跳位。220ms 签名 ease-out (减少动态效果时自动瞬时)。
@@ -310,7 +390,7 @@ class Sidebar(QWidget):
             motion.animate_width(
                 self, DOCK_COLLAPSED,
                 on_done=lambda: self._apply_collapsed_text())
-        # 展开方向: 滑块 x 也随宽度走 (resizeEvent 已持续校正)
+        # 滑块和图片随 resizeEvent 校正位置。
 
 
 class MainWindow(QMainWindow):
@@ -322,15 +402,23 @@ class MainWindow(QMainWindow):
         """Return whether this window owns and shows a Qt tray icon."""
         return bool(getattr(self, '_own_tray', not getattr(self, 'simulated', False)))
 
-    def __init__(self, cfg, worker, *, simulated=False, own_tray=True):
+    def __init__(self, cfg, worker, *, simulated=False, own_tray=True, theme_store=None):
         super().__init__()
         self.cfg = cfg
         self.simulated = simulated
+        self._theme_temporary = (TemporaryDirectory(prefix='alp-simulated-themes-', ignore_cleanup_errors=True)
+                                 if simulated and theme_store is None else None)
+        self.theme_store = theme_store or ThemeStore(self._theme_temporary.name if self._theme_temporary else None)
+        self._theme_owner = [None]
+        self.destroyed.connect(lambda _obj=None, owner=self._theme_owner, temporary=self._theme_temporary:
+                               _release_theme(owner, temporary))
+        QApplication.instance().aboutToQuit.connect(self._release_theme_resources)
         self._own_tray = bool(own_tray) and not bool(simulated)
         motion.set_fast_mode(cfg.motion_fast_mode)
         self.worker = worker
         self.last_temp = 0.0
         self.last_rpm = 0
+        self._rpm_pending = False
         self.is_connected = False
         self._curve_cache = None
         self._info_cache = {}
@@ -395,6 +483,8 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(self.wrappers[key])
         from .device_integration import install
         install(self)
+        from brb02.ai_assistant.host import install_ai_assistant
+        install_ai_assistant(self)
         self.switch_page('status')
         self.sync_mode_exclusivity()     # 启动即按互斥状态置灰各页的模式控件
 
@@ -425,6 +515,10 @@ class MainWindow(QMainWindow):
         menu.addAction(a_curve)
 
         # 控制方式三选一 (2026-10-11 用户要求): 与工具箱同步, 开一个另两个置灰
+        self._tray_onboard_action = QAction('板载四点曲线', self)
+        self._tray_onboard_action.setCheckable(True)
+        self._tray_onboard_action.toggled.connect(lambda on: self._tray_mode('onboard', on))
+        menu.addAction(self._tray_onboard_action)
         a_tec = QAction('档位自动切换', self)
         a_tec.setCheckable(True)
         a_tec.setChecked(bool(cfg.tec_auto_enabled))
@@ -507,6 +601,8 @@ class MainWindow(QMainWindow):
         worker.connectionChanged.connect(self._on_conn)
         worker.deviceGearChanged.connect(self._on_device_gear)
         worker.infoChanged.connect(self._on_info)
+        if hasattr(worker, 'uploadFinished'):
+            worker.uploadFinished.connect(self._on_upload_finished_sync)
 
         self.apply_theme(cfg.dark)
         self.switch_page('status')
@@ -515,6 +611,14 @@ class MainWindow(QMainWindow):
         self.ui_timer = QTimer(self)
         self.ui_timer.timeout.connect(self._ui_heartbeat)
         self.ui_timer.start(3000)
+
+    def _on_upload_finished_sync(self, _res=None):
+        self.sync_screen_param_push()
+
+    def sync_screen_param_push(self):
+        pg = self.pages.get('screen')
+        if pg is not None and hasattr(pg, 'sync_screen_param_push'):
+            pg.sync_screen_param_push()
 
     def _update_window_shape(self):
         if not getattr(self, '_rounded_window', False) or self._native_rounding:
@@ -611,6 +715,38 @@ class MainWindow(QMainWindow):
     def appearance_accent(self):
         return self.cfg.appearance_accent
 
+    def appearance_dark(self):
+        pack = self._theme_owner[0]
+        return pack.dark if pack is not None else self.cfg.dark
+
+    def appearance_card_style(self):
+        pack = self._theme_owner[0]
+        return pack.card_style if pack is not None else self.cfg.appearance_card_style
+
+    def _theme_override(self, pack_id: str, key: str, default):
+        value = self.cfg.appearance_theme_overrides.get(pack_id, {}).get(key, default)
+        control = getattr(self, 'pages', {}).get('control')
+        settings = getattr(control, 'appearance_settings', None)
+        if settings is not None:
+            value = settings.pending_override(pack_id, key, value)
+        return value
+
+    def _appearance_opacity(self, style):
+        pack = self._theme_owner[0]
+        if pack is not None:
+            return self._theme_override(pack.id, 'opacity', pack.opacity)
+        return self.cfg.appearance_liquid_opacity if style == 'liquid' else self.cfg.appearance_soft_opacity
+
+    def _release_theme_resources(self):
+        if not hasattr(self, '_theme_owner'):
+            return
+        control = getattr(self, 'pages', {}).get('control')
+        if getattr(control, '_theme_dialog', None) is not None:
+            control._theme_dialog.reject()
+        if control is not None:
+            control.theme_library.abort()
+        _release_theme(self._theme_owner, self._theme_temporary)
+
     def theme_tokens(self):
         from . import theme
 
@@ -623,7 +759,7 @@ class MainWindow(QMainWindow):
 
             def __getattr__(self, k):
                 return self.t[k]
-        return T(self.cfg.dark, self.appearance_accent())
+        return T(self.appearance_dark(), self.appearance_accent())
 
     def apply_theme(self, dark: bool):
         # Theme or wallpaper changes invalidate the pixels of any active transition.
@@ -631,52 +767,101 @@ class MainWindow(QMainWindow):
         current = self.stack.currentWidget()
         if current is not None:
             motion._cancel_stagger(current)
-        self.cfg.dark = dark
+        selected = self.cfg.appearance_theme_id
+        if not selected:
+            self.cfg.dark = dark
+        packs = self.theme_store.scan()
+        if migrate_legacy_theme_config(self.cfg, packs):
+            if self.cfg.appearance_theme_id != selected:
+                LOGBUF.write(f'[主题] 已将旧内置主题 {selected} 迁移至 {self.cfg.appearance_theme_id}')
+            self.cfg.save()
+            selected = self.cfg.appearance_theme_id
+        previous, pack = self._theme_owner[0], packs.get(selected)
+        if not set_active_theme(pack):
+            LOGBUF.write(f'[主题] {selected} 的字体无法注册')
+            packs.pop(selected)
+            pack = None
+        if selected and pack is None:
+            LOGBUF.write(f'[主题] {selected} 不可用，已恢复内置默认')
+            self.cfg.appearance_theme_id = ''
+            self.cfg.save()
+        self._theme_owner[0] = pack
+        dark = self.appearance_dark()
         accent = self.appearance_accent()
-        liquid = self.cfg.appearance_card_style == 'liquid'
-        soft_cards = self.cfg.appearance_card_style == 'soft'
+        style = self.appearance_card_style()
+        liquid = style == 'liquid'
         colors = appearance_colors(dark, accent, liquid=liquid)
-        self.apply_wallpaper()
-        self.centralWidget().set_glass_opacity(self.cfg.appearance_liquid_opacity)
         self.ctx['dark'] = dark
         self.ctx['theme'] = self.theme_tokens()
+        control = self.pages['control']
+        control.appearance_settings.set_theme_packs(packs)
+        with QSignalBlocker(control.cmb_theme):
+            control.cmb_theme.setCurrentIndex(int(dark))
+        self.apply_wallpaper(reload=pack is not previous)
+        self.centralWidget().set_glass_opacity(self._appearance_opacity(style) if liquid
+                                               else self.cfg.appearance_liquid_opacity)
         for page in (self.pages['status'], self.pages['curve']):
             page.set_dark(dark)
-        self.sidebar.apply_theme(dark)
         self.titlebar.set_dark(dark)
         self.titlebar.on_mode(self.cfg.curve_enabled)   # 徽章配色+文案随主题重置
-        from PySide6.QtWidgets import QApplication, QComboBox
         QApplication.instance().setPalette(build_palette(dark, accent, liquid=liquid))   # 裸 QLabel 文字兜底
-        QApplication.instance().setStyleSheet(build_qss(dark, accent, soft_cards, liquid=liquid, soft_opacity=self.cfg.appearance_soft_opacity))   # 运行时切主题: 整份 QSS 重建
+        QApplication.instance().setStyleSheet(build_qss(dark, accent, style == 'soft', liquid=liquid,
+                                                        soft_opacity=self._appearance_opacity(style)))
+        self.sidebar.apply_theme(dark)
         from .brb03_curve import Brb03Curve
+        from .curve_editor import CurveEditor
         from .extensions_ui import ExtensionCard
         for graph in self.findChildren(Brb03Curve):
             graph.set_dark(dark)
             graph.set_accent(colors['primary'])
+        for graph in self.findChildren(CurveEditor):
+            graph.dark = dark
+            graph.update()
         for card in self.findChildren(ExtensionCard):
             card.set_accent(colors['primary'])
         for combo in self.findChildren(QComboBox):
             style_combo_popup(combo, colors)
-        for tg in self.findChildren(Toggle):
-            tg.set_dark(dark, colors['primary'])
+        self._sync_widget_theme(self, dark, accent)
+        control.theme_library.set_packs(packs)
 
-    def apply_wallpaper(self, *, prepared=None):
-        style = self.cfg.appearance_card_style
-        path = self.cfg.appearance_background if style != 'solid' else ''
-        blur = self.cfg.appearance_background_blur if style != 'solid' else 0
-        colors = appearance_colors(self.cfg.dark, self.appearance_accent(), liquid=style == 'liquid')
+    @staticmethod
+    def _sync_widget_theme(root: QWidget, dark: bool, accent: str):
+        for kind in (Toggle, GearSlider, CopyButton, motion.SelectionSlideOverlay):
+            for widget in root.findChildren(kind):
+                widget.set_dark(dark, accent)
+
+    def apply_wallpaper(self, *, prepared=None, reload=False):
+        pack = self._theme_owner[0]
+        style = self.appearance_card_style()
+        dark = self.appearance_dark()
+        tint_alpha = None
+        image_opacity = 100
+        if pack is not None:
+            path = pack.background_path
+            blur = self._theme_override(pack.id, 'blur', pack.background.blur if pack.background else 0)
+            tint_alpha = pack.background.tint_alpha if pack.background else None
+            if style == 'solid':
+                image_opacity = self._appearance_opacity(style)
+        else:
+            path = self.cfg.appearance_background if style != 'solid' else ''
+            blur = self.cfg.appearance_background_blur if style != 'solid' else 0
+        colors = appearance_colors(dark, self.appearance_accent(), liquid=style == 'liquid')
         loaded = self.centralWidget().set_background(
-            path, blur, colors['bg'], self.cfg.dark, liquid=style == 'liquid', prepared=prepared)
+            path, blur, colors['bg'], dark, liquid=style == 'liquid', prepared=prepared,
+            tint_alpha=tint_alpha, image_opacity=image_opacity, reload=reload)
         self.pages['control'].appearance_settings.refresh_background_state(loaded)
         self.stack.update()
 
     def apply_surface_opacity(self):
-        if self.cfg.appearance_card_style == 'liquid':
-            self.centralWidget().set_glass_opacity(self.cfg.appearance_liquid_opacity)
-        elif self.cfg.appearance_card_style == 'soft':
+        style = self.appearance_card_style()
+        if style == 'liquid':
+            self.centralWidget().set_glass_opacity(self._appearance_opacity(style))
+        elif style == 'soft':
             QApplication.instance().setStyleSheet(build_qss(
-                self.cfg.dark, self.appearance_accent(), True,
-                soft_opacity=self.cfg.appearance_soft_opacity))
+                self.appearance_dark(), self.appearance_accent(), True,
+                soft_opacity=self._appearance_opacity(style)))
+        elif self._theme_owner[0] is not None:
+            self.apply_wallpaper()
 
     def ensure_page(self, key):
         factory = self._page_factories.get(key)
@@ -689,20 +874,18 @@ class MainWindow(QMainWindow):
                 placeholder.deleteLater()
             self.pages[key] = page
             del self._page_factories[key]
-            colors = appearance_colors(self.cfg.dark, self.appearance_accent(),
-                                       liquid=self.cfg.appearance_card_style == 'liquid')
+            accent = self.appearance_accent()
+            dark = self.appearance_dark()
+            colors = appearance_colors(dark, accent, liquid=self.appearance_card_style() == 'liquid')
             for combo in page.findChildren(QComboBox):
                 style_combo_popup(combo, colors)
-            for toggle in page.findChildren(Toggle):
-                toggle.set_dark(self.cfg.dark, colors['primary'])
+            self._sync_widget_theme(page, dark, accent)
         return self.pages[key]
 
     def switch_page(self, key: str):
         standard = model_info(self.worker.device)['model'] == 'BRB03'
         if standard and key in ('screen', 'buttons'):
             key = 'status'
-        if not standard and key == LIGHTS_KEY:
-            key = 'control'
         if key not in self.wrappers:
             return
         if key in self._page_factories:
@@ -1236,8 +1419,10 @@ class MainWindow(QMainWindow):
                 a.triggered.connect(lambda _=False, n=name: self._switch_profile(n))
                 m.addAction(a)
             return
-        active = self.cfg.curve_active
-        for name in ['默认'] + sorted(self.cfg.curve_profiles.keys()):
+        onboard = self.cfg.use_onboard_profiles()
+        active = self.cfg.brb02_onboard_curve_active if onboard else self.cfg.curve_active
+        profiles = self.cfg.brb02_onboard_curve_profiles if onboard else self.cfg.curve_profiles
+        for name in ['默认'] + sorted(set(profiles) - {'默认'}):
             a = QAction(name, self)
             a.setCheckable(True)
             a.setChecked(name == active)
@@ -1253,6 +1438,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             return
+        if self.cfg.use_onboard_profiles():
+            self._apply_onboard_profile(name)
+            return
         try:
             self.pages['curve']._profile_switched(name)
         except Exception:
@@ -1264,11 +1452,16 @@ class MainWindow(QMainWindow):
         self.pages['status'].sync_smart(on)
         self.pages['curve'].sync_smart(on)
         self.pages['control'].sync_smart(on)
+        self._tray_curve_action.blockSignals(True)
         self._tray_curve_action.setChecked(on)
+        self._tray_curve_action.blockSignals(False)
         self.titlebar.on_mode(on)
 
     def _tray_mode(self, mode: str, on: bool):
         """托盘切换控制方式: 开启某个模式 (自动关掉其余); 取消则回到手动。"""
+        if (on and mode == 'curve' and self.cfg.brb02_smart_engine == 'onboard'
+                and model_info(self.worker.device)['model'] == 'BRB02'):
+            mode = 'onboard'
         self.set_exclusive_mode(mode if on else 'manual')
 
     def _sync_tray_mode_actions(self):
@@ -1277,6 +1470,7 @@ class MainWindow(QMainWindow):
         if model_info(getattr(getattr(self, 'worker', None), 'device', None))['model'] == 'BRB03':
             cooling = getattr(getattr(self.worker, 'device', None), 'last_cooling', None) or {}
             is_curve = (cooling.get('mode') == 'curve')
+            self._tray_onboard_action.setVisible(False)
             self._tray_curve_action.blockSignals(True)
             self._tray_curve_action.setChecked(is_curve)
             self._tray_curve_action.blockSignals(False)
@@ -1287,10 +1481,13 @@ class MainWindow(QMainWindow):
                 act.blockSignals(False)
                 act.setEnabled(False)
             return
-        active = ('curve' if cfg.curve_enabled else
+        self._tray_onboard_action.setVisible(True)
+        active = ('onboard' if cfg.brb02_onboard_curve_enabled else
+                  'curve' if cfg.curve_enabled else
                   'tec' if cfg.tec_auto_enabled else
                   'follow' if cfg.button_follow_enabled else None)
         for key, act, val in (('curve', self._tray_curve_action, cfg.curve_enabled),
+                              ('onboard', self._tray_onboard_action, cfg.brb02_onboard_curve_enabled),
                               ('tec', self._tray_tec_action, cfg.tec_auto_enabled),
                               ('follow', self._tray_follow_action, cfg.button_follow_enabled)):
             act.blockSignals(True)
@@ -1302,12 +1499,25 @@ class MainWindow(QMainWindow):
         self._tray_curve(on)
         self.sync_mode_exclusivity()
 
-    def set_exclusive_mode(self, mode: str):
-        """把某个控制方式设为**唯一**生效, 其余自动关闭 (2026-10-11 用户要求)。
+    def toggle_exclusive_mode(self, mode):
+        key = {'onboard': 'brb02_onboard_curve_enabled', 'curve': 'curve_enabled',
+               'follow': 'button_follow_enabled', 'tec': 'tec_auto_enabled'}.get(mode)
+        self.set_exclusive_mode('manual' if key and getattr(self.cfg, key) else mode)
 
-        三种控制方式互斥: 物理按键控制 (档位归设备) / 智能变频 (曲线定目标) /
-        档位自动切换 (温度定档位)。"手动固定转速" = 三者都不开的兜底状态, 没有独立开关。
-        """
+    def _apply_onboard_profile(self, name=None):
+        from .brb02_onboard_curve import apply_profile
+        profile = self.cfg.onboard_profile(name)
+        if profile:
+            result = apply_profile(self.ctx, name, profile)
+            editor = self.pages['curve'].onboard
+            if result.get('ok') and name is not None:
+                editor.reload_profiles()
+            editor.note.setText(result['message'])
+            if not result.get('ok'):
+                self.pages['status'].tgl_smart.setToolTip(result['message'])
+
+    def set_exclusive_mode(self, mode: str):
+        """在手动、主机曲线、板载曲线、按键跟随和自动档位间切换。"""
         cfg = self.cfg
         if model_info(getattr(getattr(self, 'worker', None), 'device', None))['model'] == 'BRB03':
             if mode in ('curve', 'manual'):
@@ -1318,22 +1528,19 @@ class MainWindow(QMainWindow):
                     pass
                 self._sync_tray_mode_actions()
             return
-        if mode == 'follow':
-            cfg.button_follow_enabled = True
-            cfg.curve_enabled = False
-            cfg.tec_auto_enabled = False
-        elif mode == 'curve':
-            cfg.curve_enabled = True
-            cfg.button_follow_enabled = False
-            cfg.tec_auto_enabled = False
-        elif mode == 'tec':
-            cfg.tec_auto_enabled = True
-            cfg.button_follow_enabled = False
-            cfg.curve_enabled = False
-        elif mode == 'manual':
-            cfg.curve_enabled = False
-            cfg.button_follow_enabled = False
-            cfg.tec_auto_enabled = False
+        if mode not in ('manual', 'curve', 'follow', 'tec', 'onboard'):
+            return
+        if mode == 'onboard':
+            self._apply_onboard_profile()
+            return
+        if mode == 'curve':
+            cfg.brb02_smart_engine = 'host'
+        cfg.curve_enabled = mode == 'curve'
+        cfg.button_follow_enabled = mode == 'follow'
+        cfg.tec_auto_enabled = mode == 'tec'
+        cfg.brb02_onboard_curve_enabled = mode == 'onboard'
+        if mode != 'onboard' and hasattr(getattr(self, 'worker', None), '_forget_onboard'):
+            self.worker._forget_onboard()
         cfg.save()
         self.sync_mode_exclusivity()
 
@@ -1401,12 +1608,15 @@ class MainWindow(QMainWindow):
         cpu, gpu = self.worker.temps.snapshot()
         cpu_text = f'{cpu:.0f}°C' if cpu else '—'
         gpu_text = f'{gpu:.0f}°C' if gpu else '—'
-        follow = getattr(self.worker.device, 'model_id', '') == 'BRB02' and self.cfg.button_follow_enabled
-        mode = '物理按键跟随' if follow else '智能变频' if self.cfg.curve_enabled else '手动模式'
+        if getattr(self.worker.device, 'model_id', '') == 'BRB03':
+            from brb02.brb03_cooling import mode_text
+            mode = mode_text(getattr(self.worker.device, 'last_cooling', None))
+        else:
+            mode = brb02_mode_text(self.cfg)
         if self._owns_tray():
             self.tray.setToolTip(
                 f'{APP_NAME} {mode}\n'
-                f'风扇 {self.last_rpm} RPM\n'
+                f'风扇 {"--" if self._rpm_pending else self.last_rpm} RPM\n'
                 f'CPU {cpu_text} · GPU {gpu_text}')
         if self._ui_suspended:
             return
@@ -1416,7 +1626,10 @@ class MainWindow(QMainWindow):
 
     # ---- worker 信号 ----
     def _on_status(self, st: dict):
-        self.last_rpm = st.get('rpm', 0)
+        self._rpm_pending = bool(st.get('pending') or st.get('rpm') is None)
+        self.last_rpm = 0 if self._rpm_pending else st['rpm']
+        # 忙态变化也可能只随快照送达，屏幕操作不依赖页面可见性或重新选图。
+        self.sync_screen_param_push()
         if not self._ui_suspended:
             dev = getattr(self.worker, 'device', None)
             pop_fn = getattr(dev, 'pop_brb03_pushed_snapshot', None)
@@ -1437,7 +1650,7 @@ class MainWindow(QMainWindow):
         if self._ui_suspended:
             self._deferred_status = st
             return
-        self.titlebar.on_status(st, self.cfg.dark)
+        self.titlebar.on_status(st, self.appearance_dark())
         self.pages['status'].on_status(st)
         # 控制页「实时速度」也走每 tick 通道 (2026-10-08: 旧版只在 15s 的 on_info 刷, 明显滞后)
         self.pages['control'].on_status(st)
@@ -1464,27 +1677,32 @@ class MainWindow(QMainWindow):
             cpu = display_temperature(previous_cpu, cpu)
             gpu = display_temperature(previous_gpu, gpu)
         self._display_temperatures = (cpu, gpu)
-        self.titlebar.on_temps(cpu, gpu, self.cfg.dark)
+        self.titlebar.on_temps(cpu, gpu, self.appearance_dark())
         self.pages['status'].on_temps(cpu, gpu)
+        self.pages['curve'].onboard.on_temps(cpu, gpu)
+        buttons = self.pages.get('buttons')
+        if hasattr(buttons, 'onboard'):
+            buttons.onboard.on_temps(cpu, gpu)
         self.pages['control'].on_temps(cpu, gpu)
 
     def _on_device_gear(self, level: int, rpm: int):
         """物理按钮换档被工具箱接管 (worker 发起, 仅告知)。"""
         # 物理按键控制模式: 是"跟随"而不是"接管", 日志与提示文案要区分开 (否则误导用户)
         follow = bool(getattr(self.cfg, 'button_follow_enabled', False))
+        speed = '智能变频' if rpm < 0 else f'{int(rpm)} RPM'
         if follow:
-            LOGBUF.write(f'[按键] 已跟随物理按键: LV{level} · {rpm} RPM')
+            LOGBUF.write(f'[按键] 已跟随物理按键: LV{level} · {speed}')
         else:
-            LOGBUF.write(f'[档位] 物理按钮换档 (L{level} · {rpm} RPM) —— 已按当前模式接管')
-        try:
-            self.tray.showMessage(
-                '挡位切换',
-                f'物理按键 LV{level} · {rpm} RPM' + ('（工具箱跟随）' if follow else '（已接管）'),
-                QSystemTrayIcon.Information, 1500)
-        except Exception:
-            pass
+            LOGBUF.write(f'[档位] 物理按钮换档 (L{level} · {speed}) —— 已按当前模式接管')
         if self._owns_tray():
-            self.tray.setToolTip(f'{APP_NAME} — L{level} · {rpm} RPM')
+            try:
+                self.tray.showMessage(
+                    '挡位切换',
+                    f'物理按键 LV{level} · {speed}' + ('（工具箱跟随）' if follow else '（已接管）'),
+                    QSystemTrayIcon.Information, 1500)
+            except Exception:
+                pass
+            self.tray.setToolTip(f'{APP_NAME} — L{level} · {speed}')
         try:
             if follow:
                 self.pages['status'].on_follow_gear(level, rpm)
@@ -1504,6 +1722,7 @@ class MainWindow(QMainWindow):
             self._deferred_status = self._deferred_info = None
             # 断线: 转速数据源失效, 复位显示并立即刷新托盘信息行
             self.last_rpm = 0
+            self._rpm_pending = False
         self.titlebar.on_conn(ok)
         # ⚠️ 连接态必须**立即**反映到两个页面 —— 放在日志节流**之前**
         # (旧版把 pages['status'].on_info 放在节流之后, 且完全不通知控制页 ⇒ 连接/断开后
@@ -1513,7 +1732,7 @@ class MainWindow(QMainWindow):
         if previous.get('model') != identity['model']:
             self.last_rpm = 0
             self._info_cache = {}
-            self._on_status({'rpm': 0})
+            self._on_status({'rpm': None, 'pending': True} if ok else {'rpm': 0})
         _info = {**(self._info_cache if ok else {}), **identity}
         if identity['model'] == 'BRB02' and self.cfg.button_follow_enabled:
             _info.pop('cooling', None)
@@ -1561,8 +1780,6 @@ class MainWindow(QMainWindow):
         current = getattr(self, '_cur_page_key', '')
         if standard and current in ('screen', 'buttons'):
             self.switch_page('status')
-        elif not standard and current == LIGHTS_KEY:
-            self.switch_page('control')
         self.sync_mode_exclusivity()
         if getattr(self, '_tray_timer', None) is not None and self._tray_timer.isActive():
             self._update_tray_info()
@@ -1576,20 +1793,26 @@ class MainWindow(QMainWindow):
             self.hide_to_tray()
             return
         if getattr(self, '_shutdown_ready', False):
+            self._release_theme_resources()
             e.accept()
             return
         e.ignore()
         if getattr(self, '_shutdown_started', False):
             return
         if getattr(self, 'simulated', False):
+            from brb02.ai_assistant.host import shutdown_ai_assistant
+            shutdown_ai_assistant(self)
             self.pages['control'].brb03_panel.shutdown()
             self.worker.stop()
             self.ui_timer.stop()
             self._tray_timer.stop()
             self._shutdown_ready = True
+            self._release_theme_resources()
             e.accept()
             return
         self._shutdown_started = True
+        from brb02.ai_assistant.host import shutdown_ai_assistant
+        shutdown_ai_assistant(self)
         self.setEnabled(False)
         self.setWindowTitle(APP_NAME + ' — 正在退出…')
         # Capture cancellation needs the worker alive until its result is saved.

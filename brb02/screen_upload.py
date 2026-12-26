@@ -191,6 +191,30 @@ def _canvas_bytes(canvas) -> bytes:
     return bytes(out)
 
 
+def cover_crop_rect(sw: int, sh: int, dst_w: int = CANVAS_W, dst_h: int = CANVAS_H,
+                    zoom: int = 100, pan_x: int = 0, pan_y: int = 0) -> tuple[int, int, int, int]:
+    """计算等比铺满裁切 (cover) + 缩放/平移的源图矩形 (sx, sy, cw, ch)。
+
+    同时兼容超宽图 (sw/sh >= dst_w/dst_h) 与常规/竖图 (sw/sh < dst_w/dst_h),
+    确保返回矩形始终严格落在 [0, sw] × [0, sh] 内, 避免黑边或比例拉伸失真。
+    """
+    if sw <= 0 or sh <= 0 or dst_w <= 0 or dst_h <= 0:
+        return 0, 0, max(0, sw), max(0, sh)
+    tar = dst_w / dst_h
+    if (sw / sh) >= tar:
+        base_w, base_h = sh * tar, float(sh)
+    else:
+        base_w, base_h = float(sw), sw / tar
+    z = max(100, int(zoom or 100)) / 100.0
+    cw = max(1, min(sw, int(round(base_w / z))))
+    ch = max(1, min(sh, int(round(base_h / z))))
+    px = max(-100, min(100, int(pan_x or 0)))
+    py = max(-100, min(100, int(pan_y or 0)))
+    sx = max(0, min(sw - cw, int(round((sw - cw) * (px + 100) / 200.0))))
+    sy = max(0, min(sh - ch, int(round((sh - ch) * (py + 100) / 200.0))))
+    return sx, sy, cw, ch
+
+
 def qimage_to_rgb565_be(img, fit: str = 'stretch',
                         zoom: int = 100, pan_x: int = 0, pan_y: int = 0) -> bytes:
     """内存 QImage → 缩放 428×142 → RGB565 **大端** 121,552B (**不落盘**)。
@@ -217,18 +241,10 @@ def qimage_to_rgb565_be(img, fit: str = 'stretch',
         dst = QRect(0, 0, CANVAS_W, CANVAS_H)
         if fit == 'cover':
             sw, sh = img.width(), img.height()
-            tar = CANVAS_W / CANVAS_H
             if sw <= 0 or sh <= 0:
                 painter.drawImage(dst, img)
             else:
-                z = max(100, int(zoom or 100)) / 100.0
-                cw, ch = int(round(sh * tar / z)), int(round(sh / z))
-                if cw > sw:                          # zoom 过小不足覆盖 → 回退基准
-                    cw, ch = int(round(sh * tar)), sh
-                if ch > sw * tar and ch > sh:
-                    pass
-                sx = int((sw - cw) * (max(-100, min(100, int(pan_x or 0))) + 100) / 200)
-                sy = int((sh - ch) * (max(-100, min(100, int(pan_y or 0))) + 100) / 200)
+                sx, sy, cw, ch = cover_crop_rect(sw, sh, CANVAS_W, CANVAS_H, zoom, pan_x, pan_y)
                 painter.drawImage(dst, img, QRect(sx, sy, cw, ch))
         else:
             painter.drawImage(dst, img)              # stretch: 原封不动 (封版路径)

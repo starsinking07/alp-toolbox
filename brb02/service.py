@@ -9,13 +9,14 @@ import ctypes
 import os
 import threading
 import time
+from contextlib import contextmanager
 from ctypes import wintypes
 from typing import Optional
 
 from PySide6.QtCore import QThread, Signal
 
 from . import protocol
-from .config import Config
+from .config import Config, estimate_onboard, onboard_points
 from .device import Brb02Device
 from .unified_device import UnifiedDevice
 from .device_models import model_info,gear_state
@@ -23,6 +24,7 @@ from .temps import TempReader
 
 TEMPS_ANCHORS = list(range(20, 111, 5))     # 19 锚点, 与曲线编辑器对齐
 MAX_RPM = 4800
+_BRB02_SEND_METHODS = (Brb02Device._send, UnifiedDevice._send)
 
 
 # ---- 前台进程名 (ctypes, 免 psutil 依赖) ----
@@ -72,6 +74,9 @@ def foreground_process() -> str:
 
 
 class DeviceWorker(QThread):
+    _rgb_switch_gen = 0
+    _lighting_gen = 0
+
     brb03QueryFinished = Signal(dict)
     protocolCaptureProgress = Signal(dict)
     protocolCaptureFinished = Signal(dict)
@@ -92,6 +97,9 @@ class DeviceWorker(QThread):
         super().__init__(parent)
         self.config = config
         # 档位记忆 (v3.52): 开启智能变频前的手动转速, 关闭后自动恢复
+        self._onboard_curve_applied_sig = None
+        self._button_retries = {}
+        self._reset_onboard_retry()
         self._curve_was_on = bool(config.curve_enabled)
         self._pre_curve_rpm = config.pre_curve_rpm
         self.device = UnifiedDevice(config.conn_type, config=config)
@@ -101,7 +109,8 @@ class DeviceWorker(QThread):
         self._stop = False
         self._stop_event = threading.Event()
         self._brb03_requests = collections.deque(maxlen=4)
-        self._brb03_lock = threading.Lock()
+        self._brb03_lock = threading.RLock()
+        self._brb03_io_busy = False
         self._brb03_controls = collections.deque(maxlen=1)
         self._brb03_control_busy = False
         self._protocol_capture = None
@@ -109,24 +118,33 @@ class DeviceWorker(QThread):
         self._protocol_capture_request = None
         self._protocol_capture_cancel = threading.Event()
         self._last_brb03_info = 0.0
-        self._last_brb03_hostinfo=0.0
+        self._brb03_poll_timeouts = 0
+        self._reset_brb03_temperature()
         self._paused = False
         self._reconnect_req: str | None = None
+        self._connection_request_lock = threading.Lock()
+        self._auto_probe_cancel = threading.Event()
         self._auto_probe_ts = 0.0
         self._switch_cooldown_until = 0.0
         self._direct_try_ts = 0.0
         self._tec_level = 1                 # 当前档位 (1-4)
         self._last_status = {}              # 最近一次 0x06/0x25 状态
+        self._target_state_lock = threading.Lock()
+        self._follow_target_enabled = bool(config.button_follow_enabled)
+        self._drift_recovered_sig = None
         self._last_tec_sent = 0             # 最后下发的档位 (0=未知)
         self._last_sent_rpm: int | None = None
         self._last_send_ts = 0.0
+        self._last_send_source = ''
         self._last_scene_key = None
         self._temp_wall_active = False        # 温度墙激活态 (0.1.9)
-        self._read_req = False                # 屏图读回请求 (0.1.8)
         self._cooling_src = None              # 0x24 参照源缓存 (0x25 byte[0] 原样保留)
+        self._light_state_lock = threading.RLock()
+        self._light_session = (self.device, getattr(self.device, '_t', None))
         self._audio_pusher = None             # 音频同步电平源 (0.1.8)
         self._keypress_pusher = None          # 按键事件源 (0.1.8)
-        self._button_push_req = 0             # 物理按键档位配置写设备请求 (0=无, 1-4=该档, -1=全档)
+        self._button_push_req = set()  # 待写档位，连续修改同档只取最新配置
+        self._button_push_lock = threading.Lock()
         self._scene_applied_key = None        # 场景应用态 (('p',idx)/('none',proc))
         self._scene_saved = None              # 进入场景前快照 (0.1.9)
         self._scene_rpm_pending = None        # 情景意图由控制引擎经过保护判断后下发
@@ -147,24 +165,19 @@ class DeviceWorker(QThread):
         self._manual_until = 0.0
         # 0x07 主机参数推送节流
         self._last_07_ts = 0.0
-        # 屏幕图片上传 (整程 ~16.3s 在 worker 线程内独占设备)
-        self._upload_req = None              # (path, flip_h, flip_v, fit) | None
-        self._upload_cancel = threading.Event()
-        self._uploading = False
-        # 屏幕内容 (v3.35: 队列化 — 未完成任务完成后再执行下一个, 不丢弃)
-        self._screen_queue = collections.deque(maxlen=4)   # [{'key','want'}] 串行上屏队列
-        self._screen_qlock = threading.Lock()              # 队列跨线程访问锁 (审计 G6)
+        self._screen_lock()                  # 启动前建好屏幕队列、互斥锁和取消事件
         self._screen_last_key = None         # 上次成功上屏的内容 key
         self._screen_last_upload_ts = 0.0    # 上次上屏时刻 (磨损预算)
-        self._screen_cancel = threading.Event()
         self._connect_ts = 0.0
         self._screen_fail_until = 0.0
         self._last_tec_change_ts = 0.0
         self._screen_tec_block_since = 0.0   # 换档平静窗开始阻塞的时刻 (超 120s 强制放行)
-        self._last_0x25_poll = 0.0           # 0x25 档位轮询节流
+        self._last_0x25_poll = 0.0           # 0x25 档位有效回读时刻
+        self._last_0x25_attempt = 0.0        # 0x25 轮询节流时刻 (与有效性隔离)
         self._last_dev_level = None          # 设备侧最近档位 (0x25 'on')
         self._last_dev_rpm = None            # 设备侧最近目标转速 (0x25 'rpm')
         self._last_host_0x24_ts = 0.0        # 主机最近一次发 0x24 的时刻 (区分按钮/主机变更)
+        self._init_audio_sender()
         # 转速补偿 (2026-10-21 真机标定: 设备实测比目标高 ~200 rpm, 与保活周期无关)
         self._rpm_trim = 0                   # loop 模式的当前补偿量 (rpm)
         self._last_cmd_rpm = None            # 最近一次**实际下发**的转速 (含补偿)
@@ -175,6 +188,29 @@ class DeviceWorker(QThread):
         self._user_connect_deadline = 0.0
 
     brb03ControlFinished = Signal(dict)
+
+    def is_brb03_busy(self) -> bool:
+        with self._brb03_lock:
+            in_flight = getattr(self.device, 'is_brb03_request_in_flight', None)
+            return bool(self._brb03_control_busy or self._brb03_controls or self._brb03_requests
+                        or self._brb03_io_busy or (in_flight and in_flight()))
+
+    @contextmanager
+    def brb03_scene_guard(self):
+        # A scene may enqueue a control while holding this lock. No transport I/O here.
+        with self._brb03_lock:
+            yield
+
+    @contextmanager
+    def _brb03_io(self):
+        # Single worker. Keep busy through the cache commit, never lock across I/O.
+        with self._brb03_lock:
+            self._brb03_io_busy = True
+        try:
+            yield
+        finally:
+            with self._brb03_lock:
+                self._brb03_io_busy = False
 
     def set_brb03_controls(self,enabled):
         with self._brb03_lock:
@@ -280,11 +316,95 @@ class DeviceWorker(QThread):
             self._brb03_requests.append((bytes(packet), bool(allow_fixed)))
         return True
 
+    def _reset_brb03_temperature(self):
+        self._last_brb03_hostinfo = 0.0
+        self._brb03_temp_failures = 0
+        self._brb03_temp_retry_at = 0.0
+        self._brb03_logo_paused = False
+
+    def _brb03_temperature_targets(self):
+        logo_temp = self.device.brb03_temperature_sync and not self._brb03_logo_paused
+        curve_active = ((self.device.last_cooling or {}).get('mode') == 'curve'
+                        and getattr(self.config, 'brb03_curve_temperature', True))
+        return logo_temp, curve_active
+
+    def _sync_brb03_temperature(self, now):
+        logo_temp, curve_active = self._brb03_temperature_targets()
+        if (not (logo_temp or curve_active) or not self.device.allow_controls
+                or self._protocol_capture or now - self._last_brb03_hostinfo < 1
+                or time.monotonic() < self._brb03_temp_retry_at):
+            return
+        from .brb03_actions import temperature_packet
+        from .logbuf import LOGBUF
+        self._last_brb03_hostinfo = now
+        cpu, gpu = self.temps.snapshot()
+        cpu = cpu if getattr(self.temps, 'cpu_ok', False) and isinstance(cpu, (int, float)) and cpu > 0 else None
+        gpu = gpu if isinstance(gpu, (int, float)) and gpu > 0 else None
+        packet = temperature_packet(cpu, gpu)
+        if not packet:
+            return
+
+        def still_needed():
+            nonlocal logo_temp, curve_active
+            logo_temp, curve_active = self._brb03_temperature_targets()
+            return logo_temp or curve_active
+
+        try:
+            if isinstance(self.device, UnifiedDevice):
+                if self.device.brb03_request(packet, allow_control=True, before_send=still_needed) is None:
+                    return
+            else:  # PreviewCooler has no transport queue.
+                self.device.brb03_request(packet, allow_control=True)
+        except TimeoutError as error:
+            if not self.device._connection_live or not self.device.connected:
+                raise
+            self._brb03_temp_failures = min(3, self._brb03_temp_failures + 1)
+            delay = (3, 6, 12)[self._brb03_temp_failures - 1]
+            self._brb03_temp_retry_at = time.monotonic() + delay
+            if logo_temp and self._brb03_temp_failures >= 3:
+                self._brb03_logo_paused = True
+            self.device.trace.error('brb03_temperature', error, command='0x07', logo_temp=logo_temp,
+                                    curve_active=curve_active, retry_seconds=delay if curve_active or not self._brb03_logo_paused else None,
+                                    logo_paused=self._brb03_logo_paused)
+            if logo_temp and self._brb03_logo_paused:
+                LOGBUF.write('[BRB03] 标志灯温度同步连续超时，已暂停至刷新或重连')
+            if curve_active:
+                LOGBUF.write(f'[BRB03] 智享曲线温度同步超时，温控降级，{delay} 秒后尝试发送最新温度')
+            elif not self._brb03_logo_paused:
+                LOGBUF.write(f'[BRB03] 标志灯温度同步超时，{delay} 秒后尝试发送最新温度')
+        else:
+            self._brb03_temp_failures = 0
+            self._brb03_temp_retry_at = 0.0
+
+    def _poll_brb03_cooling(self, now):
+        if now - self._last_brb03_info < 1.0:
+            return
+        self._last_brb03_info = now
+        try:
+            self.device.get_cur_cooling()
+        except TimeoutError as error:
+            if not self.device._connection_live or not self.device.connected:
+                raise
+            self._brb03_poll_timeouts += 1
+            self.device.trace.error('brb03_cooling', error, command='0x25',
+                                    consecutive_timeouts=self._brb03_poll_timeouts)
+            if self._brb03_poll_timeouts >= 3:
+                # USB and BLE heartbeats can arrive during the request wait.
+                heartbeat = self.device.poll_report(0)
+                last_seen = self.device._last_heartbeat_ts or self._last_status_ts or self._connect_ts
+                if heartbeat is None and time.time() - last_seen > 3.5:
+                    raise ConnectionError('BRB03 散热轮询连续超时且心跳已过期') from error
+        else:
+            self._brb03_poll_timeouts = 0
+            self._publish_brb03_info()
+
     def _tick_brb03(self):
         # Only this worker owns BRB03 IO. No Pro startup writes/keepalive/Flash.
+        unconfirmed = '未收到设备确认，未重复发送，请先刷新核对当前状态'
         try:
             self._protocol_capture_tick()
             if not self.device._connection_live:
+                self._clear_pending_screen()
                 self.connectionChanged.emit(False,'BRB03连接已释放，等待重新连接')
                 return
             with self._brb03_lock:
@@ -292,55 +412,42 @@ class DeviceWorker(QThread):
                 self._brb03_control_busy=control is not None
             if control:
                 try:
-                    from .brb03_actions import execute
+                    from .brb03_actions import READ_ACTIONS, execute
                     result=execute(self.device,*control)
+                    if control[0] == 'refresh' and result['ok']:
+                        self._reset_brb03_temperature()
+                        self._brb03_poll_timeouts = 0
                     self.brb03ControlFinished.emit({'action':control[0],'request_values':control[1],**result})
                 except Exception as error:
                     self.device.trace.error('manual_control',error,action=control[0],parameters=control[1])
                     from .logbuf import LOGBUF
                     LOGBUF.write(f'[BRB03 控制] {control[0]}失败：{type(error).__name__}: {error}')
-                    self.brb03ControlFinished.emit({'action':control[0],'request_values':control[1],'ok':False,'message':str(error),'snapshot':{}})
-                    if not self.device._connection_live:raise
+                    uncertain_write = (control[0] not in READ_ACTIONS
+                                       and bool(getattr(error, 'brb03_write_sent', isinstance(error, TimeoutError))))
+                    if uncertain_write and not getattr(error, 'uncertain_write', False):
+                        from .brb03_actions import invalidate_uncertain_cache
+                        invalidate_uncertain_cache(self.device, control[0])
+                    self.brb03ControlFinished.emit({
+                        'action': control[0], 'request_values': control[1], 'ok': False,
+                        'uncertain_write': uncertain_write, 'snapshot': {},
+                        'message': unconfirmed if uncertain_write else str(error),
+                    })
+                    if isinstance(error, (ConnectionError, BufferError)) or not self.device._connection_live:raise
                 finally:
                     with self._brb03_lock:self._brb03_control_busy=False
-            with self._brb03_lock:
-                pending = self._brb03_requests.popleft() if self._brb03_requests else None
-            if pending is not None:
-                packet, allow = pending
-                try:
-                    reply = self.device.brb03_request(packet, allow)
-                    if allow and packet[2] == 0x24:
-                        self._last_sent_rpm = self._last_cmd_rpm = int.from_bytes(packet[6:8], 'little')
-                        self._last_send_ts = time.time()
-                        self.device.trace.event('fixed_request_ack', requested_rpm=self._last_cmd_rpm, verified_effect=False)
-                    from .protocol_capture import describe_reply
-                    self.brb03QueryFinished.emit({'ok': True, 'action': 'request', 'connected': True,
-                        'message': describe_reply(packet,reply)+'\n'+f'收到 0x{reply.command:02X} 应答：{reply.payload.hex(" ")}\n接收原帧：{reply.raw.hex(" ")}'
-                                   + ('\n仅收到 ACK，请读取散热配置核对实际行为' if allow else '')})
-                except Exception as error:
-                    self.brb03QueryFinished.emit({'ok': False, 'connected': self.device._connection_live, 'message': str(error)})
-                    if not self.device._connection_live: raise
+            with self._brb03_io():
+                self._run_brb03_request(unconfirmed)
             status = self.device.poll_report(.25)
             now = time.time()
             if status is not None:
-                self._last_status, self._last_status_ts = status, now
+                self._last_status, self._last_status_ts = status, self.device._last_heartbeat_ts or now
                 self.statusChanged.emit(status)
             elif self._last_status and now-self._last_status_ts > 3.5:
                 self._last_status = {}
                 self.statusChanged.emit({'rpm': 0, 'stale': True, 'model': 'BRB03'})
-            curve_active=(self.device.last_cooling or {}).get('mode')=='curve' and getattr(self.config,'brb03_curve_temperature',True)
-            if (self.device.brb03_temperature_sync or curve_active) and self.device.allow_controls and not self._protocol_capture and now-self._last_brb03_hostinfo>=1:
-                from .brb03_actions import temperature_packet
-                cpu,gpu=self.temps.snapshot()
-                cpu=cpu if getattr(self.temps,'cpu_ok',False) and isinstance(cpu,(int,float)) and cpu>0 else None
-                gpu=gpu if isinstance(gpu,(int,float)) and gpu>0 else None
-                packet=temperature_packet(cpu,gpu)
-                if packet:self.device.brb03_request(packet,allow_control=True)
-                self._last_brb03_hostinfo=now
-            if now-self._last_brb03_info >= 1.0:
-                self._last_brb03_info = now
-                self.device.get_cur_cooling()
-                self._publish_brb03_info()
+            with self._brb03_io():
+                self._sync_brb03_temperature(now)
+                self._poll_brb03_cooling(now)
             if not self.device.connected:
                 raise ConnectionError('黑鲨风神连接已断开')
             if now-self._last_hist_ts >= 1:
@@ -353,6 +460,7 @@ class DeviceWorker(QThread):
         except Exception as error:
             self.device.trace.error('worker_brb03', error)
             self._finish_protocol_capture('partial',str(error))
+            self._clear_pending_screen()
             self.device.disconnect()
             self._cancel_brb03_requests('BRB03 会话已断开，请重新连接')
             self._last_status = {}
@@ -360,22 +468,55 @@ class DeviceWorker(QThread):
             self.connectionChanged.emit(False, f'黑鲨风神连接异常：{error}')
         self.msleep(100)
 
+    def _run_brb03_request(self, unconfirmed):
+        with self._brb03_lock:
+            if not self._brb03_requests:
+                return
+            packet, allow = self._brb03_requests.popleft()
+        try:
+            reply = self.device.brb03_request(packet, allow)
+            if allow and packet[2] == 0x24:
+                with self._target_lock():
+                    self._last_sent_rpm = self._last_cmd_rpm = int.from_bytes(packet[6:8], 'little')
+                    self._last_send_ts = time.time()
+                    self._last_send_source = 'manual'
+                self.device.trace.event('fixed_request_ack', requested_rpm=self._last_cmd_rpm, verified_effect=False)
+            from .protocol_capture import describe_reply
+            self.brb03QueryFinished.emit({'ok': True, 'action': 'request', 'connected': True,
+                'message': describe_reply(packet,reply)+'\n'+f'收到 0x{reply.command:02X} 应答：{reply.payload.hex(" ")}\n接收原帧：{reply.raw.hex(" ")}'
+                           + ('\n仅收到 ACK，请读取散热配置核对实际行为' if allow else '')})
+        except Exception as error:
+            uncertain_raw = bool(allow and getattr(error, 'brb03_write_sent', isinstance(error, TimeoutError)))
+            message = unconfirmed if uncertain_raw else str(error)
+            self.brb03QueryFinished.emit({'ok': False, 'connected': self.device._connection_live, 'message': message})
+            if isinstance(error, (ConnectionError, BufferError)) or not self.device._connection_live:
+                raise
+
     def _unified_auto_switch(self, now):
-        if now < self._switch_cooldown_until or now-self._auto_probe_ts < 5:
-            return
-        self._auto_probe_ts = now
+        with self._connection_request_lock:
+            if (self._stop or self._paused or self._reconnect_req is not None
+                    or now < self._switch_cooldown_until or now-self._auto_probe_ts < 5):
+                return
+            self._auto_probe_ts = now
+            self._auto_probe_cancel.clear()
         try:
             if self.device.conn_type == 'ble':
                 candidate = self.device.probe_usb(same_model=self.device._connection_live)
                 target = 'usb'
             elif not self.device._connection_live:
-                candidate = self.device.probe_ble(timeout=4)
+                candidate = self.device.probe_ble(timeout=4, cancel_event=self._auto_probe_cancel)
                 target = 'ble'
             else: return
             if candidate:
-                self._switch_cooldown_until = now+10
-                self._reconnect_req = target
+                with self._connection_request_lock:
+                    if self._auto_probe_cancel.is_set() or not self.config.auto_switch:
+                        return
+                    self._switch_cooldown_until = now+10
+                    self._reconnect_req = target
+                self._clear_pending_screen('连接正在切换')
                 self.device.trace.event('auto_channel_switch', channel=target, model=candidate[0])
+        except InterruptedError:
+            return
         except Exception as error:
             self.device.trace.error('auto_discovery', error)
 
@@ -404,8 +545,9 @@ class DeviceWorker(QThread):
 
     def _push_fixed(self, rpm: int, level: int, src=None,
                     wait_s: float = 0.3, max_rx: int = 6):
-        """下发固定转速 (含补偿)。保活路径传 wait_s=0.05/max_rx=1, 不阻塞读循环。"""
-        cmd = self._trim_rpm(rpm)
+        """下发固定转速 (含补偿)。"""
+        # 温度墙满速指令不受负补偿影响。
+        cmd = MAX_RPM if self._temp_wall_active and rpm == MAX_RPM else self._trim_rpm(rpm)
         self.device.set_fixed_rpm(cmd, level=level, src=src,
                                   wait_s=wait_s, max_rx=max_rx)
         self._last_cmd_rpm = cmd
@@ -413,7 +555,11 @@ class DeviceWorker(QThread):
 
     def _update_rpm_trim(self, now: float):
         """loop 模式: 用 0x06 实测值闭环微调下发量 (死区 ±60, 每次最多 ±60)。"""
-        if getattr(self.config, 'rpm_trim_mode', 'off') != 'loop':
+        if self._onboard_enabled():
+            return
+        if self._temp_wall_active or getattr(self.config, 'rpm_trim_mode', 'off') != 'loop':
+            return
+        if getattr(self.config, 'button_follow_enabled', False):
             return
         if not self.device.connected or not self._last_sent_rpm:
             return
@@ -433,7 +579,9 @@ class DeviceWorker(QThread):
         if new == self._rpm_trim:
             return
         self._rpm_trim = new
-        self._last_sent_rpm = None        # 触发下一 tick 立即重发 (带新补偿)
+        # 补偿量变化但指令仍被限制在同一上下限时，不打断小屏倒计时。
+        if self._trim_rpm(self._last_sent_rpm) != self._last_cmd_rpm:
+            self._last_sent_rpm = None
         try:
             from .logbuf import LOGBUF
             LOGBUF.write(f'[补偿] 实测 {measured} vs 目标 {self._last_cmd_rpm} '
@@ -443,8 +591,11 @@ class DeviceWorker(QThread):
 
     # ============ 主循环 ============
     def stop(self):
-        self._stop = True
-        self._stop_event.set()
+        with self._connection_request_lock:
+            self._stop = True
+            self._stop_event.set()
+            self._auto_probe_cancel.set()
+        self._clear_pending_screen('程序正在退出')
         if getattr(self.device, 'unified', False) is True:
             self.device.cancel_pending('shutdown')
             self._cancel_brb03_requests('程序正在退出')
@@ -452,67 +603,25 @@ class DeviceWorker(QThread):
         self._screen_cancel.set()
         self.temps.stop()
 
-    # ---- 0x24 快速保活 (2026-10-19) ----
-    KEEPALIVE_S = 0.4
-
     def _start_keepalive(self):
-        """每 0.4s 重发一次当前固定转速/档位。
-
-        ⚠️ **这是"目标转速与实际不符"的根因修复** (2026-10-19 用户反馈: 目标 1700 实际
-        2000+，1550~1800 区间怎么都稳不住)。PROTOCOL.md §4.2 明确:
-        控制源=00(设备自控)时, 单次 0x24 固定转速会在 **~1 秒内被设备自动曲线夺回**,
-        要持续保持**需以 ~0.4s 周期重发**。旧版保活是 5 秒 (`due > 5.0`), 中间 4 秒设备
-        一直跑自己的曲线 ⇒ 实际转速跟着温度走, 与设定值无关 (1500→1590 是曲线恰好在
-        该温度的值, 1700→2000+ 同理)。
-        """
+        """约每 10 秒复核温源。周期发送 0x24 会重置小屏回切倒计时。"""
         if getattr(self, '_ka_thread', None) is not None:
             return
 
         def _loop():
-            ticks = 0
-            # ⚠️ `DeviceWorker._stop` 是 **bool 标志** (见 __init__: self._stop = False),
-            # 不是 threading.Event —— 旧实现按 Event 写了 .is_set()/.wait(), 线程一启动就
-            # AttributeError: 'bool' object has no attribute 'is_set' (2026-10-19 用户实测崩溃)。
             while not self._stop:
                 try:
-                    if not self._paused and self.device.connected and getattr(self.device, "model_id", "") != "BRB03":
-                        # 每 ~10s 复核一次控制源=01 (主机托管): 官方开场只发一次, 但实测
-                        # 设备在部分路径 (屏操作/重连) 后会回落到自控。
-                        # 2026-10-24: 改为**先读 0x23 再决定** —— 旧实现是无条件盲发 0x22,
-                        # 既不知道有没有掉控制, 又每 10s 多一次写操作。
-                        if ticks % 25 == 0:
-                            self._ensure_host_control()
-                        if (not self._uploading
-                                and not self.config.button_follow_enabled
-                                and self._last_sent_rpm is not None
-                                and self._last_tec_sent):
-                            # ⚠️ 2026-10-24 (用户实拍视频): **跟随物理按键模式下彻底停发 0x24 保活**。
-                            # 以前只是把档位换成"设备当前档位"再发, 但那解决不了本质问题 ——
-                            # 0x24 一落地就等于"主机重新设定档位+转速", 设备刚按下的按键状态被
-                            # 立刻覆盖; 而 `_dev_level()` 来自 0x25 轮询 (主循环 ~1s 一次),
-                            # 按键到轮询之间的窗口里发的还是**旧档位**, 于是"有概率切换成功、
-                            # 多数时候抽风"。
-                            # 现在: 跟随模式只在 `_gear_sync_tick` 检测到换档时下发一次该档配置,
-                            # 其余时间一个字节都不发, 设备自己管自己。
-                            # 走到这里必然不是跟随模式 (条件里已排除), 档位用主机自己的意图
-                            lvl = self._last_tec_sent
-                            # ⚠️ 必须短等待: set_fixed_rpm 默认 wait_s=0.3, 而这里 0.4s 一轮,
-                            # 0.3s 攥着设备锁 ⇒ 主循环 poll_report 抢不到锁, 0x06 上报被吞
-                            # (2026-10-21 实测: 4s 窗口一个 0x06 都没收到)。
-                            self._push_fixed(self._last_sent_rpm, lvl,
-                                             src=getattr(self, '_cooling_src', None),
-                                             wait_s=0.05, max_rx=1)
-                            # ⚠️ 2026-10-24: 这里**不能**写 _last_host_0x24_ts。
-                            # 保活是 0.4s 周期的**重发**, 不是"改主意"; 写了会让
-                            # `_gear_sync_tick` 的回声闸 (`now - ts < 6`) 永久为真,
-                            # 物理按键换档就再也检测不到了 (用户反馈"切换不了了")。
-                            # 回声由 _gear_sync_tick 里的 same_as_sent 兜住。
+                    if (not self._paused and not self._uploading and self.device.connected
+                            and getattr(self.device, 'model_id', '') != 'BRB03'):
+                        self._ensure_host_control()
                 except Exception:
                     pass
-                ticks += 1
-                time.sleep(self.KEEPALIVE_S)
+                for _ in range(10):
+                    if self._stop:
+                        return
+                    time.sleep(1.0)
 
-        self._ka_thread = threading.Thread(target=_loop, name='0x24-keepalive', daemon=True)
+        self._ka_thread = threading.Thread(target=_loop, name='0x23-temperature-source', daemon=True)
         self._ka_thread.start()
 
     def run(self):
@@ -526,6 +635,7 @@ class DeviceWorker(QThread):
             except Exception as e:
                 if getattr(self.device, 'unified', False) is True:
                     self.device.trace.error('worker_tick', e)
+                self._clear_pending_screen()
                 try:
                     self.connectionChanged.emit(False, f'内部错误: {e} (已重试)')
                 except Exception:
@@ -542,19 +652,18 @@ class DeviceWorker(QThread):
             pass
 
     def _ensure_host_control(self):
-        """控制源复核 (2026-10-24): 读 0x23 判断是否还在主机托管, 只有掉回自控才重申。
-
-        旧实现每 10s **无条件盲发** 0x22=01 —— 既不知道控制权有没有被夺回, 又白白多一次
-        写操作。0x23 是 0x22 的读回对 (真机判决实验: 0x22=01→0x23=1, =00→0x23=0, 改回→1)。
-        读失败 (设备忙/瞬断) 时保守照发, 不能因为读不到就不管。
-        """
+        """温源复核 (0x23): BRB02 3.0.3 固件实证 0x22/0x23/0x24[0]/0x25[0] 共用温源寄存器
+        (0=CPU / 1=GPU)。读回合法温源 0 或 1 时仅在本地未缓存时同步 _cooling_src，
+        不再把 CPU 温源 (0x23=0) 误判为'控制源被设备夺回'并强刷 0x22=01 与 0x24 保活自打架。"""
         src = self.device.get_cooling_source()
-        if src == 1:
-            return                                  # 仍由主机托管, 什么都不用做
-        self.device.mark_host_control()
-        if src == 0:
+        if src in (0, 1):
+            if self._cooling_src is None:
+                self._cooling_src = src
+            return
+        if src is not None:
+            self.device.mark_host_control()
             from .logbuf import LOGBUF
-            LOGBUF.write('[连接] 控制源被设备夺回 (0x23=0), 已重新声明主机托管')
+            LOGBUF.write(f'[连接] 检测到异常温源状态 (0x23={src}), 已重置温源寄存器')
 
     def _push_temps(self):
         """1Hz 把温度推给界面。
@@ -584,22 +693,36 @@ class DeviceWorker(QThread):
         if self._stop:
             return
         if getattr(self, '_disconnect_requested', False):
-            self._disconnect_requested = False
-            self.device.disconnect()
+            self._clear_pending_screen()
+            try:
+                self.stop_light_effects()
+                self.device.disconnect()
+            finally:
+                self._disconnect_requested = False
         self._push_temps()          # 温度先行: 不依赖设备是否连上
-        # 手动断开: 暂停轮询与重连
-        if self._paused:
+        with self._connection_request_lock:
+            paused = self._paused
+            reconnect = self._reconnect_req
+            if not paused:
+                self._screen_reconnecting = reconnect is not None
+                self._reconnect_req = None
+        if paused:
             self.msleep(300)
             return
         # GUI 的重连/换通道请求
-        if self._reconnect_req is not None:
-            self.device.conn_type = self._reconnect_req
-            self.config.conn_type = self._reconnect_req    # 通道切换持久化
-            self.config.save()
-            self._reconnect_req = None
-            self.device.disconnect()
-            self._last_sent_rpm = None
+        if reconnect is not None:
+            try:
+                self._clear_pending_screen('连接正在切换')
+                self.device.conn_type = reconnect
+                self.config.conn_type = reconnect    # 通道切换持久化
+                self.config.save()
+                self.device.disconnect()
+                self._clear_target()
+            finally:
+                self._screen_reconnecting = False
         if not self.device.connected:
+            self._clear_pending_screen()
+            self._clear_target()
             if not self._connect():
                 if self._stop:
                     return
@@ -611,51 +734,60 @@ class DeviceWorker(QThread):
         if getattr(self.device, 'model_id', '') == 'BRB03':
             self._tick_brb03()
             return
-        # 手动图片上传: 在 worker 线程内独占执行 (~16.3s), 期间不轮询/不下发/不切换
-        if self._upload_req is not None:
-            path, fh, fv, fit, zoom, px, py = self._upload_req
-            self._upload_req = None
-            self._run_image_upload(path, fh, fv, fit, zoom, px, py)
+        if self._run_next_screen_request():
             return
-        # 屏图读回 (0.1.8): 独占执行 (~30-60s), 期间同样独占
-        if getattr(self, '_read_req', False):
-            self._read_req = False
-            self._run_screen_read()
-            return
-        # 屏幕上屏队列: 串行执行 —— 未完成任务完成后再取下一个 (用户原则)
-        if self._screen_queue and not self._uploading and self._upload_req is None:
-            with self._screen_qlock:         # 消费与 GUI 侧 clear 竞争 (审计 G6)
-                req = self._screen_queue.popleft() if self._screen_queue else None
-            if req is not None:
-                self._run_screen_upload(req)
-                return
         # ⚠️ 2026-10-11 修复: 旧值 0.45 远短于设备**实际**上报周期 ⇒ 每轮 poll 约有
         # 1/3 概率整段漏掉上报, 返回 None 后被当成"瞬断"去走重连 + 自动切换探测
         # (假重连 / 假自动切换探测)。
         # **实测设备上报周期 = 1000ms**(每周期连发 2 帧, 帧间隔 ~1ms), 不是旧文档写的 500ms
         # —— 所以窗口必须 > 1 个周期; 取 1.1s 保证每轮都收到 (旧值 0.45/0.6 都必然漏)。
         # 物理按键档位配置写设备: 在 worker 线程执行 (GUI 线程直接写会卡 ~1.5s)
-        if self._button_push_req:
-            req, self._button_push_req = self._button_push_req, 0
-            try:
-                self.push_button_profiles(only=(0 if req < 0 else req))
-            except Exception as e:
-                from .logbuf import LOGBUF
-                LOGBUF.write(f'[按键] 档位配置写设备失败: {e}')
+        with self._onboard_lock():
+            with self._button_push_lock:
+                req, self._button_push_req = self._button_push_req, set()
+            if req:
+                try:
+                    self._push_button_slots(sorted(req))
+                except Exception as e:
+                    from .logbuf import LOGBUF
+                    LOGBUF.write(f'[按键] 档位配置写设备失败: {e}')
         st = self.device.poll_report(1.1)
+        if self._screen_session_ending():
+            return
+        if self.screen_active and not self.device.connected:
+            self._clear_pending_screen()
         if st is None:
             # 单次漏帧不判断: 连续 2 轮都收不到才认定"可能真断"(防假重连/假自动切换探测)
             self._miss_streak = getattr(self, '_miss_streak', 0) + 1
             if self._miss_streak < 2:
                 return
-            # 瞬断重连
-            if self.device.connect(cancel_event=self._stop_event):
+            # 瞬断重连也可能换掉设备句柄，即使本轮直接重连成功。
+            self._screen_reconnecting = True
+            try:
+                self._clear_pending_screen()
+                reconnected = self.device.connect(cancel_event=self._stop_event)
+            finally:
+                self._screen_reconnecting = False
+            if reconnected:
                 self._miss_streak = 0
-                self._last_sent_rpm = None   # 重连后强制重发当前目标 (防假成功残留, v3.61)
+                self._reset_connection_target_state()   # 重连后重置目标与档位基线, 避免首读误报物理换档
+                with self._light_lock():
+                    self._bind_light_session()
+                if getattr(self.device, 'model_id', '') == 'BRB03':
+                    self.stop_light_effects()
+                else:
+                    try:
+                        self._restore_brb02_lighting_on_connect()
+                    except Exception:
+                        pass
                 return
             # 确认断线: 双向自动切换探测
             now2 = time.time()
-            if self.config.auto_switch and now2 >= self._switch_cooldown_until \
+            if self.config.auto_switch and getattr(self.device, 'unified', False) is True:
+                self._unified_auto_switch(now2)
+                if self._reconnect_req is not None or self._paused or self._stop:
+                    return
+            elif self.config.auto_switch and now2 >= self._switch_cooldown_until \
                     and now2 - self._auto_probe_ts >= 3.0:
                 self._auto_probe_ts = now2
                 if self.device.conn_type == 'usb':
@@ -665,18 +797,20 @@ class DeviceWorker(QThread):
                     if addr:
                         self.device.ble_address = addr
                         self._switch_cooldown_until = now2 + 12
+                        self._reconnect_req = 'ble'
+                        self._clear_pending_screen('连接正在切换')
                         self.connectionChanged.emit(
                             False, 'USB 已断开, 发现蓝牙广播 —— 自动切换到蓝牙模式...')
-                        self._reconnect_req = 'ble'
                         return
                 else:
                     # 蓝牙断线: 探测 USB, 插线即切回有线
                     from .transport_usb import find_device
                     if find_device() is not None:
                         self._switch_cooldown_until = now2 + 12
+                        self._reconnect_req = 'usb'
+                        self._clear_pending_screen('连接正在切换')
                         self.connectionChanged.emit(
                             False, '检测到 USB 接入, 自动切换到有线模式...')
-                        self._reconnect_req = 'usb'
                         return
             self.connectionChanged.emit(
                 False, '蓝牙连接丢失 (重连中, 失败请长按配对键)' if self.device.conn_type == 'ble'
@@ -709,10 +843,11 @@ class DeviceWorker(QThread):
             if len(self.history) % 5 == 0:
                 self.historyChanged.emit()
 
-        # 0x07 主机参数推送 (1Hz): 屏幕参数页的唯一数据源, 不推则参数页纯白
+        # 0x07 主机参数推送 (1Hz): 屏幕参数页的唯一数据源; 板载控制需持续喂温
         if now - self._last_07_ts >= 1.0:
             self._last_07_ts = now
-            self._push_host_info07(cpu, gpu)
+            if self._should_push_host_info07():
+                self._push_host_info07(cpu, gpu)
 
         # ⚠️ 物理按键控制模式: **必须先读档再下发** —— 0x24 帧强制带档位, 若用上一轮的旧档位
         # 下发, 就会把用户刚按的档位覆盖回去 (2026-10-11 用户反馈"物理按钮切换还是被覆盖":
@@ -794,10 +929,375 @@ class DeviceWorker(QThread):
         return st['ema']
 
     # ============ 控制引擎 ============
-    def _control_tick(self, cpu: float, gpu: float, now: float):
+    def _target_lock(self):
+        lock = getattr(self, '_target_state_lock', None)
+        if lock is None:
+            lock = self.__dict__.setdefault('_target_state_lock', threading.Lock())
+        return lock
+
+    def _clear_target(self):
+        with self._target_lock():
+            self._drift_recovered_sig = None
+            self._last_sent_rpm = None
+            self._last_send_ts = 0.0
+            self._last_send_source = ''
+
+    def _reset_connection_target_state(self):
+        self._forget_onboard()
+        with self._target_lock():
+            self._drift_recovered_sig = None
+            self._last_sent_rpm = self._last_cmd_rpm = None
+            self._last_tec_sent = 0
+            self._last_send_ts = 0.0
+            self._last_send_source = ''
+            self._last_dev_level = self._last_dev_rpm = None
+
+    def _sync_follow_target_mode(self):
+        with self._target_lock():
+            following = bool(self.config.button_follow_enabled)
+            if following != getattr(self, '_follow_target_enabled', False):
+                self._follow_target_enabled = following
+                self._last_send_source = ''
+            return following
+
+    def _onboard_enabled(self):
+        return (getattr(self.config, 'brb02_onboard_curve_enabled', False) is True
+                and getattr(getattr(self, 'device', None), 'model_id', '') != 'BRB03')
+
+    def _onboard_lock(self):
+        if '_onboard_mutex' not in self.__dict__:
+            self.__dict__.setdefault('_onboard_mutex', threading.RLock())
+        return self._onboard_mutex
+
+    def _forget_onboard(self):
+        # 保护切换和重连只丢弃确认签名，不补充同一配置的写入额度。
+        self._onboard_curve_applied_sig = None
+
+    def _reset_onboard_retry(self, sig=None):
+        self._onboard_retry_sig = sig
+        self._onboard_write_count = 0
+        self._onboard_retry_after = 0.0
+        self._onboard_stop_fallback_done = False
+
+    def _resume_from_stop(self):
+        # 一次停转只消耗一次救援机会，不给失败的曲线补充写入额度。
+        self._ss_stopped = False
+        if not self._onboard_enabled() and not self.config.button_follow_enabled:
+            return
+        self._forget_onboard()
+        self._onboard_stop_fallback_done = False
+        if self._onboard_write_count >= 3:
+            self._onboard_retry_after = 0.0
+        if self.config.button_follow_enabled:
+            level = self._dev_level()
+            saved = self._button_retries.get(level)
+            if saved:
+                sig, count, after, _ = saved
+                self._button_retries[level] = (sig, count, 0.0 if count >= 3 else after, False)
+
+    def _onboard_busy(self):
+        return (getattr(self, '_uploading', False) or getattr(self, '_paused', False)
+                or getattr(self, '_stop', False) or getattr(self, '_protocol_capture_starting', False)
+                or getattr(self, '_protocol_capture_request', None) is not None
+                or getattr(self, '_protocol_capture', None) is not None
+                or getattr(self.config, 'protocol_collection_only', False))
+
+    def read_brb02_onboard_curve(self, level=None) -> dict:
+        level = self.config.brb02_onboard_curve_level if level is None else level
+        result = dict(ok=False, level=level, points=None, readback=None, source=None)
+        with self._onboard_lock():
+            if type(level) is not int or level not in range(1, 5):
+                return dict(result, message='请选择 L1–L4')
+            if (getattr(self.device, 'model_id', '') == 'BRB03'
+                    or not self.device.connected or self._onboard_busy()):
+                return dict(result, message='请连接空闲的风神 Pro')
+            try:
+                cur = self.device.get_cur_cooling()
+                result['readback'] = cur
+                send = getattr(self.device, '_send', None)
+                frames = send(protocol.get_any_cooling(level, 1)) if callable(send) else None
+                if isinstance(frames, (list, tuple)) and frames:
+                    replies = [data for cmd, data in frames if cmd == 0x26]
+                    if len(replies) != 1:
+                        raise ValueError('0x26 应答缺失或重复')
+                    data = replies[0]
+                    if len(data) < 15 or data[0] not in (0, 1) or data[1] != 1 or data[2] != level:
+                        raise ValueError('0x26 曲线应答头不匹配')
+                    result['source'] = ('cpu', 'gpu')[data[0]]
+                    result['points'] = onboard_points(protocol.parse_curve(data))
+                elif callable(getattr(type(self.device), '_send', None)):
+                    raise TimeoutError('0x26 未响应')
+                else:
+                    # 无原始帧接口的离线替身。真实设备空读绝不能再发第二次查询。
+                    result['points'] = onboard_points(self.device.get_curve(level))
+                    if cur and cur.get('src') in (0, 1):
+                        result['source'] = ('cpu', 'gpu')[cur['src']]
+                return dict(result, ok=True, message=f'已读取 L{level}')
+            except Exception as exc:
+                return dict(result, message=f'曲线读取失败 · {exc}')
+
+    def _restore_follow_slot(self, cooling, profile):
+        level, src = cooling['level'], cooling['src']
+        self._last_dev_level = self._last_tec_sent = level
+        self._last_sent_rpm = self._last_cmd_rpm = None
+        self._last_send_source = ''
+        if not self.device.connected or self._onboard_busy() or getattr(self.device, 'model_id', '') == 'BRB03':
+            raise RuntimeError('设备不可用')
+        if profile['mode'] == 'onboard_curve':
+            pts = onboard_points(profile['onboard_curve'])
+            src = int(profile['onboard_source'] == 'gpu')
+            self.device.set_curve(pts, level=level, src=src)
+            self._last_dev_rpm = None
+        else:
+            rpm = cooling.get('rpm')
+            if rpm is None:
+                rpm = profile['rpm']
+            self.device.set_fixed_rpm(rpm, level=level, src=src)
+            self._last_dev_rpm = self._last_sent_rpm = self._last_cmd_rpm = rpm
+            self._last_send_source = 'button-' + profile['mode']
+        self._cooling_src = src
+        self._last_host_0x24_ts = self._last_send_ts = time.time()
+
+    def _restore_non_follow_state(self, cooling, prev_onboard=None, prev_sent=None, prev_cmd=None):
+        if not self.device.connected or self._onboard_busy() or getattr(self.device, 'model_id', '') == 'BRB03':
+            raise RuntimeError('设备不可用')
+        if prev_onboard is not None:
+            pts = onboard_points(prev_onboard['points'])
+            level = prev_onboard['level']
+            src = int(prev_onboard['source'] == 'gpu')
+            self.device.set_curve(pts, level=level, src=src)
+            self._last_dev_level = self._last_tec_sent = level
+            self._last_dev_rpm = self._last_sent_rpm = self._last_cmd_rpm = None
+            self._last_send_source = ''
+            self._cooling_src = src
+            self._last_host_0x24_ts = self._last_send_ts = time.time()
+            return
+        level = cooling.get('level')
+        level = level if isinstance(level, int) and 1 <= level <= 4 else self._dev_level()
+        src = cooling.get('src')
+        src = src if src in (0, 1) else self._cooling_src
+        rpm = cooling.get('rpm') if cooling.get('form') == 0 else None
+        if not isinstance(rpm, int) or rpm < 0:
+            rpm = prev_cmd if isinstance(prev_cmd, int) else (
+                prev_sent if isinstance(prev_sent, int) else int(self.config.fixed_rpm or 0))
+        self.device.set_fixed_rpm(rpm, level=level, src=src)
+        target_rpm = prev_sent if isinstance(prev_sent, int) and prev_sent >= 0 else None
+        with self._target_lock():
+            self._last_dev_level = self._last_tec_sent = level
+            self._last_dev_rpm = self._last_cmd_rpm = rpm
+            self._last_sent_rpm = target_rpm
+            self._last_send_source = 'curve' if self.config.curve_enabled else 'manual'
+            self._last_host_0x24_ts = self._last_send_ts = time.time()
+        self._cooling_src = src
+
+    def apply_brb02_onboard_curve(self, points=None, source=None, level=None, enable=True) -> dict:
+        with self._onboard_lock():
+            cfg = self.config
+            source = cfg.brb02_onboard_curve_source if source is None else source
+            level = cfg.brb02_onboard_curve_level if level is None else level
+            result = dict(ok=False, applied=False, points=None, source=source, level=level, readback=None)
+            if getattr(self.device, 'model_id', '') == 'BRB03':
+                return dict(result, message='仅支持风神 Pro')
+            try:
+                pts = onboard_points(cfg.brb02_onboard_curve if points is None else points)
+            except ValueError as exc:
+                return dict(result, message=str(exc))
+            if source not in ('cpu', 'gpu') or type(level) is not int or level not in range(1, 5):
+                return dict(result, message='温源或档位无效')
+            result['points'] = pts
+            # 先核验候选值。RPC 等待期间，配置快照和其他保存路径只看得到原控制模式。
+            if not enable:
+                self._forget_onboard()
+                result.update(ok=True, message='已保存，未启用')
+            elif not self.device.connected or self._temp_wall_active or self._ss_stopped or self._onboard_busy():
+                self._forget_onboard()
+                self._reset_onboard_retry()
+                result.update(ok=True, message=('已保存，待保护解除或设备空闲后应用' if self.device.connected
+                                                else '离线已保存，连接后核验并应用'))
+            else:
+                previous = (self._curve_was_on, self._manual_until, self._onboard_retry_sig,
+                            self._onboard_write_count, self._onboard_retry_after, self._onboard_stop_fallback_done)
+                prev_sent_rpm, prev_cmd_rpm = self._last_sent_rpm, self._last_cmd_rpm
+                self._forget_onboard()
+                self._reset_onboard_retry()
+                rollback = {}
+                result = self._sync_onboard(candidate=(source, level, pts), rollback=rollback)
+                if not result.get('ok'):
+                    (self._curve_was_on, self._manual_until, self._onboard_retry_sig,
+                     self._onboard_write_count, self._onboard_retry_after, self._onboard_stop_fallback_done) = previous
+                    if 'cooling' in rollback:
+                        try:
+                            if cfg.button_follow_enabled and rollback.get('profile') is not None:
+                                self._restore_follow_slot(rollback['cooling'], rollback['profile'])
+                            else:
+                                self._restore_non_follow_state(
+                                    rollback['cooling'], rollback.get('prev_onboard'),
+                                    prev_sent=prev_sent_rpm, prev_cmd=prev_cmd_rpm)
+                            result['message'] += '，已请求恢复原控制状态'
+                        except Exception as exc:
+                            result['message'] += f'，恢复原控制状态失败 · {exc}'
+                    return result
+            cfg.brb02_onboard_curve = pts
+            cfg.brb02_onboard_curve_source = source
+            cfg.brb02_onboard_curve_level = level
+            cfg.brb02_onboard_curve_enabled = bool(enable)
+            if enable:
+                cfg.brb02_smart_engine = 'onboard'
+                cfg.curve_enabled = cfg.button_follow_enabled = cfg.tec_auto_enabled = False
+            cfg.save()
+            return result
+
+    def _sync_onboard(self, temp=None, button_level=None, candidate=None, rollback=None):
         cfg = self.config
-        temp = self._pick_temp(cpu, gpu)
+        if candidate is not None:
+            source, level, pts = candidate
+        elif button_level is None:
+            source, level = cfg.brb02_onboard_curve_source, cfg.brb02_onboard_curve_level
+            pts = cfg.brb02_onboard_curve
+        else:
+            level = button_level
+            prof = self._button_profile(level)
+            source = prof.get('onboard_source', 'cpu')
+            try:
+                pts = onboard_points(prof.get('onboard_curve'))
+            except ValueError:
+                return dict(ok=False, message='档位曲线无效')
+            if source not in ('gpu', 'cpu'):
+                return dict(ok=False, message='档位温源无效')
+        src = int(source == 'gpu')
+        sig = (src, level, tuple(map(tuple, pts)))
+        result = dict(points=pts, source=source, level=level, readback=None, ok=False, applied=False)
+
+        def verify():
+            state = self.read_brb02_onboard_curve(level)
+            cur = result['readback'] = state.get('readback')
+            if (not state.get('ok') or state.get('points') is None or not isinstance(cur, dict)
+                    or cur.get('form') not in (0, 1) or cur.get('src') not in (0, 1)
+                    or cur.get('level') not in range(1, 5)):
+                return 'unknown'
+            if button_level is not None and cur['level'] != level:
+                return 'unknown'  # 核验期间已换档，不能用旧档位写回。
+            if (cur['form'] == 1 and cur['src'] == src
+                    and cur['level'] == level and state.get('source') == source and state['points'] == pts):
+                return 'match'
+            return 'mismatch'
+
+        def defer(message):
+            # 写入超时可能只是应答丢失。冷却后总是先回读，达到上限后仍可只读确认。
+            delay = (3, 3, 6, 12)[self._onboard_write_count]
+            self._onboard_retry_after = time.monotonic() + delay
+            if button_level:
+                self._button_retries[level] = (sig, self._onboard_write_count, self._onboard_retry_after,
+                                               self._onboard_stop_fallback_done)
+            if self._onboard_write_count >= 3:
+                message += '，已停止自动写入，请检查设备后手动应用'
+            return dict(result, message=message)
+
+        self._curve_was_on = False
+        self._manual_until = 0.0
+        if getattr(self, '_onboard_curve_applied_sig', None) != sig:
+            self._onboard_curve_applied_sig = None
+            if getattr(self, '_onboard_retry_sig', None) != sig:
+                self._reset_onboard_retry(sig)
+                saved = self._button_retries.get(level) if button_level else None
+                if saved and saved[0] == sig:
+                    # 换档不能为未确认的槽位补充自动写入额度。
+                    (_, self._onboard_write_count, self._onboard_retry_after,
+                     self._onboard_stop_fallback_done) = saved
+            if time.monotonic() < self._onboard_retry_after:
+                return dict(result, message='等待重新读取设备曲线')
+            status = verify()
+            if status == 'unknown':
+                return defer('读取失败，稍后重新核验')
+            if status == 'mismatch':
+                if self._onboard_write_count >= 3:
+                    cur = result.get('readback') or {}
+                    if (cur.get('form') == 0 and cur.get('rpm') == 0
+                            and not getattr(self, '_onboard_stop_fallback_done', False)
+                            and not self._ss_stopped and not self._temp_wall_active
+                            and self.device.connected and not self._onboard_busy()):
+                        est = (self._curve_target(float(temp), curve=pts)
+                               if (temp is not None and temp > 1) else pts[0][1])
+                        max_rpm = getattr(self.device, 'MAX_RPM', 4800)
+                        max_rpm = max_rpm if isinstance(max_rpm, int) and max_rpm > 0 else 4800
+                        safe_rpm = max(1200, min(max_rpm, int(round(est))))
+                        try:
+                            self.device.set_fixed_rpm(safe_rpm, level=level, src=src)
+                            with self._target_lock():
+                                self._last_sent_rpm = self._last_cmd_rpm = safe_rpm
+                                self._last_host_0x24_ts = self._last_send_ts = time.time()
+                                self._last_tec_sent = level
+                                self._last_send_source = 'onboard-safe'
+                            self._onboard_stop_fallback_done = True
+                            from .logbuf import LOGBUF
+                            LOGBUF.write(
+                                f'[板载曲线] 恢复写入连续失败，设备仍停转(0 RPM)，已紧急恢复安全转速 {safe_rpm} RPM，请检查设备后手动重试'
+                            )
+                            return defer(f'曲线仍不一致，已紧急恢复安全转速 {safe_rpm} RPM')
+                        except Exception as exc:
+                            return defer(f'曲线仍不一致且安全转速恢复失败 · {exc}')
+                    return defer('曲线仍不一致')
+                enabled = candidate is not None or self._onboard_enabled()
+                if button_level is not None:
+                    enabled = (cfg.button_follow_enabled and self._dev_level() == level
+                               and self._button_profile(level) == prof)
+                if not self.device.connected or self._onboard_busy() or not enabled:
+                    return dict(result, message='设备忙或已断开')
+                if rollback is not None:
+                    cur = result['readback']
+                    rollback.update(
+                        cooling=dict(cur),
+                        profile=(copy.deepcopy(self._button_profile(cur['level']))
+                                 if cfg.button_follow_enabled else None),
+                        prev_onboard=(cfg.onboard_profile() if cfg.brb02_onboard_curve_enabled else None),
+                    )
+                self._onboard_write_count += 1
+                try:
+                    self.device.set_curve(pts, level=level, src=src)
+                except Exception as exc:
+                    return defer(f'写入未确认 · {exc}')
+                status = verify()
+                if status != 'match':
+                    return defer('写后读取失败' if status == 'unknown' else '写后回读不一致')
+            self._reset_onboard_retry(sig)
+            self._button_retries.pop(level, None)
+            self._onboard_curve_applied_sig = sig
+            self._onboard_readback = result['readback']
+            self._cooling_src = src
+            self._last_sent_rpm = self._last_cmd_rpm = self._drift_recovered_sig = None
+            self._last_send_source = ''
+        return dict(result, ok=True, applied=True, readback=self._onboard_readback, message=f'L{level} 板载曲线已确认')
+
+    def _control_tick(self, cpu: float, gpu: float, now: float):
+        with self._onboard_lock():
+            self._control_locked(cpu, gpu, now)
+
+    def _control_locked(self, cpu, gpu, now):
+        cfg = self.config
+        button_level = None
+        if cfg.button_follow_enabled and getattr(self.device, 'model_id', '') != 'BRB03':
+            prof = self._button_profile(self._dev_level())
+            if prof.get('mode') == 'onboard_curve':
+                if self._last_0x25_attempt > self._last_0x25_poll:
+                    return
+                button_level = self._dev_level()
+        onboard = self._onboard_enabled() or button_level is not None
+        if not onboard:
+            self._forget_onboard()
+        elif not cfg.temp_wall_enabled and self._temp_wall_active:
+            self._forget_onboard()
+            self._temp_wall_active = False
+        if onboard and not cfg.start_stop_enabled and self._ss_stopped:
+            self._resume_from_stop()
+        self._sync_follow_target_mode()
+        if onboard:
+            source = prof.get('onboard_source', 'cpu') if button_level else cfg.brb02_onboard_curve_source
+            temp = gpu if source == 'gpu' else cpu
+        else:
+            temp = self._pick_temp(cpu, gpu)
         if temp is None or temp <= 1:
+            if onboard and not (self._temp_wall_active or self._ss_stopped or self._onboard_busy()):
+                self._sync_onboard(button_level=button_level)
             return
         self._tec_tick(temp, now)   # 档位自动切换 (功能 #10)
 
@@ -807,6 +1307,7 @@ class DeviceWorker(QThread):
             if self._temp_wall_active:
                 if temp < wall - 3.0:         # 滞回解除
                     self._temp_wall_active = False
+                    self._forget_onboard()
                     self._last_sent_rpm = None  # 强制下一 tick 恢复正常控制
                     self._manual_until = 0.0    # 清手动保持窗, 防 4800 残留 (自检①)
                     from .logbuf import LOGBUF
@@ -816,6 +1317,7 @@ class DeviceWorker(QThread):
                     return
             elif temp >= wall:
                 self._temp_wall_active = True
+                self._forget_onboard()
                 from .logbuf import LOGBUF
                 LOGBUF.write(f'[温度墙] 触发 ({temp:.0f}°C ≥ {wall:.0f}°C), 拉满 4800 RPM')
                 self._apply_target(4800, now, 'tempwall')
@@ -825,14 +1327,20 @@ class DeviceWorker(QThread):
         if cfg.start_stop_enabled:
             if self._ss_stopped:
                 if temp > cfg.start_stop_on_above:
-                    self._ss_stopped = False
+                    self._resume_from_stop()
                 else:
                     self._apply_target(0, now, 'startstop')
                     return
             elif temp < cfg.start_stop_off_below:
                 self._ss_stopped = True
+                self._forget_onboard()
                 self._apply_target(0, now, 'startstop')
                 return
+
+        if onboard:
+            if not self._onboard_busy():
+                self._sync_onboard(temp=temp, button_level=button_level)
+            return
 
         # --- 物理按键控制模式 (0.1.10): 档位归设备物理按键, 工具箱「跟随」---
         # 目标转速按**当前档位**的配置取: mode='fixed' 用该档 rpm; mode='curve' 用该档**自己**的曲线。
@@ -938,7 +1446,8 @@ class DeviceWorker(QThread):
 
     def _apply_target(self, rpm: int, now: float, source: str):
         hyst = max(20, int(self.config.curve_hysteresis or 80))
-        if self.config.button_follow_enabled:
+        following = self._sync_follow_target_mode()
+        if following:
             # 物理按键控制模式: **档位归设备**, 这里只能原样回读的档位, 绝不按转速反推
             # (旧逻辑 `rpm>=3800→L4` 正是覆盖按键的根源)。
             level = self._dev_level()
@@ -950,9 +1459,9 @@ class DeviceWorker(QThread):
             # 0 = 尚未下发过 (初值), 不能拿它当"档位不一致"
             if self._last_tec_sent and level != self._last_tec_sent:
                 return
-            # 档位信息不新鲜时也不发: 0x25 轮询约 1s 一次, 按键按下到下次轮询之间
-            # `_dev_level()` 还是旧值 —— 此时发帧 = 用旧档位覆盖刚按下的档位。
-            if now - getattr(self, '_last_0x25_poll', 0) > 2.0:
+            # A failed or conflicting read cannot authorize a write using the previous gear.
+            last_confirmed = self._last_0x25_poll
+            if self._last_0x25_attempt > last_confirmed or now - last_confirmed > 2.0:
                 return
         elif self.config.tec_auto_enabled:
             level = self._tec_level
@@ -964,29 +1473,30 @@ class DeviceWorker(QThread):
             level = 2
         else:
             level = 1
-        # 档位映射 (v3.35): 手动模式按转速渐进 L1→L4 (散热器屏 FAN LV 平滑跟随)
-        # 5s 周期重发: 普通模式用来防止目标被设备夺回。
-        # ⚠️ 跟随物理按键模式下必须关掉 —— 周期性 0x24 会把设备刚按下的档位覆盖回去
-        # (用户实拍视频: "用物理按钮切换时会被一直下发数据覆盖, 有概率才成功")。
-        # 跟随模式改为纯事件驱动: 只有 _gear_sync_tick 检测到换档才下发该档配置。
-        due = (not self.config.button_follow_enabled) and (now - self._last_send_ts > 5.0)
-        # 停转 (rpm=0) 只在切换瞬间立即下发, 之后靠 due 5s 保活一次, 不再每 tick 重发 (审计 G1)
-        stop_now = rpm == 0 and self._last_sent_rpm != 0
-        # 「改主意」= 目标/档位真的变了 (区别于 due 的周期性重发)
-        # ⚠️ 2026-10-24: 回声时间戳只能在这里置位。旧实现连**周期重发**也记账, 而 0x24 保活
-        # 每 0.4s 一轮 ⇒ `_last_host_0x24_ts` 永远是新的, `_gear_sync_tick` 的
-        # `now - ts < 6` 回声闸永久为真 ⇒ **物理按键换档从此再没被检测到**
-        # (用户反馈"切换不了了/抽风"; 日志里只剩启动时那一次 L1, 之后 7 分钟空白)。
-        intent_changed = (self._last_sent_rpm is None or stop_now
-                          or abs(rpm - self._last_sent_rpm) >= hyst
-                          or (self.config.tec_auto_enabled and level != self._last_tec_sent))
-        if intent_changed or due:
+        # 仅在目标变化或 0x25 确认偏离后下发，稳态不打断小屏显示。
+        with self._target_lock():
+            stop_now = rpm == 0 and self._last_sent_rpm != 0
+            follow_sources = ('button-fixed', 'button-curve')
+            intent_changed = (self._last_sent_rpm is None or stop_now
+                              or (source == 'tempwall' and
+                                  (self._last_sent_rpm != rpm or self._last_tec_sent != level
+                                   or self._last_cmd_rpm not in (None, rpm)))
+                              or abs(rpm - self._last_sent_rpm) >= hyst
+                              or (self.config.tec_auto_enabled and level != self._last_tec_sent)
+                              or (following and source in follow_sources
+                                  and self._last_send_source not in follow_sources))
+        if intent_changed:
             self._push_fixed(rpm, level, src=getattr(self, '_cooling_src', None))
-            if intent_changed:
-                self._last_host_0x24_ts = time.time()   # 主机"改主意"才记账 (区分设备按钮)
-            self._last_sent_rpm = rpm
-            self._last_send_ts = now
-            self._last_tec_sent = level
+            self._last_host_0x24_ts = time.time()
+            with self._target_lock():
+                # 补发同一目标时保留记录，避免下轮 0x25 再次触发补发。
+                recovered = getattr(self, '_drift_recovered_sig', None)
+                if recovered is not None and recovered[-2:] != (rpm, level):
+                    self._drift_recovered_sig = None
+                self._last_sent_rpm = rpm
+                self._last_send_ts = now
+                self._last_tec_sent = level
+                self._last_send_source = source if following == self.config.button_follow_enabled else ''
 
     def _restore_pre_curve(self, now: float):
         """档位记忆 (v3.52): 关闭智能变频 → 恢复开启前记住的手动转速/档位。"""
@@ -1004,10 +1514,12 @@ class DeviceWorker(QThread):
             return
         try:
             self._push_fixed(mem, level, src=getattr(self, '_cooling_src', None))
-            self._last_sent_rpm = mem
-            self._last_tec_sent = level
+            with self._target_lock():
+                self._last_sent_rpm = mem
+                self._last_tec_sent = level
+                self._last_send_ts = now
+                self._last_send_source = 'manual'
             self._last_host_0x24_ts = now
-            self._last_send_ts = now
             self.deviceGearChanged.emit(level, mem)   # GUI 同步 (日志/托盘/标签)
             LOGBUF.write(f'[档位] 已退出智能变频, 恢复之前的档位: {mem} RPM (L{level})')
         except Exception as e:
@@ -1131,56 +1643,214 @@ class DeviceWorker(QThread):
         会明显卡界面 (2026-10-11 实测反馈)。level=1-4 只写该档, 其他值/0 = 全 4 档。
         """
         lvl = int(level or 0)
-        self._button_push_req = lvl if 1 <= lvl <= 4 else -1      # -1 = 全 4 档
+        with self._button_push_lock:
+            self._button_push_req.update([lvl] if lvl in range(1, 5) else range(1, 5))
 
     def push_button_profiles(self, only: int = 0) -> int:
-        """把档位的**固定转速**配置写进设备档位槽 (0x24 带 level)。`only`=0 写全 4 档。
+        with self._onboard_lock():
+            levels = [only] if only in range(1, 5) else list(range(1, 5))
+            return self._push_button_slots(levels)['written']
 
-        写进去之后 **不开工具箱时设备自己也能按每档的固定转速工作**。返回成功写入的档位数。
+    def apply_button_profiles(self, profiles, only=0) -> dict:
+        """候选值不进入运行配置，成功回读后按档提交。显式失败不排队重试。"""
+        with self._onboard_lock():
+            if (type(only) is not int or only not in range(5) or not isinstance(profiles, list)
+                    or len(profiles) != 4 or not all(isinstance(p, dict) for p in profiles)):
+                return dict(ok=False, written=0, failed=[], message='档位配置无效',
+                            button_profiles=copy.deepcopy(self.config.button_profiles))
+            levels = [only] if only else list(range(1, 5))
+            # 已显式提交的档位不再消费此前排队的旧请求，保留其他档位。
+            with self._button_push_lock:
+                self._button_push_req.difference_update(levels)
+            return self._push_button_slots(levels, copy.deepcopy(profiles))
 
-        ⚠️ `mode='curve'` (智能变频) 的档位**跳过不写**: 它的目标转速由**主机**按该档曲线
-        实时算 (设备读不到 CPU/GPU 温度), 设备侧那一档保持自己的出厂行为即可 ——
-        同时也彻底避开了"往设备 flash 写曲线"的风险 (非法锚点会导致开机循环)。
-        """
+    def _push_button_slots(self, levels, candidates=None):
         from .logbuf import LOGBUF
-        if not self.device.connected:
-            return 0
-        src = getattr(self, '_cooling_src', None)
-        levels = [int(only)] if 1 <= int(only or 0) <= 4 else [1, 2, 3, 4]
-        ok = skipped = 0
-        for lvl in levels:
-            prof = self._button_profile(lvl)
-            if prof.get('mode') == 'curve':
-                skipped += 1
-                continue
+        explicit = candidates is not None
+        previous = copy.deepcopy(self.config.button_profiles)
+        if not explicit:
+            candidates = previous
+        written, skipped, errors = set(), set(), []
+
+        def finish(reason=''):
+            if reason:
+                errors.append(reason)
+            # 主机曲线无槽可写。整批硬件写入失败时连主机档也保留原配置。
+            accepted = written | skipped if written or not errors else set()
+            failed = sorted(set(levels) - accepted)
+            if explicit:
+                committed = copy.deepcopy(previous)
+                for lvl in accepted:
+                    committed[lvl - 1] = candidates[lvl - 1]
+                self.config.button_profiles = committed
+                self.config.save()
+            message = f'已写入 {len(written)} 档'
+            if skipped:
+                message += f'，主机曲线跳过 {len(skipped)} 档'
+            if failed:
+                message += '，未提交 ' + '、'.join(f'LV{i}' for i in failed)
+            if errors:
+                message += ' · ' + '，'.join(errors)
+            LOGBUF.write('[按键] ' + message)
+            return dict(ok=not failed and not errors, written=len(written), failed=failed,
+                        button_profiles=copy.deepcopy(self.config.button_profiles), message=message)
+
+        if (not self.device.connected or self._onboard_enabled() or self._onboard_busy()
+                or getattr(self.device, 'model_id', '') == 'BRB03'):
+            return dict(ok=False, written=0, failed=levels, button_profiles=previous,
+                        message='请连接空闲的风神 Pro 并退出独立板载模式')
+
+        def defer():
+            if not explicit:
+                with self._button_push_lock:
+                    self._button_push_req.update(levels)
+
+        def slot_temp():
             try:
-                self._push_fixed(int(prof.get('rpm') or 0), lvl, src=src)
-                ok += 1
+                cpu, gpu = self.temps.snapshot()
+                profile = self._button_profile(cur)
+                if profile.get('mode') == 'onboard_curve':
+                    return gpu if profile.get('onboard_source') == 'gpu' else cpu
+                return self._pick_temp(cpu, gpu)
+            except Exception:
+                return None
+
+        def temperature_wall_active(temp):
+            return self.config.temp_wall_enabled and (
+                self._temp_wall_active
+                or (temp is not None and temp >= float(self.config.temp_wall_temp))
+            )
+
+        src = self._cooling_src
+        cur = self._dev_level()
+        if explicit or self.config.button_follow_enabled:
+            try:
+                cooling = self.device.get_cur_cooling() or {}
+            except Exception:
+                cooling = {}
+            cur = cooling.get('level', cooling.get('on')) if isinstance(cooling, dict) else None
+            if type(cur) is not int or not 1 <= cur <= 4:
+                defer()
+                return finish('当前档位读取失败')
+            src = cooling.get('src', cooling.get('mode', src))
+
+        if temperature_wall_active(slot_temp()):
+            defer()
+            return finish('温度墙保护中')
+
+        def slot(profile):
+            source = profile.get('onboard_source', 'cpu')
+            if source not in ('cpu', 'gpu'):
+                raise ValueError('温源无效')
+            return onboard_points(profile.get('onboard_curve')), int(source == 'gpu')
+
+        current = previous[cur - 1]
+        if current.get('mode') == 'onboard_curve':
+            try:
+                slot(current)
+            except ValueError:
+                return finish('原档位曲线无效，无法安全恢复')
+
+        # 显式同步和板载恢复将当前档放到最后，避免重复磨损。
+        if cur in levels and (explicit or candidates[cur - 1].get('mode') == 'onboard_curve'):
+            levels.remove(cur)
+            levels.append(cur)
+        attempted = restored = False
+        for lvl in levels:
+            prof = candidates[lvl - 1]
+            mode = prof.get('mode')
+            if mode == 'curve':
+                skipped.add(lvl)
+                continue
+            if temperature_wall_active(slot_temp()):
+                errors.append('温度墙保护中')
+                defer()
+                break
+            if not self.device.connected or self._onboard_busy() or getattr(self.device, 'model_id', '') == 'BRB03':
+                errors.append('设备忙或断开')
+                break
+            try:
+                if mode == 'onboard_curve':
+                    pts, source = slot(prof)
+                    attempted = True
+                    self.device.set_curve(pts, level=lvl, src=source)
+                    if explicit:
+                        state = self.read_brb02_onboard_curve(lvl)
+                        rb = state.get('readback') or {}
+                        if (not state['ok'] or state['points'] != pts or rb.get('form') != 1
+                                or rb.get('level') != lvl or rb.get('src') != source
+                                or state['source'] != ('cpu', 'gpu')[source]):
+                            raise RuntimeError('板载曲线回读未确认')
+                elif mode == 'fixed':
+                    rpm = prof.get('rpm')
+                    if type(rpm) is not int or not 0 <= rpm <= MAX_RPM:
+                        raise ValueError('转速无效')
+                    attempted = True
+                    cmd = self._push_fixed(rpm, lvl, src=src)
+                    if explicit:
+                        rb = self.device.get_cur_cooling() or {}
+                        if rb.get('form') != 0 or rb.get('level') != lvl or rb.get('rpm') != cmd:
+                            raise RuntimeError('固定转速回读未确认')
+                else:
+                    raise ValueError('模式无效')
+                restored = lvl == cur
+                written.add(lvl)
             except Exception as e:
-                LOGBUF.write(f'[按键] L{lvl} 固定转速写入设备失败 (已跳过): {e}')
+                errors.append(f'LV{lvl} 写入失败 · {e or type(e).__name__}')
             time.sleep(0.08)
-        LOGBUF.write(f'[按键] 固定转速已写入设备档位槽: {ok}/{len(levels)} 档'
-                     + (f'（{skipped} 档为智能变频, 由主机实时驱动, 未写设备）' if skipped else '')
-                     + ('；不开工具箱设备也能保持' if ok else ''))
         # ⚠️ 2026-10-24: 写槽用的是**带 level 的 0x24**, 每写一档就把设备切到那一档。
         # 写完全 4 档后设备会停在 L4 —— 用户只是改了个配置, 档位却被改掉了。
         # 这里把设备恢复到当前档位 (跟随模式下尤其重要: 档位归设备, 不能被写槽带跑)。
-        if ok:
+        if attempted:
             try:
-                cur = self._dev_level()
-                prof = self._button_profile(cur)
-                if prof.get('mode') == 'curve':
-                    self._last_sent_rpm = None      # 交给引擎按该档曲线重发
+                self._forget_onboard()
+                if not self.device.connected or self._onboard_busy() or getattr(self.device, 'model_id', '') == 'BRB03':
+                    raise RuntimeError('设备不可用')
+                prof = candidates[cur - 1] if cur in written or (cur in skipped and written) else current
+                temp = slot_temp()
+                if temperature_wall_active(temp):
+                    self._temp_wall_active = True
+                    target = MAX_RPM
+                    source = 'tempwall'
+                elif prof.get('mode') == 'onboard_curve':
+                    if self._ss_stopped and self.config.start_stop_enabled:
+                        target, source = 0, 'startstop'
+                    else:
+                        if not restored:
+                            restore_points, restore_src = slot(prof)
+                            self.device.set_curve(restore_points, level=cur, src=restore_src)
+                        self._last_sent_rpm = self._last_cmd_rpm = None
+                        self._last_send_source = ''
+                        self._last_dev_level = self._last_tec_sent = cur
+                        self._last_dev_rpm = None
+                        self._last_host_0x24_ts = time.time()
+                        return finish()
+                elif prof.get('mode') == 'curve':
+                    source = 'button-curve'
+                    if temp is not None and temp > 1:
+                        target = self._curve_target(temp, curve=prof.get('curve'))
+                    else:
+                        pts = prof.get('curve') or []
+                        target = int(pts[0][1]) if pts else int(prof.get('rpm') or self.config.fixed_rpm or 1200)
                 else:
-                    self._push_fixed(int(prof.get('rpm') or 0), cur, src=src)
-                    self._last_sent_rpm = int(prof.get('rpm') or 0)
+                    target = int(prof.get('rpm') or 0)
+                    source = 'button-fixed'
+                if not (restored and source == 'button-fixed'):
+                    self._push_fixed(target, cur, src=src)
+                now = time.time()
+                with self._target_lock():
+                    self._last_sent_rpm = target
                     self._last_tec_sent = cur
-                    self._last_host_0x24_ts = time.time()
+                    self._last_dev_level = cur
+                    self._last_dev_rpm = target
+                    self._last_send_ts = now
+                    self._last_send_source = source if self.config.button_follow_enabled else ''
+                self._last_host_0x24_ts = now
                 LOGBUF.write(f'[按键] 写槽后已恢复到当前档位 L{cur}')
             except Exception as e:
                 self._last_sent_rpm = None
-                LOGBUF.write(f'[按键] 写槽后恢复档位失败 (交引擎重发): {e}')
-        return ok
+                errors.append(f'恢复 LV{cur} 失败 · {e}')
+        return finish()
 
     def read_device_button_profiles(self) -> int:
         """从设备读回 4 档**曲线槽** (0x26 form=1) 作为按键模式的初始配置。
@@ -1189,8 +1859,12 @@ class DeviceWorker(QThread):
         四档都 1200 固定 ⇒ 直接开启会把出厂差异压平。先点这个按钮读回, 初始配置就等于
         设备原生行为, 再按需微调。返回成功读取的档位数。
         """
+        with self._onboard_lock():
+            return self._read_button_slots()
+
+    def _read_button_slots(self):
         from .logbuf import LOGBUF
-        if not self.device.connected:
+        if not self.device.connected or getattr(self.device, 'model_id', '') == 'BRB03' or self._onboard_busy():
             return 0
         ok = 0
         for lvl in range(1, 5):
@@ -1198,18 +1872,19 @@ class DeviceWorker(QThread):
             try:
                 for c, x in self.device._send(protocol.get_any_cooling(lvl, 1),
                                               wait_s=0.4, max_rx=4):
-                    if c == 0x26 and len(x) >= 16:      # [src][form][level] + 4×[t][rpm16]
-                        pts = [(x[3 + i * 3], x[4 + i * 3] | (x[5 + i * 3] << 8))
-                               for i in range(4)]
+                    if (c == 0x26 and len(x) in (15, 16) and x[0] in (0, 1)
+                            and x[1] == 1 and x[2] == lvl):
+                        pts = onboard_points(protocol.parse_curve(x))
+                        source = ('cpu', 'gpu')[x[0]]
                         break
             except Exception as e:
                 LOGBUF.write(f'[按键] 读 L{lvl} 曲线槽失败: {e}')
             if pts:
                 old = self._button_profile(lvl)
                 self.config.button_profiles[lvl - 1] = {
-                    'mode': 'curve',
+                    'mode': 'onboard_curve', 'onboard_curve': pts, 'onboard_source': source,
                     'rpm': int(old.get('rpm') or 1200),
-                    'curve': [list(p) for p in pts],
+                    'curve': [[t, estimate_onboard(pts, t)] for t in TEMPS_ANCHORS],
                 }
                 ok += 1
             time.sleep(0.08)
@@ -1249,31 +1924,133 @@ class DeviceWorker(QThread):
         """按灯效模式起停联动流: 音频同步 (槽位 7) → 0x15 电平推送;
         响应 (槽位 6) → 0x16 按键事件。其他模式两者皆停。"""
         from .protocol import RGB_MODE_AUDIO, RGB_MODE_REACTIVE
-        if mode == RGB_MODE_AUDIO:
-            self._stop_keypress()
-            self._start_audio()
-        elif mode == RGB_MODE_REACTIVE:
-            self._stop_audio()
-            self._start_keypress()
-        else:
-            self._stop_audio()
-            self._stop_keypress()
+        with self._light_lock():
+            dev, transport = self._bind_light_session()
+            model = getattr(dev, 'model_id', None)
+            cached = getattr(dev, 'lighting', None)
+            if model == 'BRB02' and isinstance(cached, dict) and 'mode' in cached:
+                mode = cached['mode'] & 0x0F
+            sw = getattr(dev, 'rgb_on', None)
+            if sw is False or not self._light_stream_ready(dev, transport):
+                self.stop_light_effects()
+            elif mode == RGB_MODE_AUDIO:
+                self._stop_keypress()
+                self._start_audio()
+            elif mode == RGB_MODE_REACTIVE:
+                self._stop_audio()
+                self._start_keypress()
+            else:
+                self.stop_light_effects()
+
+    def _light_stream_ready(self, dev, transport):
+        model = getattr(dev, 'model_id', None)
+        return (dev is self.device and transport is getattr(dev, '_t', None)
+                and not self._uploading and not getattr(self, '_paused', False)
+                and not getattr(self, '_disconnect_requested', False)
+                and model != 'BRB03'
+                and (model != 'BRB02' or getattr(dev, 'rgb_on', None) is True))
+
+    def _init_audio_sender(self):
+        self._audio_condition = threading.Condition()
+        self._audio_generation = None
+        self._audio_pending = None
+        self._audio_inflight = None
+        self._audio_sender = None
+        self._last_audio_wire = None
 
     def _start_audio(self):
         from .logbuf import LOGBUF
-        if self._audio_pusher is not None:
-            return
         from .audio_sync import AudioLevelPusher
+        if not hasattr(self, '_audio_condition'):
+            self._init_audio_sender()
+        device = self.device
+        transport = getattr(device, '_t', None)
+        generation = object()
 
-        def cb(level):
-            if self.device.connected and not self._uploading:
-                self.device._send(protocol.build_frame(0x15, bytes([level & 0xFF])))
+        def enqueue(level):
+            with self._audio_condition:
+                if generation is not self._audio_generation:
+                    return
+                if not self._light_stream_ready(device, transport):
+                    self._audio_pending = None
+                    self._last_audio_wire = None
+                    return
+                self._audio_pending = (device, transport, int(level > 0))
+                self._audio_condition.notify()
 
-        self._audio_pusher = AudioLevelPusher(
-            cb, log=lambda s: LOGBUF.write(s),
-            sensitivity=getattr(self.config, 'audio_sens', 'medium'))
-        self._audio_pusher.start()
+        with self._audio_condition:
+            if self._audio_pusher is not None:
+                return
+            self._audio_generation = generation
+            self._last_audio_wire = None
+            self._audio_pusher = AudioLevelPusher(
+                enqueue, log=LOGBUF.write,
+                sensitivity=getattr(self.config, 'audio_sens', 'medium'))
+            if self._audio_sender is None:
+                self._audio_sender = threading.Thread(
+                    target=self._send_audio_levels, name='Brb02AudioSend', daemon=True)
+                self._audio_sender.start()
+            self._audio_pusher.start()
         LOGBUF.write('[灯效] 音频同步电平推送已启动 (0x15)')
+
+    def _send_audio_levels(self):
+        last_transport = None
+        while True:
+            with self._audio_condition:
+                self._audio_condition.wait_for(
+                    lambda: self._audio_generation is None or self._audio_pending is not None)
+                generation = self._audio_generation
+                if generation is None:
+                    self._audio_sender = None
+                    return
+                device, transport, _ = self._audio_pending
+
+            # USB 存活检查可能枚举总线，与发送一样放在采样线程之外。
+            connected = self._light_stream_ready(device, transport) and device.connected
+            with self._audio_condition:
+                pending = self._audio_pending
+                if generation is not self._audio_generation or pending is None:
+                    continue
+                queued_device, queued_transport, wire_lvl = pending
+                # A newer sample on this connection can reuse the liveness check.
+                if queued_device is not device or queued_transport is not transport:
+                    continue
+                self._audio_pending = None
+                self._audio_condition.notify_all()
+                if not connected or not self._light_stream_ready(device, transport):
+                    self._last_audio_wire = None
+                    continue
+                if wire_lvl == self._last_audio_wire and transport is last_transport:
+                    continue
+                self._audio_inflight = generation
+
+            confirmed = False
+            try:
+                frame = protocol.build_frame(0x15, bytes([wire_lvl]))
+                send = device._send
+                if getattr(send, '__func__', None) in _BRB02_SEND_METHODS:
+                    replies = device._send_on_transport(transport, frame, wait_s=0.02, max_rx=1)
+                else:
+                    replies = send(frame, wait_s=0.02, max_rx=1)
+                confirmed = any(cmd == 0x15 for cmd, _ in replies)
+            except Exception:
+                pass
+            finally:
+                with self._audio_condition:
+                    self._audio_inflight = None
+                    if generation is self._audio_generation:
+                        ready = self._light_stream_ready(device, transport)
+                        self._last_audio_wire = wire_lvl if confirmed and ready else None
+                        last_transport = transport
+                    self._audio_condition.notify_all()
+
+    def _begin_screen_io(self):
+        """等已开始的音频事务结束，再开始独占屏幕传输。"""
+        with self._audio_condition:
+            self._uploading = True
+            self._audio_pending = None
+            self._last_audio_wire = None
+            self._audio_condition.wait_for(lambda: not self._audio_inflight)
 
     def set_audio_sensitivity(self, name: str):
         """参数页改灵敏度: 落配置 + 运行中的推送器立即生效。"""
@@ -1283,9 +2060,24 @@ class DeviceWorker(QThread):
             self._audio_pusher.set_sensitivity(self.config.audio_sens)
 
     def _stop_audio(self):
-        if self._audio_pusher is not None:
-            self._audio_pusher.stop()
-            self._audio_pusher = None
+        if not hasattr(self, '_audio_condition'):
+            return
+        with self._audio_condition:
+            pusher, self._audio_pusher = self._audio_pusher, None
+            inflight = self._audio_inflight
+            self._audio_generation = None
+            self._audio_pending = None
+            self._last_audio_wire = None
+            self._audio_condition.notify_all()
+        try:
+            if pusher is not None:
+                pusher.stop()
+        finally:
+            if inflight is not None:
+                # 停止返回前等旧事务退场。新一代流可在等待期间入槽。
+                with self._audio_condition:
+                    self._audio_condition.wait_for(lambda: self._audio_inflight is not inflight)
+        if pusher is not None:
             from .logbuf import LOGBUF
             LOGBUF.write('[灯效] 音频同步电平推送已停止')
 
@@ -1294,19 +2086,30 @@ class DeviceWorker(QThread):
         if self._keypress_pusher is not None:
             return
         from .keypress_sync import KeyPressPusher
+        dev = self.device
+        transport = getattr(dev, '_t', None)
 
         def cb():
-            if self.device.connected and not self._uploading:
-                self.device._send(protocol.build_frame(0x16))
+            with self._light_lock():
+                if (self._keypress_pusher is not pusher
+                        or not self._light_stream_ready(dev, transport) or not dev.connected):
+                    return
+                frame = protocol.build_frame(0x16)
+                send = dev._send
+                if getattr(send, '__func__', None) in _BRB02_SEND_METHODS:
+                    dev._send_on_transport(transport, frame, wait_s=0.45, max_rx=6)
+                elif self._light_stream_ready(dev, transport):
+                    send(frame)
 
-        self._keypress_pusher = KeyPressPusher(cb, log=lambda s: LOGBUF.write(s))
-        self._keypress_pusher.start()
+        pusher = self._keypress_pusher = KeyPressPusher(cb, log=lambda s: LOGBUF.write(s))
+        pusher.start()
         LOGBUF.write('[灯效] 按键事件推送已启动 (0x16, 响应灯效)')
 
     def _stop_keypress(self):
-        if self._keypress_pusher is not None:
-            self._keypress_pusher.stop()
+        pusher = getattr(self, '_keypress_pusher', None)
+        if pusher is not None:
             self._keypress_pusher = None
+            pusher.stop()
             from .logbuf import LOGBUF
             LOGBUF.write('[灯效] 按键事件推送已停止')
 
@@ -1351,6 +2154,13 @@ class DeviceWorker(QThread):
         except Exception:
             return None
 
+    def _should_push_host_info07(self) -> bool:
+        """BRB02 1Hz 0x07 参数页推送门控: 板载曲线独立于参数页开关，需要持续喂温度。"""
+        return (bool(getattr(self.config, 'screen_param_push', True)) or self._onboard_enabled()
+                or (getattr(self.device, 'model_id', '') != 'BRB03'
+                    and getattr(self.config, 'button_follow_enabled', False)
+                    and any(p.get('mode') == 'onboard_curve' for p in self.config.button_profiles)))
+
     def _push_host_info07(self, cpu: float, gpu: float):
         """屏幕参数页推送 (1Hz), 格式/ID 语义见 protocol.build_host_info。"""
         self.device.push_host_info(self._host_info_entries(cpu, gpu))
@@ -1362,9 +2172,79 @@ class DeviceWorker(QThread):
         return [frame] * 16
 
     # ============ 屏幕图片上传 ============
+    def _screen_lock(self):
+        """正常构造时初始化，绕过 __init__ 的实例首次访问时只补缺失字段。"""
+        state = self.__dict__
+        if not state.get('_screen_state_ready'):
+            # 引擎持锁检查 screen_active 时会再次取锁。
+            lock = state.setdefault('_screen_qlock', threading.RLock())
+            with lock:
+                state.setdefault('_uploading', False)
+                state.setdefault('_upload_req', None)
+                state.setdefault('_read_req', None)
+                state.setdefault('_screen_queue', collections.deque(maxlen=4))
+                state.setdefault('_screen_generation', 0)
+                state.setdefault('_screen_reconnecting', False)
+                state.setdefault('_upload_cancel', threading.Event())
+                state.setdefault('_screen_cancel', threading.Event())
+                state['_screen_state_ready'] = True
+        return self._screen_qlock
+
+    def _screen_session_ending(self):
+        return (getattr(self, '_stop', False) or getattr(self, '_paused', False)
+                or getattr(self, '_reconnect_req', None) is not None
+                or getattr(self, '_disconnect_requested', False) or getattr(self, '_screen_reconnecting', False))
+
+    def _clear_pending_screen(self, reason='设备连接已断开'):
+        """只撤销未出队的任务；显式请求在锁外通知页面，执行中的传输自行收尾。"""
+        with self._screen_lock():
+            self._screen_generation += 1
+            manual = self._upload_req
+            read = self._read_req
+            restores = [q for q in self._screen_queue if isinstance(q, dict) and q.get('is_restore_info_card')]
+            self._upload_req = None
+            self._read_req = None
+            self._screen_queue.clear()
+            if not self._uploading and not getattr(self, '_stop', False):
+                self._upload_cancel.clear()
+                self._screen_cancel.clear()
+        failure = {'ok': False, 'canceled': False, 'reason': reason}
+        if manual:
+            self.last_upload_kind = 'manual'
+            self.uploadFinished.emit(dict(failure, request_id=manual['request_id']))
+        for req in restores:
+            self.last_upload_kind = 'screen'
+            self.uploadFinished.emit(dict(failure, is_restore_info_card=True, request_ids=req.get('request_ids', [])))
+        if read:
+            self.screenReadFinished.emit(dict(failure, request_id=read['request_id']))
+
+    def _run_next_screen_request(self):
+        # 出队与占用设备必须在同一临界区内，不能在两者之间断开。传输和信号均在锁外。
+        with self._screen_lock():
+            if self._screen_session_ending() or self._uploading:
+                return True
+            if self._upload_req is not None:
+                run, kwargs = self._run_image_upload, self._upload_req
+                self._upload_req = None
+            elif self._read_req:
+                run, kwargs = self._run_screen_read, self._read_req
+                self._read_req = None
+            elif self._screen_queue:
+                queue = self._screen_queue
+                req = queue.pop(0) if isinstance(queue, list) else queue.popleft()
+                run, kwargs = self._run_screen_upload, {'req': req}
+            else:
+                return False
+            self._uploading = True
+        try:
+            run(**kwargs)
+        finally:
+            self._uploading = False
+        return True
+
     def start_image_upload(self, path: str, flip_h: bool = False, flip_v: bool = False,
                            fit: str = 'stretch', zoom: int = 100,
-                           pan_x: int = 0, pan_y: int = 0):
+                           pan_x: int = 0, pan_y: int = 0, *, request_id=None):
         """请求上传图片到屏幕 (GUI 调用, 立即返回; 实际在 worker 线程内执行)。
 
         手动上传优先于自动信息卡: 清掉待执行的自动上屏请求; 成功后模式转 custom。
@@ -1374,46 +2254,76 @@ class DeviceWorker(QThread):
         永久卡死**。zoom/pan 现作为正式参数传入 (预览与上传同源, 兑现 v0.1.9 承诺)。
         """
         if getattr(self.device, 'model_id', '') == 'BRB03':
-            self.uploadFinished.emit({'ok': False, 'error': '黑鲨风神 BRB03 没有屏幕'})
+            self.last_upload_kind = 'manual'
+            self.uploadFinished.emit({'ok': False, 'error': '黑鲨风神 BRB03 没有屏幕', 'request_id': request_id})
             return
-        self._upload_cancel.clear()
-        with self._screen_qlock:             # 队列操作持锁 (审计 G6)
-            self._screen_queue.clear()       # 手动图片优先: 清掉待执行的自动上屏
-        self._upload_req = (path, flip_h, flip_v, fit,
-                            int(zoom or 100), int(pan_x or 0), int(pan_y or 0))
-        self._screen_cancel.clear()   # 新上传不应继承上一次取消的残留状态
+        generation = getattr(self, '_screen_generation', 0)
+        if not self.device.connected:
+            raise RuntimeError('设备连接已断开')
+        with self._screen_lock():
+            if self._screen_session_ending() or generation != self._screen_generation:
+                raise RuntimeError('设备连接已断开或正在切换')
+            if self._upload_req is not None and self._upload_req['request_id'] is not None:
+                raise RuntimeError('已有图片上传请求正在排队')
+            self._upload_cancel.clear()
+            # 只撤掉自动决策，已受理的显式恢复仍需独立完成。
+            restores = [q for q in self._screen_queue if q.get('is_restore_info_card')]
+            self._screen_queue.clear()
+            self._screen_queue.extend(restores)
+            self._upload_req = dict(path=path, flip_h=flip_h, flip_v=flip_v, fit=fit,
+                                    zoom=int(zoom or 100), pan_x=int(pan_x or 0), pan_y=int(pan_y or 0),
+                                    request_id=request_id)
+            if not self._uploading:
+                self._screen_cancel.clear()
 
     def cancel_image_upload(self):
         """请求取消正在进行的上传 (手动/自动上屏一律生效, 尽力而为)。"""
+        self._screen_lock()
         self._upload_cancel.set()
         self._screen_cancel.set()
 
     @property
     def uploading(self) -> bool:
-        return self._uploading
+        return getattr(self, '_uploading', False)
 
     @property
     def screen_active(self) -> bool:
-        """手动/自动上屏任一在执行或排队 (GUI 忙态判定, 防误复位/重复排队)。"""
-        return (self._uploading or self._upload_req is not None
-                or bool(self._screen_queue))
+        """上屏或读回正在执行或排队。"""
+        with self._screen_lock():
+            return self._uploading or self._upload_req is not None or bool(self._read_req or self._screen_queue)
 
-    def start_screen_read(self) -> bool:
+    def start_screen_read(self, *, request_id=None) -> bool:
         """请求读回当前屏图 (0xC7/0xC8, 约几十秒); 返回 False = 忙/未连接。"""
-        if self._uploading or self._upload_req is not None or self._read_req:
+        generation = getattr(self, '_screen_generation', 0)
+        if self.uploading or not self.device.connected:
             return False
-        if getattr(self.device, 'model_id', '') == 'BRB03': return False
-        if not self.device.connected or self.device.conn_type != 'usb':
-            return False
-        self._read_req = True
-        return True
+        with self._screen_lock():
+            if (self._uploading or self._upload_req is not None or self._read_req or bool(self._screen_queue)
+                    or generation != self._screen_generation
+                    or self._screen_session_ending() or self.device.conn_type != 'usb'
+                    or getattr(self.device, 'model_id', '') == 'BRB03'):
+                return False
+            self._read_req = {'request_id': request_id}
+            return True
 
-    def _run_screen_read(self):
+    def _run_screen_read(self, *, request_id=None):
         """worker 线程内独占执行屏图读回; 结束后恢复引擎 (同上传路径)。"""
+        try:
+            res = self._read_screen_result()
+        except Exception as exc:
+            if request_id is None:
+                raise
+            res = dict(ok=False, canceled=False, reason=str(exc), saved_path='')
+        finally:
+            # 同步槽会立即读取忙态，必须等 PNG 落盘后、通知前才释放。
+            self._uploading = False
+        self.screenReadFinished.emit(dict(res, request_id=request_id))
+
+    def _read_screen_result(self):
         import datetime
         from .logbuf import LOGBUF
         LOGBUF.write('[屏幕] 开始读回当前屏图 (0xC7/0xC8, 约几十秒)...')
-        self._uploading = True
+        self._begin_screen_io()
         try:
             res = self.device.read_screen_image(
                 progress_cb=lambda s, t: self.uploadProgress.emit(s, t),
@@ -1424,7 +2334,6 @@ class DeviceWorker(QThread):
             res = {'ok': False, 'reason': f'异常: {e}', 'canvas': None,
                    'frames': 0, 'elapsed_ms': 0.0, 'canceled': False}
         finally:
-            self._uploading = False
             self._upload_cancel.clear()
             self._screen_cancel.clear()
             self._last_sent_rpm = None
@@ -1440,12 +2349,14 @@ class DeviceWorker(QThread):
                 self._save_canvas_png(res['canvas'], saved_path)
                 LOGBUF.write(f'[屏幕] 屏图已备份: {saved_path}')
             except Exception as e:
+                saved_path = ''
+                res = dict(res, ok=False, reason=f'PNG 落盘失败: {e}')
                 LOGBUF.write(f'[屏幕] PNG 落盘失败: {e}')
         LOGBUF.write(f'[屏幕] 读回结束: {res.get("reason", "")} '
                      f'({res.get("frames", 0)} 帧)')
         res = dict(res, saved_path=saved_path)
         self.uploadProgress.emit(2096, 2096)
-        self.screenReadFinished.emit(res)
+        return res
 
     def _save_canvas_png(self, canvas: bytes, path: str):
         """121,552B RGB565BE 画布 → PNG (RGB565BE→RGB32 逐像素)。"""
@@ -1456,22 +2367,34 @@ class DeviceWorker(QThread):
         a.byteswap()                          # BE → LE
         buf = a.tobytes()                     # 保活至 copy (悬挂指针教训)
         img = QImage(buf, W, H, W * 2, QImage.Format_RGB16).copy()
-        img.save(path)
+        if not img.save(path):
+            raise OSError('保存 PNG 文件失败')
 
     def _run_image_upload(self, path, flip_h, flip_v, fit,
-                          zoom: int = 100, pan_x: int = 0, pan_y: int = 0):
+                          zoom: int = 100, pan_x: int = 0, pan_y: int = 0, *, request_id=None):
         """在 worker 线程内独占执行上传; 结束/失败/取消后一律恢复引擎。
 
         zoom/pan (0.1.10, GitHub issue #1): 「缩放与位置」的值随请求传入,
         保证**预览与上传同源** (此前签名漏了这三个参数导致 NameError 卡死上传)。"""
+        try:
+            res = self._image_upload_result(path, flip_h, flip_v, fit, zoom, pan_x, pan_y)
+        except Exception as exc:
+            if request_id is None:
+                raise
+            res = dict(ok=False, canceled=False, reason=str(exc))
+        finally:
+            self._uploading = False
+        self.last_upload_kind = 'manual'
+        self.uploadFinished.emit(dict(res, request_id=request_id))
+
+    def _image_upload_result(self, path, flip_h, flip_v, fit, zoom, pan_x, pan_y):
         from .logbuf import LOGBUF
         if self.device.conn_type != 'usb':   # 红线 (审计 G13): 图片上传仅支持 USB
             LOGBUF.write('[屏幕] 上传拒绝: 图片上传仅支持 USB 通道')
-            self.uploadFinished.emit(self.device._upload_fail('图片上传仅支持 USB'))
-            return
+            return self.device._upload_fail('图片上传仅支持 USB')
         LOGBUF.write(f'[屏幕] 开始上传图片: {path} (翻转 H={flip_h} V={flip_v} '
                      f'fit={fit} zoom={zoom}% pan=({pan_x},{pan_y}))')
-        self._uploading = True
+        self._begin_screen_io()
 
         base_ms = 4.0 if path.lower().endswith('.bin') else None   # 历史画布 = 预验证, 走 4ms 快传
 
@@ -1508,20 +2431,14 @@ class DeviceWorker(QThread):
                              f'自动重传一次 (节拍放慢到 9ms/块)')
                 res = _once(slow=True)
         finally:
-            self._uploading = False
             self._upload_cancel.clear()
             self._screen_cancel.clear()   # 取消按钮双事件置位, 两个都要清 (否则自动上屏永久秒取消)
             # 恢复引擎: 强制重发当前转速 (0x07 补推挪到下方按结果决定, 见 issue #1 第三点)
             self._last_sent_rpm = None
-        self.last_upload_kind = 'manual'
         LOGBUF.write(f'[屏幕] 上传结束: {res.get("reason", "")} '
                      f'(C6={res.get("c6_total", 0)} 非00={res.get("c6_bad", 0)})')
         if res.get('ok') and not res.get('canceled'):
             # 用户手动上传成功 → 切到自定义图片模式并持久化 (信息卡不再自动覆盖)
-            # ⚠️ 0x07 抑制 (issue #1 第三点): 1Hz 的 0x07 参数推送会让设备**强制刷新屏幕图层**,
-            # 把刚传好的图片顶回参数页 → 用户看到"图片无法常驻, 和参数卡反复争抢"。
-            # 成功时把 _last_07_ts 顶到当前时刻 (本 tick 的 1Hz 判断不再触发补推),
-            # 设备停留在用户图片上; 只有失败/取消时才立即补推 0x07 恢复参数页。
             self.config.screen_mode = 'custom'
             self._last_07_ts = time.time()
             try:                                    # 磨损计数 (0.1.9)
@@ -1532,22 +2449,41 @@ class DeviceWorker(QThread):
             self.config.save()
         else:
             self._last_07_ts = 0.0
-        self.uploadFinished.emit(res)
+        return res
 
     # ============ 屏幕信息卡 (v3.21: 默认卡 / 自定义图片) ============
-    def restore_info_card(self):
-        """GUI「恢复信息卡」: 切回 card 模式; 已连接 (USB) 时立即上当日卡。"""
-        self.config.screen_mode = 'card'
+    def restore_info_card(self, *, request_id=None, upload=None):
+        """显式请求保留点击时的上屏意图，旧调用按当前 USB 状态决定。"""
+        generation = getattr(self, '_screen_generation', 0)
+        will_upload = (self.device.connected and self.device.conn_type == 'usb') if upload is None else upload
+        with self._screen_lock():
+            if getattr(self.device, 'model_id', '') == 'BRB03':
+                raise RuntimeError('黑鲨风神 BRB03 没有屏幕')
+            if will_upload:
+                if (self._screen_session_ending() or generation != self._screen_generation
+                        or not self.device.connected or self.device.conn_type != 'usb'):
+                    raise RuntimeError('设备连接已断开或正在切换')
+                today = time.strftime('%Y-%m-%d')
+                key = f'info:{today}'
+                ids = [] if request_id is None else [request_id]
+                for q in self._screen_queue:
+                    if q.get('key') == key:
+                        q['is_restore_info_card'] = True
+                        q.setdefault('request_ids', []).extend(ids)
+                        break
+                else:
+                    maxlen = getattr(self._screen_queue, 'maxlen', 4)
+                    if len(self._screen_queue) >= (4 if maxlen is None else maxlen):
+                        raise RuntimeError('屏幕上传队列已满')
+                    self._screen_queue.append({'key': key, 'want': ('info', today),
+                                               'is_restore_info_card': True, 'request_ids': ids})
+                if not self._uploading:
+                    self._screen_cancel.clear()
+            # USB 须成功入队或合并才改模式。离线和蓝牙只保存偏好。
+            self.config.screen_mode = 'card'
         self.config.save()
-        self._screen_cancel.clear()
-        if (self.device.connected and self.device.conn_type == 'usb'
-                and not self._uploading and self._upload_req is None):
-            today = time.strftime('%Y-%m-%d')
-            req = {'key': f'info:{today}', 'want': ('info', today)}
-            with self._screen_qlock:         # 队列迭代/追加持锁 (审计 G6)
-                if not self._screen_queue and \
-                        not any(q['key'] == req['key'] for q in self._screen_queue):
-                    self._screen_queue.append(req)
+        if upload is not None or request_id is not None:
+            return bool(will_upload)  # 旧单进程调用仍返回 None，避免把仅保存偏好误报为发送失败。
 
     def _fullscreen_now(self) -> bool:
         """前台窗口是否全屏覆盖其所在显示器 (排除自身进程) —— 情境卡片的游戏判定。
@@ -1593,12 +2529,14 @@ class DeviceWorker(QThread):
         换档 30s 平静窗 / 失败 10min 冷却 / 任意两次上屏 ≥120s (flash 磨损预算)。
         """
         from . import screen_card as sc
-        with self._screen_qlock:             # 队列可被 GUI 线程 clear (审计 G6)
+        with self._screen_lock():            # 队列可被 GUI 线程 clear (审计 G6)
+            generation = self._screen_generation
             q_pending = bool(self._screen_queue)
+            busy = self._uploading or self._upload_req is not None or bool(self._read_req)
         st = {
             'mode': getattr(self.config, 'screen_mode', 'card'),
             'usb': self.device.conn_type == 'usb',
-            'busy': self._uploading or self._upload_req is not None,
+            'busy': busy,
             'pending': q_pending,
             'since_tec': now - self._last_tec_change_ts,
             'fail_active': now < self._screen_fail_until,
@@ -1638,13 +2576,21 @@ class DeviceWorker(QThread):
         if decided is None:
             return
         key, want = decided
-        with self._screen_qlock:             # 队列迭代/追加持锁 (审计 G6)
-            if any(q['key'] == key for q in self._screen_queue):
-                return                           # 同 key 已在队列, 去重
+        with self._screen_lock():            # 队列迭代/追加持锁 (审计 G6)
+            # 决策期间可能已受理读回、手动上传或显式恢复，锁内重新核对。
+            if (self._screen_session_ending() or generation != self._screen_generation
+                    or self._uploading or self._read_req or self._upload_req is not None
+                    or self._screen_queue):
+                return
             self._screen_queue.append({'key': key, 'want': want})
         # 磨损预算时间戳改由 _run_screen_upload 成功后记账 (审计 G19)
 
     def _gear_sync_tick(self, now, force: bool = False):
+        # 显式应用/恢复期间不能把临时写槽造成的换档记作实体键操作。
+        with self._onboard_lock():
+            self._poll_gear_locked(now, force)
+
+    def _poll_gear_locked(self, now, force):
         """0x25 轮询: 检测散热器物理按钮换档。
 
         - **普通模式** (每 ~4s): v3.69 简化模型 —— 工具箱是唯一权威, 物理按钮的变更一律被
@@ -1654,51 +2600,86 @@ class DeviceWorker(QThread):
         """
         if self._uploading or self._upload_req is not None or self._screen_queue:
             return
+        if self._onboard_enabled():
+            return
         if not force and now - self._last_0x25_poll < 4.0:
             return
-        self._last_0x25_poll = now
+        if not force and now - getattr(self, '_last_0x25_attempt', 0.0) < 4.0:
+            return
+        self._last_0x25_attempt = now
         try:
             cur = self.device.get_cur_cooling()
         except Exception:
             return
         if not cur:
             return
-        lvl, rpm = cur.get('on'), cur.get('rpm')
-        if lvl is None or rpm is None:
+        lvl = cur.get('level', cur.get('on'))
+        rpm = cur.get('rpm')
+        form = cur.get('form', 0)
+        if not isinstance(lvl, int) or not 1 <= lvl <= 4 or (rpm is None and form != 1):
             return
-        self._cooling_src = cur.get('mode')     # 0x24 byte[0] 参照源原样保留 (PIut02 实践)
+        self._cooling_src = cur.get('src', cur.get('mode'))     # 0x24 byte[0] 参照源原样保留 (PIut02 实践)
         # 回读与工具箱意图一致 (= 刚下发的回声) → 不是按钮变更
-        same_as_sent = (self._last_sent_rpm is not None
-                        and abs((rpm or 0) - self._last_sent_rpm) <= 60)
-        changed = (not same_as_sent
-                   and (self._last_dev_level is None
-                        or lvl != self._last_dev_level
-                        or abs((rpm or 0) - (self._last_dev_rpm or 0)) > 60))
-        self._last_dev_level, self._last_dev_rpm = lvl, rpm
-        if not changed:
+        last_cmd_rpm = getattr(self, '_last_cmd_rpm', None)
+        sent_rpm = last_cmd_rpm if last_cmd_rpm is not None else self._last_sent_rpm
+        same_level = (not self._last_tec_sent or lvl == self._last_tec_sent)
+        same_as_sent = (form != 1 and rpm is not None and sent_rpm is not None
+                        and same_level
+                        and abs(rpm - sent_rpm) <= 60)
+        follow = self.config.button_follow_enabled
+        initial_read = self._last_dev_level is None and not self._last_tec_sent
+        if follow:
+            if (self._onboard_curve_applied_sig is not None and
+                    (form != 1 or lvl != self._last_dev_level
+                     or cur.get('src') != self._onboard_curve_applied_sig[0])):
+                self._forget_onboard()
+            desynced_follow = bool(self._last_tec_sent) and lvl != self._last_tec_sent
+            rpm_changed = (rpm is not None and self._last_dev_rpm is not None
+                           and abs(rpm - self._last_dev_rpm) > 60)
+            changed = (desynced_follow or (not same_as_sent and
+                       (self._last_dev_level is None or lvl != self._last_dev_level or rpm_changed)))
+        else:
+            # 同一偏离只补发一次。区分补偿后的实际指令和主机目标。
+            drift = (form, lvl, rpm, sent_rpm, self._last_sent_rpm, self._last_tec_sent)
+            recovered = getattr(self, '_drift_recovered_sig', None)
+            if same_as_sent or (recovered is not None and recovered[:3] != drift[:3]):
+                self._drift_recovered_sig = None
+            changed = (self._last_sent_rpm is not None and not same_as_sent
+                       and drift != recovered)
+        # During the echo window, a different gear must not refresh the cached gear.
+        if changed and not (follow and initial_read) and now - self._last_host_0x24_ts < 1.5:
+            if lvl == self._last_dev_level:
+                self._last_0x25_poll = now
             return
-        # 回声窗口: 主机刚发过 0x24, 设备可能还没生效, 这期间读到的差异不算按键。
-        # ⚠️ 2026-10-24: 原来是 6 秒 —— 太长了。按键换档会被压住 6 秒才被发现, 而这 6 秒里
-        # 引擎按曲线算出的新转速照发、档位却还是旧的 ⇒ 直接把用户按下的档位覆盖回去
-        # (用户实拍视频: "有概率会切换成功")。1.5s 足够吸收 USB 往返 + 设备生效延迟。
-        if now - self._last_host_0x24_ts < 1.5:
+        with self._target_lock():
+            self._last_0x25_poll = now
+            self._last_dev_level, self._last_dev_rpm = lvl, rpm
+            if changed or (initial_read and follow):
+                if not follow:
+                    self._drift_recovered_sig = drift
+                # 下一轮按当前模式重新计算目标。
+                self._last_sent_rpm = None
+                self._last_send_source = ''
+                self._last_host_0x24_ts = 0
+                if follow:
+                    self._last_tec_sent = lvl
+        if initial_read or not changed:
             return
-        # 物理按钮换档 → 清空下发记忆, 引擎下一 tick 立即生效
         from .logbuf import LOGBUF
-        self._last_sent_rpm = None
-        self._last_host_0x24_ts = 0
-        if self.config.button_follow_enabled:
-            # 物理按键控制模式: **跟随** —— 不动档位, 按该档的配置执行, 并通知 UI
+        observed = '智能变频' if rpm is None else f'{rpm} RPM'
+        if follow:
             prof = self._button_profile(lvl)
             desc = (f'固定 {prof.get("rpm")} RPM' if prof.get('mode') != 'curve'
                     else '智能变频 (该档自己的曲线)')
-            LOGBUF.write(f'[按键] 物理按键换到 L{lvl} (设备 {rpm} RPM) —— 跟随该档配置: {desc}')
+            if prof.get('mode') == 'onboard_curve':
+                desc = '板载四点曲线'
+            LOGBUF.write(f'[按键] 物理按键换到 L{lvl} (设备 {observed}) —— 跟随该档配置: {desc}')
             try:
-                self.deviceGearChanged.emit(lvl, rpm)   # GUI 同步 (标签/托盘)
+                self.deviceGearChanged.emit(lvl, -1 if rpm is None else int(rpm))
             except Exception:
                 pass
             return
-        LOGBUF.write(f'[档位] 物理按钮换档 (L{lvl} · {rpm} RPM) —— 已按当前模式接管')
+        LOGBUF.write(f'[档位] 物理按钮换档 (L{lvl} · {observed}) —— 已按当前模式接管')
 
     def _run_screen_upload(self, req):
         """在 worker 线程内独占执行屏幕内容上屏; 结束/失败后一律恢复引擎。
@@ -1708,25 +2689,37 @@ class DeviceWorker(QThread):
         走 device.upload_canvas 同一管道, **官方 7ms 档** —— 自动上屏低频且要稳
         (4ms 在设备忙/档位换档背景下会 0x0C 级联, 见 01:40 案例), 不省这 5 秒。
         """
+        is_restore = bool(isinstance(req, dict) and req.get('is_restore_info_card'))
+        ids = req.get('request_ids', []) if is_restore else []
+        try:
+            res = self._screen_upload_result(req, is_restore)
+        except Exception as exc:
+            if not ids:
+                raise
+            res = dict(ok=False, canceled=False, reason=str(exc))
+        finally:
+            self._uploading = False
+        self.last_upload_kind = 'screen'
+        self.uploadFinished.emit(dict(res, is_restore_info_card=is_restore, request_ids=ids))
+
+    def _screen_upload_result(self, req, is_restore):
         import datetime
         from .logbuf import LOGBUF
         from . import screen_upload as su
         from . import screen_card as sc
+
         if self.device.conn_type != 'usb':   # 红线 (审计 G13): 图片上传仅支持 USB
             LOGBUF.write('[屏幕] 自动上屏跳过: 图片上传仅支持 USB 通道')
-            self.uploadFinished.emit(self.device._upload_fail('图片上传仅支持 USB'))
-            return
+            return self.device._upload_fail('图片上传仅支持 USB')
         try:
             key, want = req['key'], req['want']
+            kind = want[0]
         except Exception as e:
             # req 格式防御 (v3.21 旧元组误入也不允许炸掉 worker 线程)
             LOGBUF.write(f'[屏幕] 自动上屏 req 格式错误: {req!r} ({e})')
-            res = self.device._upload_fail(f'内部错误: req 格式 {type(req).__name__}')
-            self.uploadFinished.emit(res)
-            return
-        kind = want[0]
+            return self.device._upload_fail(f'内部错误: req 格式 {type(req).__name__}')
         LOGBUF.write(f'[屏幕] 自动上屏: {key}')
-        self._uploading = True
+        self._begin_screen_io()
 
         def _once(slow=False):
             """上屏一次 —— **固定节拍模式** (0xC6 流控已废, 见 _run_image_upload 的说明)。
@@ -1776,18 +2769,19 @@ class DeviceWorker(QThread):
                                  f'自动重传一次 (节拍放慢到 9ms/块)')
                     res = _once(slow=True)
         finally:
-            self._uploading = False
             self._screen_cancel.clear()   # 取消意图已消化, 不残留给下次自动上屏 (否则恢复卡永久秒取消)
             # 恢复引擎: 强制重发当前转速 + 立即补推 0x07 参数页
             self._last_sent_rpm = None
             self._last_07_ts = 0.0
         LOGBUF.write(f'[屏幕] 自动上屏结束: {res.get("reason", "")} '
                      f'(C6={res.get("c6_total", 0)} 非00={res.get("c6_bad", 0)})')
-        if res.get('ok'):
+        if res.get('ok') and not res.get('canceled'):
             self._screen_last_key = key          # 成功才记账 (失败冷却后重试)
             self._screen_last_upload_ts = time.time()   # 成功后记账磨损预算 (审计 G19)
             try:                                        # 磨损计数 (0.1.9): 累计成功上屏次数
                 cfg = self.config
+                if is_restore:
+                    cfg.screen_mode = 'card'
                 cfg.screen_upload_count = int(getattr(cfg, 'screen_upload_count', 0)) + 1
                 cfg.save()
                 self.uploadCountChanged.emit(cfg.screen_upload_count)
@@ -1795,8 +2789,7 @@ class DeviceWorker(QThread):
                 pass
         elif not res.get('canceled'):
             self._screen_fail_until = time.time() + 600   # 10min 冷却后自动重传治愈残图
-        self.last_upload_kind = 'screen'
-        self.uploadFinished.emit(res)
+        return dict(res, screen_key=key)
 
     # ============ USB / 蓝牙自动切换 ============
     def _auto_switch_tick(self, now: float, usb_ok: bool):
@@ -1812,12 +2805,14 @@ class DeviceWorker(QThread):
                 self._auto_probe_ts = now
                 if find_device() is not None:
                     self._switch_cooldown_until = now + 10
-                    self.connectionChanged.emit(False, '检测到 USB 接入, 切换到有线模式...')
                     self._reconnect_req = 'usb'
+                    self._clear_pending_screen('连接正在切换')
+                    self.connectionChanged.emit(False, '检测到 USB 接入, 切换到有线模式...')
         else:
             # USB 模式: 已连接则不动; 断线时先按记忆地址蓝牙直连, 再每 5 秒扫描广播
             if self.device.connected:
                 return
+            self._clear_pending_screen()
             # ① 记忆地址直连 (设备断链后短时间内仍可连, 无需广播; 15 秒最多试一次)
             if self.config.ble_address and now - self._direct_try_ts >= 15.0:
                 self._direct_try_ts = now
@@ -1826,6 +2821,7 @@ class DeviceWorker(QThread):
                 self.connectionChanged.emit(False, 'USB 未发现散热器, 尝试蓝牙直连 (记忆地址)...')
                 try:
                     if self.device.connect(timeout=6):   # 短超时直连, 不阻塞自动探测 (审计 G3)
+                        self._reset_connection_target_state()
                         self._switch_cooldown_until = now + 12
                         self.config.conn_type = 'ble'
                         self.config.save()
@@ -1846,9 +2842,10 @@ class DeviceWorker(QThread):
                     self.config.ble_address = addr
                     self.config.conn_type = 'ble'
                     self.config.save()
+                    self._reconnect_req = 'ble'
+                    self._clear_pending_screen('连接正在切换')
                     self.connectionChanged.emit(
                         False, 'USB 已断开, 发现蓝牙广播 —— 自动切换到蓝牙模式...')
-                    self._reconnect_req = 'ble'
 
     # ============ 情景联动 ============
     def _scene_tick(self):
@@ -1886,8 +2883,8 @@ class DeviceWorker(QThread):
         try:
             r = self.device._send(protocol.get_cur_rgb())
             for cmd, data in r:
-                if cmd == 0x13 and len(data) >= 9:
-                    self._scene_saved['rgb9'] = bytes(data[:9])   # 完整 0x13 应答 (9B)
+                if cmd == 0x13 and len(data) >= 8:
+                    self._scene_saved['rgb9'] = bytes(data[:9])
         except Exception:
             pass                              # 读不到灯效就不恢复灯效 (rpm/曲线照常)
 
@@ -1909,7 +2906,7 @@ class DeviceWorker(QThread):
                 if rgb9 and len(rgb9) >= 8:
                     # 0x12 params = [mode][speed16][亮][彩][R][G][B] —— 原参数只换模式位
                     params = bytes([int(lm) & 0xFF]) + rgb9[1:8]
-                    self.device._send(protocol.build_frame(0x12, params))
+                    self._write_scene_lighting(params)
             LOGBUF.write(f"[场景] 应用 {prof.get('name', '?')} "
                          f"(rpm={rpm or '-'} 方案={scheme or '-'} 灯效={lm})")
         except Exception as e:
@@ -1928,10 +2925,23 @@ class DeviceWorker(QThread):
                 self.config.curve = [list(x) for x in saved['curve']]
                 self.config.save()
             if 'rgb9' in saved:
-                self.device._send(protocol.build_frame(0x12, bytes(saved['rgb9'][:8])))
+                self._write_scene_lighting(bytes(saved['rgb9'][:8]))
             LOGBUF.write('[场景] 已恢复进入前状态')
         except Exception as e:
             LOGBUF.write(f'[场景] 恢复失败: {e}')
+
+    def _write_scene_lighting(self, params: bytes):
+        if len(params) != 8:
+            return
+        with self._light_lock():
+            dev, _ = self._bind_light_session()
+            if getattr(self, '_uploading', False) or getattr(dev, 'model_id', '') == 'BRB03':
+                return
+            self._stop_incompatible_light_streams(params[0] & 0x0F)
+            if getattr(self, '_uploading', False):
+                return
+            dev._send(protocol.build_frame(0x12, params))
+            self._cache_light_write(dev, params)
 
     # ============ 连接 ============
     def _connect(self) -> bool:
@@ -1972,40 +2982,72 @@ class DeviceWorker(QThread):
             identity = model_info(self.device)
             self._last_status = {}
             self._last_status_ts = 0.0
-            self._last_sent_rpm = self._last_cmd_rpm = None
-            self._last_tec_sent = 0
+            self._reset_connection_target_state()
             if getattr(self.device, 'unified', False) is True:
                 self.config.last_device_model = self.device.model_id
                 if self.device.conn_type == 'ble':
                     if self.device.model_id == 'BRB03': self.config.brb03_ble_address = self.device.ble_address
                     else: self.config.ble_address = self.device.ble_address
                 self.config.save()
+            with self._light_lock():
+                self._bind_light_session()
             self.connectionChanged.emit(True, f'{identity["device_name"]}已连接 ({ch})')
             if getattr(self.device, 'model_id', '') == 'BRB03':
                 self.stop_light_effects()
                 self._last_brb03_info = 0.0
-                self._upload_req = None
-                self._read_req = False
-                with self._screen_qlock: self._screen_queue.clear()
+                self._brb03_poll_timeouts = 0
+                self._reset_brb03_temperature()
+                self._clear_pending_screen()
                 self._connect_ts = time.time()
                 self.device.allow_controls=not getattr(self.config,'protocol_collection_only',False)
                 with self._brb03_lock:self._brb03_controls.append(('refresh',{}))
                 self._publish_brb03_info()
                 return True
-            self.device.mark_host_control()     # 0x22 控制源=01, 官方会话开场前置
+            cur_src = self.device.get_cooling_source()
+            if cur_src in (0, 1):
+                self._cooling_src = cur_src
+            else:
+                self.device.mark_host_control()     # 仅在温源未知/异常时初始化
             self._last_07_ts = 0.0              # 连上即推首帧 0x07, 参数页尽快出数据
             self._screen_last_key = None        # 新连接: 屏幕内容重新恢复一次 (v3.21)
-            self._last_dev_level = None         # 重连后 0x25 基线重建, 防误报按钮换档 (审计 G5)
-            self._last_dev_rpm = None
             self._scene_applied_key = None      # 重连后场景重新评估, 快照作废 (自检②)
             self._scene_saved = None
             self._scene_rpm_pending = None
+            # 先发布心跳、执行常规控制，再等待参数页和灯效等外围初始化。
+            try:
+                if not self._stop and self.device.connected:
+                    st = self.device.poll_report(1.1)
+                    if st and not self._stop and self.device.connected:
+                        self._last_status = st
+                        self._last_status_ts = time.time()
+                        self._miss_streak = 0
+                        self.statusChanged.emit(st)
+            except Exception as exc:
+                from .logbuf import LOGBUF
+                LOGBUF.write(f'[连接] 首帧心跳读取失败: {exc}')
+            try:
+                if (not self.config.button_follow_enabled and not self._uploading
+                        and not self._stop and self.device.connected and not self._screen_session_ending()):
+                    cpu_raw, gpu_raw = self.temps.snapshot()
+                    cpu_ctl = self._process_temp(cpu_raw, 'cpu')
+                    gpu_ctl = self._process_temp(gpu_raw, 'gpu')
+                    self._scene_tick()
+                    if (not self.config.button_follow_enabled and not self._uploading
+                            and self.device.connected and not self._screen_session_ending()):
+                        self._control_tick(cpu_ctl, gpu_ctl, time.time())
+            except Exception as exc:
+                from .logbuf import LOGBUF
+                LOGBUF.write(f'[连接] 首轮控制失败: {exc}')
             try:
                 self.send_param_page_config()   # 重连后重推参数页显示配置 (0xC2)
             except Exception:
                 pass
             try:
                 self.push_device_switches()     # 重连后重推智能启停/通电自启 (0x02, 同官方开场)
+            except Exception:
+                pass
+            try:
+                self._restore_brb02_lighting_on_connect()
             except Exception:
                 pass
             self._connect_ts = time.time()
@@ -2021,23 +3063,33 @@ class DeviceWorker(QThread):
         return ok
 
     def request_reconnect(self, conn_type: str):
-        if getattr(self.device, 'unified', False) is True:
-            self.device.cancel_pending('reconnect_or_channel_change')
+        unified = getattr(self.device, 'unified', False) is True
+        with self._connection_request_lock:
+            self._auto_probe_cancel.set()
+            if unified:
+                self.device.cancel_pending('reconnect_or_channel_change')
+            self._reconnect_req = conn_type
+            self._paused = False
+            self._user_connect = True
+            self._user_connect_deadline = time.monotonic()+45
+        self._clear_pending_screen('连接正在切换')
+        if unified:
             self._cancel_brb03_requests('连接正在切换')
-        self._reconnect_req = conn_type
-        self._paused = False
-        self._user_connect = True
-        self._user_connect_deadline = time.monotonic()+45
 
     def pause_connection(self) -> bool:
         """状态页'断开'按钮: 停止轮询并断开, 直到'连接'按下"""
-        if self._uploading:                  # 上传中断开会 dispose 设备句柄, 上传必失败 (审计 G20)
-            from .logbuf import LOGBUF
-            LOGBUF.write('[连接] 上传进行中, 已暂缓断开 (请等待上传完成)')
-            return False
-        self._paused = True
+        with self._connection_request_lock, self._screen_lock():
+            if self._uploading:              # 与出队占用互斥，执行中不能释放设备句柄
+                from .logbuf import LOGBUF
+                LOGBUF.write('[连接] 上传进行中, 已暂缓断开 (请等待上传完成)')
+                return False
+            self._paused = True
+            self._reconnect_req = None
+            self._auto_probe_cancel.set()
+        self._clear_pending_screen()
+        self.stop_light_effects()
         self._user_connect_deadline = 0.0
-        self._last_sent_rpm = None
+        self._clear_target()
         if getattr(self.device, 'unified', False) is True:
             self.device.cancel_pending('manual_disconnect')
             self._cancel_brb03_requests('已手动断开')
@@ -2053,14 +3105,18 @@ class DeviceWorker(QThread):
         return True
 
     def resume_connection(self):
-        self._paused = False
-        self._last_sent_rpm = None
-        self._user_connect = True
-        self._user_connect_deadline = time.monotonic()+45
+        with self._connection_request_lock:
+            self._paused = False
+            self._auto_probe_cancel.set()
+            self._clear_target()
+            self._user_connect = True
+            self._user_connect_deadline = time.monotonic()+45
 
     def emit_info(self):
         if getattr(self.device, 'model_id', '') == 'BRB03':
             self._publish_brb03_info()
+            return
+        if getattr(self, '_uploading', False) or not self.device.connected:
             return
         cur = self.device.get_cur_cooling()
         # 曲线按**当前档位**读 (0x26 的档位参数): 旧代码恒传 1 → 档位≠1 时读到的是 L1 的曲线。
@@ -2070,14 +3126,27 @@ class DeviceWorker(QThread):
             'firmware': self.device.get_firmware_version(),
             'cooling': cur,
             'curve': self.device.get_curve(lvl),
-            'rgb_on': self.device.get_rgb_switch(),
         }
+        self.get_rgb_switch()
+        with self._light_lock():
+            dev, _ = self._bind_light_session()
+            missing_lighting = getattr(dev, 'lighting', None) is None
+        if missing_lighting:
+            self.get_lighting()
+        with self._light_lock():
+            dev, _ = self._bind_light_session()
+            if not self._uploading and dev.connected:
+                self._sync_brb02_light_streams(dev)
+            info['rgb_on'] = getattr(dev, 'rgb_on', None)
+            info['lighting'] = getattr(dev, 'lighting', None)
         self.infoChanged.emit(info)
 
     # ============ GUI 控制接口 ============
     def apply_fixed_rpm(self, rpm: int, manual: bool = True, quiet: bool = False):
         """quiet=True 用于启动期自动还原 (未连接时静默跳过, 不刷错误);
         GUI 手动操作保持原报错路径。未连接时引擎连上后也会自行恢复固定转速。"""
+        if self._onboard_enabled():
+            return
         if getattr(self.device, 'model_id', '') == 'BRB03':
             if quiet or not self.device.allow_fixed_experiment:
                 return
@@ -2099,21 +3168,101 @@ class DeviceWorker(QThread):
                 return
             from .logbuf import LOGBUF
             LOGBUF.write(f'[下发失败] {rpm} RPM: {e}')
+            self._clear_pending_screen()
             self.connectionChanged.emit(False, f'转速下发失败: {e} (等待重连...)')
             return
-        self._last_sent_rpm = rpm
-        self._last_send_ts = time.time()
+        with self._target_lock():
+            self._drift_recovered_sig = None
+            self._last_sent_rpm = rpm
+            self._last_tec_sent = level
+            self._last_send_ts = time.time()
+            self._last_send_source = 'manual'
         if manual:
             self._manual_until = time.time() + 5
+
+    @staticmethod
+    def _json_safe_lighting(eff) -> dict | None:
+        if not isinstance(eff, dict):
+            return None
+        try:
+            rgb = eff.get('rgb') or (0, 128, 255)
+            return {
+                'mode': int(eff['mode']),
+                'speed': int(eff['speed']),
+                'brightness': int(eff['brightness']),
+                'color_mode': int(eff['color_mode']),
+                'rgb': [int(rgb[0]), int(rgb[1]), int(rgb[2])],
+            }
+        except Exception:
+            return None
+
+    def _light_lock(self):
+        lock = getattr(self, '_light_state_lock', None)
+        if lock is None:
+            lock = self.__dict__.setdefault('_light_state_lock', threading.RLock())
+        return lock
+
+    def _bind_light_session(self):
+        """持锁调用。同一设备换通道后，旧连接的缓存不能作为开灯依据。"""
+        dev = self.device
+        transport = getattr(dev, '_t', None)
+        previous_dev, previous_transport = getattr(self, '_light_session', (dev, transport))
+        if previous_dev is not dev or previous_transport is not transport:
+            dev.rgb_on = None
+            dev.lighting = None
+            dev._rgb_cfg_head = None
+            dev._rgb_cfg_ts = 0.0
+            self._rgb_switch_gen += 1
+            self._lighting_gen += 1
+            if (getattr(self, '_audio_pusher', None) is not None
+                    or getattr(self, '_keypress_pusher', None) is not None):
+                self.stop_light_effects()
+        self._light_session = (dev, transport)
+        return dev, transport
+
+    def _sync_brb02_light_streams(self, dev):
+        """持锁按当前开关和模式决策，防止回读后的旧状态指挥推流。"""
+        cached = getattr(dev, 'lighting', None)
+        if getattr(dev, 'rgb_on', None) is not True:
+            self.stop_light_effects()
+        elif isinstance(cached, dict) and 'mode' in cached:
+            self.apply_light_mode_effects(cached['mode'] & 0x0F)
+
+    def _restore_brb02_lighting_on_connect(self):
+        """BRB02 连接/开机重连后读回 0x11/0x13 缓存供控制面板复用，并自动恢复 0x15/0x16 推流。"""
+        if self._uploading or getattr(self.device, 'model_id', 'BRB02') == 'BRB03':
+            return
+        self.get_rgb_switch()
+        self.get_lighting()
+        with self._light_lock():
+            dev, _ = self._bind_light_session()
+            self._sync_brb02_light_streams(dev)
 
     def set_rgb(self, on: bool):
         if getattr(self.device, 'model_id', '') == 'BRB03':
             return 'BRB03 请使用设备设置中的机型查询；未验证写入保持关闭'
         if self._uploading:
-            return
+            return False
         body = bytes([0x04, 0x10, 0x01 if on else 0x00])
         f = bytes([protocol.HEADER]) + body + bytes([protocol.checksum(bytes([protocol.HEADER]) + body)])
-        self.device._send(f, wait_s=0.3)
+        with self._light_lock():
+            dev, transport = self._bind_light_session()
+            if not dev.connected:
+                return False
+            if not on:
+                self.stop_light_effects()
+                if self._uploading:
+                    return False
+            # Some transports return no reply. Confirm the write still belongs to the live session.
+            dev._send(f, wait_s=0.3)
+            if (not dev.connected or dev is not self.device or getattr(dev, '_t', None) is not transport
+                    or (transport is not None and not getattr(transport, 'is_connected', True))):
+                return False
+            dev.rgb_on = bool(on)
+            self._rgb_switch_gen += 1
+            if on:
+                self._sync_brb02_light_streams(dev)
+            return True
 
     # ---- 屏幕开关 (0xC0/0xC1, 2026-10-08 固件全解) ----
     def set_lcd_switch(self, on: bool) -> bool | None:
@@ -2135,35 +3284,80 @@ class DeviceWorker(QThread):
         """读当前灯效 (GUI 灯效面板初始化用), 未连接/失败返回 None 不刷错误"""
         if self._uploading:                  # 上传期防插帧 (审计 G7)
             return None
-        t = self.device._t
-        if t is None or not getattr(t, 'is_connected', True):
-            return None
+        with self._light_lock():
+            dev, transport = self._bind_light_session()
+            if transport is None or not getattr(transport, 'is_connected', True):
+                return None
+            generation = self._lighting_gen
         try:
-            return self.device.get_rgb_effect()
+            eff = dev.get_rgb_effect()
         except Exception as e:
             from .logbuf import LOGBUF
             LOGBUF.write(f'[灯效] 读取失败: {e}')
             return None
+        clean = self._json_safe_lighting(eff)
+        with self._light_lock():
+            current_dev, current_transport = self._bind_light_session()
+            if dev is not current_dev or transport is not current_transport:
+                return None
+            if generation != self._lighting_gen:
+                return getattr(dev, 'lighting', None)
+            if clean is not None:
+                dev.lighting = clean
+            return eff
 
     def get_rgb_switch(self) -> Optional[bool]:
         if self._uploading:                  # 上传期防插帧 (审计 G7)
             return None
+        with self._light_lock():
+            dev, transport = self._bind_light_session()
+            generation = self._rgb_switch_gen
         try:
-            return self.device.get_rgb_switch()
+            sw = dev.get_rgb_switch()
         except Exception:
             return None
+        with self._light_lock():
+            current_dev, current_transport = self._bind_light_session()
+            if dev is not current_dev or transport is not current_transport:
+                return None
+            if generation != self._rgb_switch_gen:
+                return getattr(dev, 'rgb_on', None)
+            if sw is not None:
+                dev.rgb_on = bool(sw)
+            return sw
 
     def set_lighting(self, mode: int, speed: int, brightness: int,
                      color_mode: int, rgb, color_option: int | None = None):
         """写完整灯效 (GUI 灯效面板)。color_option: 彩色流动配色序号 0-4 (None=不变)。"""
-        if self._uploading:
-            return
         try:
-            self.device.set_rgb_effect(mode, speed, brightness, color_mode, rgb,
-                                       color_option=color_option)
+            with self._light_lock():
+                dev, _ = self._bind_light_session()
+                if self._uploading or getattr(dev, 'model_id', '') == 'BRB03':
+                    return
+                frame = protocol.set_rgb_effect(mode, speed, brightness, color_mode, rgb, color_option)
+                self._stop_incompatible_light_streams(frame[3] & 0x0F)
+                if self._uploading:
+                    return
+                dev._send(frame, wait_s=0.3)
+                self._cache_light_write(dev, frame[3:-1])
         except Exception as e:
             from .logbuf import LOGBUF
             LOGBUF.write(f'[灯效] 写入失败: {e}')
+
+    def _stop_incompatible_light_streams(self, target_mode: int):
+        # 持灯光锁等已在途的旧帧结束，再写 0x12。音频发送线程不取灯光锁。
+        if target_mode != protocol.RGB_MODE_AUDIO:
+            self._stop_audio()
+        if target_mode != protocol.RGB_MODE_REACTIVE:
+            self._stop_keypress()
+
+    def _cache_light_write(self, dev, params):
+        # 0x12 载荷与 0x13 回读前 8 字节一致，挡位灯需要复用原始配置头。
+        dev._rgb_cfg_head = bytes(params[:5])
+        dev._rgb_cfg_ts = time.time()
+        dev.lighting = self._json_safe_lighting(protocol.parse_rgb_effect(params + b'\x00'))
+        self._lighting_gen += 1
+        self._sync_brb02_light_streams(dev)
 
     GEAR_RGB = [(16, 185, 129), (59, 130, 246), (168, 85, 247), (249, 115, 22), (239, 68, 68)]
 
@@ -2173,10 +3367,23 @@ class DeviceWorker(QThread):
         写入格式 2026-10-02 USBPcap 实测, 见 protocol.set_rgb_color。"""
         if not self.config.gear_light:
             return
-        if self._uploading:
-            return
         try:
-            self.device.set_rgb_color(*self.GEAR_RGB[gear % len(self.GEAR_RGB)])
+            with self._light_lock():
+                dev, _ = self._bind_light_session()
+                if self._uploading or getattr(dev, 'model_id', '') == 'BRB03':
+                    return
+                cached = getattr(dev, 'lighting', None)
+                if cached:
+                    speed = cached['speed']
+                    dev._rgb_cfg_head = bytes([cached['mode'] & 0xFF, speed & 0xFF, (speed >> 8) & 0xFF,
+                                               cached['brightness'] & 0xFF, cached['color_mode'] & 0xFF])
+                    dev._rgb_cfg_ts = time.time()
+                else:
+                    dev._rgb_cfg_head = None
+                    dev._rgb_cfg_ts = 0.0
+                rgb = self.GEAR_RGB[gear % len(self.GEAR_RGB)]
+                if dev.set_rgb_color(*rgb) and dev._rgb_cfg_head is not None:
+                    self._cache_light_write(dev, bytes(dev._rgb_cfg_head) + bytes(rgb))
         except Exception as e:
             from .logbuf import LOGBUF
             LOGBUF.write(f'[挡位灯] 写入失败: {e}')

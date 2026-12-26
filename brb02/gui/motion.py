@@ -13,16 +13,26 @@
 """
 from __future__ import annotations
 
+import atexit
+import ctypes
+import math
 import os
+import sys
 import time as _time
+from collections import deque
+from copy import copy
+from ctypes.wintypes import MSG
 
-from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject,
-                            QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt,
-                            QTimer, QVariantAnimation, Property)
-from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath
-from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QGraphicsDropShadowEffect,
+from PySide6.QtCore import (QAbstractAnimation, QAbstractNativeEventFilter, QEasingCurve,
+                            QEvent, QObject, QPoint, QPointF, QPropertyAnimation,
+                            QRect, QRectF, Qt, QTimer, Property, Signal)
+from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFrame, QGraphicsDropShadowEffect,
                                QGraphicsOpacityEffect, QLabel, QScrollArea,
                                QWidget)
+from shiboken6 import isValid as _qt_valid
+
+from .theme import theme_colors
 
 # ─────────────────────────── 令牌 (手册 §1) ───────────────────────────
 EASE_SIGNATURE = (0.22, 1.0, 0.36, 1.0)      # 签名缓动 easeOutQuint 系, 全应用统一
@@ -67,28 +77,629 @@ def set_fast_mode(enabled: bool) -> None:
     """User override is additive; it must not overwrite the OS preference."""
     global _FAST_MODE
     _FAST_MODE = bool(enabled)
+    if _FAST_MODE:
+        _finish_frame_animations()
 
 
 def reduced_motion() -> bool:
     """系统是否要求减少动态效果。环境变量 ALP_NO_ANIM=1 可强制关闭 (排查用)。"""
     global _REDUCED
     if _FAST_MODE or os.environ.get('ALP_NO_ANIM') == '1':
+        _finish_frame_animations()
         return True
-    if _REDUCED is not None:
-        return _REDUCED
-    try:
-        import ctypes
-        # SPI_GETCLIENTAREAANIMATION = 0x1042 (Win10+): 设置 → 辅助功能 → 视觉效果 → 动画效果
-        enabled = ctypes.c_int(1)
-        ok = ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)
-        _REDUCED = (not ok) or (enabled.value == 0)
-    except Exception:
-        _REDUCED = False
+    if _REDUCED is None:
+        try:
+            # SPI_GETCLIENTAREAANIMATION = 0x1042 (Win10+): 设置 → 辅助功能 → 视觉效果 → 动画效果
+            enabled = ctypes.c_int(1)
+            ok = ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)
+            _REDUCED = (not ok) or (enabled.value == 0)
+        except (AttributeError, OSError):
+            _REDUCED = False
+    if _REDUCED:
+        _finish_frame_animations()
     return _REDUCED
 
 
 def duration(ms: int) -> int:
     return 0 if reduced_motion() else ms
+
+
+def visible_for_motion(widget: QWidget) -> bool:
+    # A minimized Qt window can still report isVisible() after a spontaneous hide.
+    if not _qt_valid(widget) or not widget.isVisible():
+        return False
+    window = widget.window()
+    return window is not None and _qt_valid(window) and not window.isMinimized()
+
+
+# ─────────────────────────── 微动效帧时钟 ───────────────────────────
+_POWER_CACHE_SECONDS = 5.0
+_IDLE_CLOCK_SECONDS = 0.75
+_DEFAULT_RECOVERY_FRAMES = 12
+_PROBE_FRAMES = 16
+_power_cache = None
+
+
+class _SystemPowerStatus(ctypes.Structure):
+    _fields_ = [('ACLineStatus', ctypes.c_ubyte), ('BatteryFlag', ctypes.c_ubyte),
+                ('BatteryLifePercent', ctypes.c_ubyte), ('SystemStatusFlag', ctypes.c_ubyte),
+                ('BatteryLifeTime', ctypes.c_uint32), ('BatteryFullLifeTime', ctypes.c_uint32)]
+
+
+def _read_power_saver() -> bool:
+    if sys.platform == 'win32':
+        status = _SystemPowerStatus()
+        try:
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+                return status.SystemStatusFlag == 1
+        except (AttributeError, OSError):
+            pass
+    return False
+
+
+def _power_saver(now=None) -> bool:
+    global _power_cache
+    now = _time.monotonic() if now is None else now
+    if _power_cache is None or not 0 <= now - _power_cache[0] < _POWER_CACHE_SECONDS:
+        _power_cache = (now, _read_power_saver())
+    return _power_cache[1]
+
+
+class _TimerResolution:
+    """Pair WinMM calls across all running animations on the GUI thread."""
+
+    def __init__(self):
+        self.references = 0
+        self._end_period = None
+        self.saving_power = False
+
+    @property
+    def winmm_references(self) -> int:
+        """The shared WinMM request is either held once or released."""
+        return int(self._end_period is not None)
+
+    def _begin(self):
+        if sys.platform != 'win32' or self.saving_power or self._end_period is not None:
+            return
+        try:
+            winmm = ctypes.windll.winmm
+            end_period = winmm.timeEndPeriod
+            if winmm.timeBeginPeriod(1) == 0:
+                self._end_period = end_period
+        except (AttributeError, OSError):
+            pass  # PreciseTimer still drives the animation without WinMM.
+
+    def acquire(self):
+        self.references += 1
+        if self.references == 1:
+            self._begin()
+
+    def set_power_saver(self, enabled):
+        self.saving_power = enabled
+        if enabled:
+            self.close()
+        elif self.references:
+            self._begin()
+
+    def release(self):
+        self.references -= 1
+        if self.references == 0:
+            self.close()
+
+    def close(self):
+        if self._end_period is not None:
+            try:
+                if self._end_period(1) == 0:
+                    self._end_period = None
+            except OSError:
+                pass  # Keep the request so a later release can retry.
+
+
+_timer_resolution = _TimerResolution()
+atexit.register(_timer_resolution.close)
+_frame_animations = set()
+_finishing_animations = False
+
+
+def _finish_frame_animations(*, quitting=False):
+    global _finishing_animations
+    if _finishing_animations:
+        return
+    _finishing_animations = True
+    try:
+        for animation in tuple(_frame_animations):
+            if quitting and animation._cancel_on_hide:
+                animation.stop()
+            else:
+                animation.finish()
+    finally:
+        _finishing_animations = False
+
+
+def _sync_power_policy(now=None):
+    saving = _power_saver(now)
+    if saving != _timer_resolution.saving_power:
+        _timer_resolution.set_power_saver(saving)
+        for animation in tuple(_frame_animations):
+            animation._update_clock(saving)
+    return saving
+
+
+class _PowerEvents(QAbstractNativeEventFilter):
+    def nativeEventFilter(self, event_type, message):
+        global _power_cache
+        if event_type == b'windows_generic_MSG':
+            msg = MSG.from_address(int(message))
+            if msg.message == 0x0218 and msg.wParam in (0x000A, 0x0012):
+                # WM_POWERBROADCAST: power status changed or resumed from sleep.
+                _power_cache = None
+                _sync_power_policy()
+        return False, 0
+
+
+def _screen_rate(screen, saving):
+    hz = 60.0
+    if screen is not None and (not isinstance(screen, QObject) or _qt_valid(screen)):
+        refresh = screen.refreshRate()
+        if math.isfinite(refresh) and refresh > 0:
+            hz = max(48.0, refresh)
+    limit = 60.0 if saving else 180.0
+    return hz / math.ceil(hz / limit)
+
+
+def target_frame_rate(owner: QObject) -> float:
+    """Nominal cadence before the active ticker accounts for rendering load."""
+    screen = owner.screen() if isinstance(owner, QWidget) and _qt_valid(owner) else QApplication.primaryScreen()
+    return _screen_rate(screen, _power_saver())
+
+
+def frame_interval(owner: QObject) -> int:
+    """Integer-millisecond budget for the nominal cadence."""
+    return max(5, min(21, math.floor(1000.0 / target_frame_rate(owner))))
+
+
+class _FrameTicker:
+    """Share absolute frame deadlines among animations at the same cadence."""
+
+    def __init__(self, app, rate, timer=None):
+        self.timer = QTimer(app) if timer is None else timer
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self._tick)
+        self.animations = set()
+        self.rate = rate
+        self._deadline = self.idle_since = None
+        self._reset_budget()
+
+    def _reset_budget(self):
+        self._divisor = 1
+        self._recovery_frames = _DEFAULT_RECOVERY_FRAMES
+        self._recovery_settle_frames = 0
+        self._probe_from = None
+        self._probe_frames = 0
+        self._prev_tick_now = None
+        self._prev_callback_spacing = 0.0
+        self._cost = None
+        self._paint_cost = 0.0
+        self._slow_frames = self._fast_frames = 0
+
+    @property
+    def period(self):
+        return self._divisor / self.rate
+
+    def _arm(self, now):
+        self._deadline = now + self.period
+        self.timer.start(math.floor(1000 * self.period))
+
+    def set_rate(self, rate):
+        self.rate = rate
+        self._reset_budget()
+        if self.animations:
+            self._arm(_time.monotonic())
+
+    def add(self, animation):
+        if not self.animations:
+            now = _time.monotonic()
+            if self.idle_since is None or not 0 <= now - self.idle_since < _IDLE_CLOCK_SECONDS:
+                self._reset_budget()
+            self._arm(now)
+        self.animations.add(animation)
+
+    def remove(self, animation):
+        self.animations.remove(animation)
+        if not self.animations:
+            if _qt_valid(self.timer):
+                self.timer.stop()
+            self._deadline = None
+            self.idle_since = _time.monotonic()
+            self._paint_cost = 0.0
+            self._prev_tick_now = None
+            self._prev_callback_spacing = 0.0
+
+    def _adjust_budget(self, cost):
+        if self._cost is None:
+            self._cost = 0.0  # Initial layouts and captures can make the first frame unusually expensive.
+            return
+        self._cost += 0.25 * (cost - self._cost)
+        over = cost > 0.75 * self.period
+        # Repeated missed frames can alternate with on-time ones on the deadline grid.
+        self._slow_frames = self._slow_frames + 1 if over else max(0, self._slow_frames - 1)
+        if (self._slow_frames >= 4 and self._cost > 0.75 * self.period
+                and self.rate / (self._divisor + 1) >= 24.0):
+            self._divisor += 1
+            self._slow_frames = self._fast_frames = 0
+            if self._probe_from is not None and self._divisor >= self._probe_from:
+                # Deferred paint can fit at the slower cadence without any wakeup lateness.
+                self._recovery_frames = min(240, max(120, self._recovery_frames * 2))
+                # Let the restored cadence settle before counting sustained spare capacity.
+                self._recovery_settle_frames = _PROBE_FRAMES
+                self._probe_from = None
+                self._probe_frames = 0
+            return
+        if self._probe_frames:
+            self._probe_frames -= 1
+            if not self._probe_frames:
+                self._recovery_frames = _DEFAULT_RECOVERY_FRAMES
+                self._probe_from = None
+        if self._recovery_settle_frames:
+            self._recovery_settle_frames -= 1
+            return
+        if self._divisor > 1:
+            faster_period = (self._divisor - 1) / self.rate
+            spare = max(cost, self._cost) < 0.55 * faster_period
+            self._fast_frames = self._fast_frames + 1 if spare else 0
+            if self._fast_frames >= self._recovery_frames and self._probe_from is None:
+                self._probe_from = self._divisor
+                self._probe_frames = _PROBE_FRAMES
+                self._divisor -= 1
+                self._slow_frames = self._fast_frames = 0
+
+    def _tick(self):
+        now = _time.monotonic()
+        deadline = self._deadline
+        if deadline is None:
+            return
+        _sync_power_policy(now)
+        if self._deadline != deadline:
+            return  # The new power policy has already rescheduled this cadence.
+        paint_cost, self._paint_cost = self._paint_cost, 0.0
+        try:
+            for animation in tuple(self.animations):
+                if animation in self.animations:
+                    animation._tick(now)
+        finally:
+            # A callback may stop the last animation or reschedule the clock.
+            if self._deadline == deadline:
+                ended = _time.monotonic()
+                previous_period = self.period
+                overshoot = 0.0
+                if self._prev_tick_now is not None:
+                    overshoot = max(0.0, now - self._prev_tick_now - previous_period
+                                    - self._prev_callback_spacing)
+                self._adjust_budget(ended - now + max(paint_cost, now - deadline, overshoot))
+                # Preserve the fractional phase and skip deadlines too close to this frame.
+                period = self.period
+                earliest = ended + period / 2
+                steps = max(1, math.floor((earliest - deadline) / period) + 1)
+                self._deadline = deadline + steps * period
+                if period == previous_period:
+                    # Remember only the slots skipped due to already measured callback work.
+                    callback_free_steps = max(1, math.floor((now + period / 2 - deadline) / period) + 1)
+                    self._prev_callback_spacing = (steps - callback_free_steps) * period
+                    self._prev_tick_now = now
+                else:
+                    self._prev_tick_now = None
+                    self._prev_callback_spacing = 0.0
+                delay_ms = math.floor(1000 * (self._deadline - ended))
+                self.timer.start(max(math.ceil(500 * period), delay_ms))
+
+
+def _frame_app():
+    app = QApplication.instance()
+    if not hasattr(app, '_alp_frame_tickers'):
+        app._alp_frame_tickers = {}
+        app.aboutToQuit.connect(lambda: _finish_frame_animations(quitting=True))
+        if sys.platform == 'win32':
+            app._alp_power_events = _PowerEvents()
+            app.installNativeEventFilter(app._alp_power_events)
+    return app
+
+
+def _frame_ticker(rate):
+    app = _frame_app()
+    tickers = app._alp_frame_tickers
+    now = _time.monotonic()
+    for key, ticker in tuple(tickers.items()):
+        if (not ticker.animations and ticker.idle_since is not None
+                and now - ticker.idle_since >= _IDLE_CLOCK_SECONDS):
+            ticker.timer.deleteLater()
+            del tickers[key]
+    if rate not in tickers:
+        tickers[rate] = _FrameTicker(app, rate)
+    return tickers[rate]
+
+
+class FrameAnimation(QObject):
+    """Interpolate scalar values on precise ticks without starting QUnifiedTimer."""
+
+    State = QAbstractAnimation.State
+    activeChanged = Signal(bool)
+    finished = Signal()
+
+    def __init__(self, owner, on_frame, *, curve=EASE_SIGNATURE,
+                 anchor_first_frame=False, timer=None):
+        super().__init__(owner)
+        self._owner = owner
+        self._on_frame = on_frame
+        self._curve = curve if isinstance(curve, QEasingCurve) else ease(curve)
+        self._anchor_first_frame = anchor_first_frame
+        self._state = self.State.Stopped
+        self._elapsed = 0.0
+        self._last_tick = None
+        self._cancel_on_hide = False
+        self._ms = 0
+        self._start_value = self._end_value = None
+        self._ticker = None
+        self._local_ticker = _FrameTicker(None, 60.0, timer) if timer is not None else None
+        self._widget = self._window = self._screen = None
+        self._screen_connection = self._window_connection = None
+        owner.destroyed.connect(self._owner_destroyed)
+
+    def state(self):
+        return self._state
+
+    def duration(self):
+        return self._ms
+
+    def currentTime(self):
+        return self._elapsed
+
+    def startValue(self):
+        return copy(self._start_value)
+
+    def endValue(self):
+        return copy(self._end_value)
+
+    def easingCurve(self):
+        return self._curve
+
+    def start(self, start, end, ms, *, start_value=None, end_value=None):
+        widget = self._owner if isinstance(self._owner, QWidget) else None
+        instant = (ms <= 0 or _finishing_animations or reduced_motion()
+                   or (widget is not None and not visible_for_motion(widget)))
+        previous = self._state
+        self._start, self._end, self._ms = start, end, ms
+        # A progress animation can expose the values it drives, such as rectangles.
+        self._start_value = copy(self._start if start_value is None else start_value)
+        self._end_value = copy(self._end if end_value is None else end_value)
+        self._elapsed = 0.0
+        self._last_tick = None
+        if instant:
+            self._complete()
+            return
+        saving = _sync_power_policy()
+        self._t0 = None if self._anchor_first_frame else _time.monotonic()
+        if previous == self.State.Stopped:
+            self._watch(widget)
+            _frame_animations.add(self)
+        self._state = self.State.Running
+        if previous != self.State.Running:
+            _timer_resolution.acquire()
+        self._update_clock(saving)
+        if previous == self.State.Stopped:
+            self.activeChanged.emit(True)
+
+    def _update_clock(self, saving):
+        if self._state != self.State.Running:
+            return
+        rate = _screen_rate(self._screen, saving)
+        if self._ticker is not None and self._ticker.rate == rate:
+            return
+        if self._local_ticker is not None:
+            self._local_ticker.set_rate(rate)
+            if self._ticker is None:
+                self._ticker = self._local_ticker
+                self._ticker.add(self)
+        else:
+            if self._ticker is not None:
+                self._ticker.remove(self)
+            self._ticker = _frame_ticker(rate)
+            self._ticker.add(self)
+
+    def _stop_clock(self):
+        self._ticker.remove(self)
+        self._ticker = None
+        _timer_resolution.release()
+
+    def _deactivate(self):
+        if self._state == self.State.Running:
+            self._stop_clock()
+        self._last_tick = None
+        self._state = self.State.Stopped
+        _frame_animations.discard(self)
+
+    def _watch(self, widget):
+        app = _frame_app()
+        self._widget = widget
+        if widget is None:
+            self._window_connection = app.primaryScreenChanged.connect(self._screen_changed)
+            self._bind_screen(app.primaryScreen())
+        else:
+            self._window = widget.window()
+            widget.installEventFilter(self)
+            if self._window is not widget:
+                self._window.installEventFilter(self)
+            self._bind_window_handle()
+            self._bind_screen(widget.screen())
+
+    def _bind_window_handle(self):
+        if self._window_connection:
+            QObject.disconnect(self._window_connection)
+        self._window_connection = None
+        handle = self._window.windowHandle()
+        if handle is not None and _qt_valid(handle):
+            self._window_connection = handle.screenChanged.connect(self._screen_changed)
+
+    def _bind_screen(self, screen):
+        if self._screen_connection:
+            QObject.disconnect(self._screen_connection)
+        self._screen_connection = None
+        self._screen = screen
+        if isinstance(screen, QObject) and _qt_valid(screen):
+            self._screen_connection = screen.refreshRateChanged.connect(self._refresh_changed)
+
+    def _screen_changed(self, screen):
+        self._bind_screen(screen)
+        self._refresh_changed()
+
+    def _refresh_changed(self, _rate=None):
+        self._update_clock(_sync_power_policy())
+
+    def _unwatch(self):
+        for connection in (self._window_connection, self._screen_connection):
+            if connection:
+                QObject.disconnect(connection)
+        self._screen_connection = self._window_connection = None
+        self._screen = None
+        widget, self._widget = self._widget, None
+        window, self._window = self._window, None
+        if _qt_valid(self):
+            if widget is not None and _qt_valid(widget):
+                widget.removeEventFilter(self)
+            if window is not None and window is not widget and _qt_valid(window):
+                window.removeEventFilter(self)
+
+    def stop(self):
+        if self._state != self.State.Stopped:
+            self._deactivate()
+            self._unwatch()
+            self.activeChanged.emit(False)
+
+    def finish(self):
+        if self._state != self.State.Stopped:
+            self._complete()
+
+    def _visibility_lost(self):
+        if self._cancel_on_hide:
+            self.stop()
+        else:
+            self.finish()
+
+    def _complete(self):
+        self._elapsed = self._ms
+        self._deactivate()
+        self._unwatch()
+        if _qt_valid(self) and _qt_valid(self._owner):
+            self._on_frame(self._end)
+        if _qt_valid(self) and _qt_valid(self._owner) and self._state == self.State.Stopped:
+            self.activeChanged.emit(False)
+            if _qt_valid(self):
+                self.finished.emit()
+
+    def pause(self):
+        if self._state == self.State.Running:
+            self._stop_clock()
+            self._state = self.State.Paused
+
+    def resume(self):
+        if self._state == self.State.Paused and not (_finishing_animations or reduced_motion()):
+            saving = _sync_power_policy()
+            if self._t0 is not None:
+                self._t0 = _time.monotonic() - self._elapsed / 1000.0
+            self._state = self.State.Running
+            _timer_resolution.acquire()
+            self._update_clock(saving)
+
+    def setCurrentTime(self, elapsed):
+        if self._state != self.State.Stopped:
+            self._t0 = _time.monotonic() - elapsed / 1000.0
+            self._advance(elapsed)
+
+    def _advance(self, elapsed):
+        if elapsed >= self._ms:
+            self.finish()
+        else:
+            self._elapsed = max(0.0, elapsed)
+            progress = self._curve.valueForProgress(self._elapsed / self._ms)
+            self._on_frame(self._start + (self._end - self._start) * progress)
+
+    def _tick(self, now):
+        if self._state != self.State.Running or reduced_motion():
+            return
+        if not _qt_valid(self._owner):
+            self._owner_destroyed()
+            return
+        if self._widget is not None and not visible_for_motion(self._widget):
+            self._visibility_lost()
+            return
+        if not self._screen_connection:
+            # Also handle a missing screen or a backend without a refresh-rate signal.
+            self._screen = self._widget.screen() if self._widget is not None else QApplication.primaryScreen()
+            self._update_clock(_timer_resolution.saving_power)
+        delivered = max(now, _time.monotonic())
+        if self._last_tick is not None and delivered - self._last_tick < self._ticker.period / 2:
+            return  # A move into an active ticker must not deliver the same frame twice.
+        self._last_tick = delivered
+        if self._t0 is None:
+            self._t0 = now  # Layout before the first tick consumes none of the slide.
+        self._advance((now - self._t0) * 1000.0)
+        if self._state == self.State.Running and self._last_tick == delivered:
+            self._last_tick = max(delivered, _time.monotonic())
+
+    def _record_paint(self, cost):
+        if self._ticker is not None:
+            self._ticker._paint_cost += cost
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if self._state == self.State.Stopped:
+            return False
+        if kind in (QEvent.Hide, QEvent.WindowStateChange, QEvent.WinIdChange):
+            if not _qt_valid(self._owner) or not _qt_valid(self._window):
+                self._owner_destroyed()
+            elif kind == QEvent.Hide or (kind == QEvent.WindowStateChange and self._window.isMinimized()):
+                self._visibility_lost()
+            elif kind == QEvent.WinIdChange and obj is self._window:
+                self._bind_window_handle()
+                self._screen_changed(self._widget.screen())
+        return False
+
+    def event(self, event):
+        if event.type() == QEvent.DeferredDelete:
+            self._owner_destroyed()
+        return super().event(event)
+
+    def _owner_destroyed(self):
+        self._deactivate()
+        self._unwatch()
+
+
+def _animate_values(owner, attr, start, end, ms, tick, curve=EASE_SIGNATURE, *,
+                    start_value=None, end_value=None, on_done=None, widget=None,
+                    cancel_on_hide=False, anchor_first_frame=False):
+    animation = FrameAnimation(owner if widget is None else widget, tick, curve=curve,
+                               anchor_first_frame=anchor_first_frame)
+    animation._cancel_on_hide = cancel_on_hide
+
+    def release(active):
+        if not active:
+            if getattr(owner, attr, None) is animation:
+                setattr(owner, attr, None)
+            animation.deleteLater()
+
+    animation.activeChanged.connect(release)
+    if on_done is not None:
+        animation.finished.connect(on_done)
+    setattr(owner, attr, animation)
+    animation.start(start, end, ms, start_value=start_value, end_value=end_value)
+    return animation
+
+
+def _animate_progress(owner, attr, ms, tick, curve=EASE_SIGNATURE, *, start_value=None,
+                      end_value=None, anchor_first_frame=False):
+    return _animate_values(owner, attr, 0.0, 1.0, ms, tick, curve,
+                           start_value=start_value, end_value=end_value,
+                           anchor_first_frame=anchor_first_frame)
 
 
 # ─────────────────────────── 通用原子 ───────────────────────────
@@ -168,7 +779,7 @@ def slide_to(w: QWidget, target: QPoint, ms: int = MS_PAGE_IN,
 
 
 def chase(owner: QObject, start: float, end: float, ms: int, tick,
-          curve=EASE_SIGNATURE) -> QVariantAnimation | None:
+          curve=EASE_SIGNATURE, *, start_value=None, end_value=None) -> FrameAnimation | None:
     """通用数值追赶动画 (手册 §9 仪表环 600ms 签名缓动): 每帧以缓动进度回调 tick(v)。
 
     数据每秒刷新时从**当前值**重启 —— 与 CSS transition 的重启语义一致,
@@ -179,18 +790,13 @@ def chase(owner: QObject, start: float, end: float, ms: int, tick,
             old.stop()
         except RuntimeError:
             pass
-    if duration(ms) == 0 or start == end:
+    if duration(ms) == 0 or start == end or (
+        isinstance(owner, QWidget) and not visible_for_motion(owner)
+    ):
         tick(1.0)
         return None
-    anim = QVariantAnimation(owner)
-    anim.setStartValue(0.0)
-    anim.setEndValue(1.0)
-    anim.setDuration(ms)
-    anim.setEasingCurve(ease(curve))
-    anim.valueChanged.connect(lambda v: tick(v))
-    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
-    owner._alp_chase = anim
-    return anim
+    return _animate_progress(owner, '_alp_chase', ms, tick, curve,
+                             start_value=start_value, end_value=end_value)
 
 
 # ─────────────────────────── 页面切换 (手册 §2, mode="wait") ───────────────────────────
@@ -231,6 +837,7 @@ class _PageOverlay(QWidget):
         self._k = 0.0
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setGeometry(parent.rect())
+        self.animation = FrameAnimation(self, self._set_k)
 
     def _get_k(self) -> float:
         return self._k
@@ -244,10 +851,12 @@ class _PageOverlay(QWidget):
     def paintEvent(self, ev):
         if self._pm.isNull() or self._k >= 1.0:
             return
+        started = _time.perf_counter()
         p = QPainter(self)
         p.setOpacity(1.0 - self._k)
         p.drawPixmap(0, int(self._dy * self._k), self._pm)
         p.end()
+        self.animation._record_paint(_time.perf_counter() - started)
 
 
 class _SnapshotGuard(QObject):
@@ -309,7 +918,8 @@ def _prime_snapshot(stack: QWidget, wrapper: QWidget, gen: int) -> None:
         return
 
     def _do():
-        if getattr(stack, '_alp_gen', 0) != gen or stack.currentWidget() is not wrapper:
+        if (not _qt_valid(wrapper) or not visible_for_motion(stack) or reduced_motion()
+                or getattr(stack, '_alp_gen', 0) != gen or stack.currentWidget() is not wrapper):
             return                            # 已切走, 链终止
         try:
             pm = wrapper.grab()
@@ -322,7 +932,8 @@ def _prime_snapshot(stack: QWidget, wrapper: QWidget, gen: int) -> None:
         # 不续期 (2026-10-25): 每 3s 整页 grab 在真机上是周期性绘制风暴;
         # 10s TTL 内切出直接用缓存, 更久则现场 grab 一次。
 
-    QTimer.singleShot(600, _do)
+    if visible_for_motion(stack):
+        QTimer.singleShot(600, stack, _do)
 
 
 def page_swap(stack, old: QWidget | None, new: QWidget, direction: int = 1,
@@ -359,7 +970,8 @@ def page_transition(stack, old: QWidget | None, new: QWidget, direction: int = 1
     方向感仍由出场快照的位移建立 (Qt 无法给布局托管的新页做位移, 见交接文档 §7.1)。
     快照按 devicePixelRatioF 标注, 高 DPI 屏不糊。
     """
-    if duration(MS_PAGE_IN) == 0 or old is None or old is new:
+    if duration(MS_PAGE_OUT) == 0 or old is None or old is new or not visible_for_motion(stack):
+        _cancel_transition(stack)
         stack.setCurrentWidget(new)
         if enter:
             enter()
@@ -395,33 +1007,28 @@ def page_transition(stack, old: QWidget | None, new: QWidget, direction: int = 1
         except Exception:
             pass
 
-    def _phase2():
-        if getattr(stack, '_alp_gen', 0) != gen:
-            return                            # 已被下一次切换作废
-        try:
-            overlay.hide()
-            overlay.deleteLater()
-        except RuntimeError:
-            pass
-        st['overlay'] = None
-        _prime_snapshot(stack, new, gen)      # 停留期后台备好快照, 下次切出零 grab
+    def finish():
+        if getattr(stack, '_alp_pt', None) is not st:
+            return
+        stack._alp_pt = None
+        overlay.hide()
+        overlay.deleteLater()
+        if not _finishing_animations:
+            _prime_snapshot(stack, new, gen)
         if on_done:
             on_done()
 
-    a1 = QPropertyAnimation(overlay, b'k', overlay)
-    a1.setStartValue(0.0)
-    a1.setEndValue(1.0)
-    a1.setDuration(MS_PAGE_OUT)
-    a1.setEasingCurve(ease(EASE_SIGNATURE))
-    a1.finished.connect(_phase2)
-    a1.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
-    st['anims'].append(a1)
+    if stack._alp_pt is st:
+        animation = overlay.animation
+        animation.finished.connect(finish)
+        st['anims'].append(animation)
+        animation.start(0.0, 1.0, MS_PAGE_OUT)
 
 
 class _PageTint(QWidget):
     """A brief tint over the live destination page. It never holds page content."""
 
-    def __init__(self, stack, color, milliseconds, finish):
+    def __init__(self, stack, color, finish):
         super().__init__(stack)
         self.color = QColor(color)
         self.color.setAlpha(38)
@@ -429,16 +1036,11 @@ class _PageTint(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setGeometry(stack.rect())
         stack.installEventFilter(self)
-        self.animation = QVariantAnimation(self)
-        self.animation.setStartValue(38)
-        self.animation.setEndValue(0)
-        self.animation.setDuration(milliseconds)
-        self.animation.setEasingCurve(ease())
-        self.animation.valueChanged.connect(self._set_alpha)
+        self.animation = FrameAnimation(self, self._set_alpha)
         self.animation.finished.connect(finish)
 
     def _set_alpha(self, alpha):
-        self.color.setAlpha(alpha)
+        self.color.setAlpha(round(alpha))
         self.update()
 
     def eventFilter(self, obj, event):
@@ -447,13 +1049,16 @@ class _PageTint(QWidget):
         return False
 
     def paintEvent(self, event):
+        started = _time.perf_counter()
         painter = QPainter(self)
         painter.fillRect(event.rect(), self.color)
+        painter.end()
+        self.animation._record_paint(_time.perf_counter() - started)
 
 
 def tint_page_entry(stack):
     milliseconds = duration(110)
-    if not milliseconds or not stack.isVisible():
+    if not milliseconds or not visible_for_motion(stack):
         return
     from .theme import DARK, LIGHT
 
@@ -464,11 +1069,11 @@ def tint_page_entry(stack):
             _cancel_transition(stack)
 
     dark = bool(getattr(getattr(stack.window(), 'cfg', None), 'dark', False))
-    layer = _PageTint(stack, (DARK if dark else LIGHT)['bg'], milliseconds, finish)
+    layer = _PageTint(stack, (DARK if dark else LIGHT)['bg'], finish)
     stack._alp_pt = {'overlay': layer, 'anims': [layer.animation]}
     layer.show()
     layer.raise_()
-    layer.animation.start()
+    layer.animation.start(38, 0, milliseconds)
 
 
 # ─────────────────────────── 历史快照预览与性能对照 ───────────────────────────
@@ -488,6 +1093,7 @@ class _PreviewLayer(QWidget):
         self._last_paint = None
         self._slow_frames = 0
         self.abort = None
+        self.animation = FrameAnimation(self, self.set_progress, curve=QEasingCurve(QEasingCurve.Type.Linear))
         # We fill every pixel before blending the snapshot. Without this hint
         # Qt repaints the entire live page under the overlay on every frame.
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
@@ -523,12 +1129,13 @@ class _PreviewLayer(QWidget):
         p.drawPixmap(0, 0, self.new_pm)
         p.end()
         elapsed = (_time.perf_counter() - started) * 1000
+        self.animation._record_paint(elapsed / 1000)
         self.stats['paint_ms'].append(round(elapsed, 3))
         self.stats['paint_ms'][:] = self.stats['paint_ms'][-60:]
         if (elapsed > 24 or self._slow_frames >= 2) and self.abort:
             self.stats['fallback'] = 'slow_paint' if elapsed > 24 else 'slow_frames'
             self.parentWidget()._alp_preview_slow = True
-            QTimer.singleShot(0, self.abort)
+            QTimer.singleShot(0, self, self.abort)
 
 
 def page_preview(stack, old, new, on_done=None):
@@ -544,7 +1151,7 @@ def page_preview(stack, old, new, on_done=None):
     stats = {'capture_ms': 0.0, 'paint_ms': [], 'frame_intervals_ms': [], 'fallback': ''}
     stack._alp_preview_stats = stats
     if (duration(MS_PAGE_IN) == 0 or old is None or old is new or
-            not stack.isVisible() or getattr(stack, '_alp_preview_slow', False)):
+            not visible_for_motion(stack) or getattr(stack, '_alp_preview_slow', False)):
         stats['fallback'] = 'reduced_hidden_or_slow'
         page_swap(stack, old, new, on_done=on_done)
         return
@@ -598,16 +1205,11 @@ def page_preview(stack, old, new, on_done=None):
             on_done()
 
     layer.abort = finish
+    layer.animation.finished.connect(finish)
+    st['anims'].append(layer.animation)
     layer.show()
     layer.raise_()
-    anim = QPropertyAnimation(layer, b'progress', layer)
-    anim.setStartValue(0.0)
-    anim.setEndValue(1.0)
-    anim.setDuration(MS_PAGE_IN)
-    anim.setEasingCurve(QEasingCurve.Type.Linear)
-    anim.finished.connect(finish)
-    st['anims'].append(anim)
-    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+    layer.animation.start(0.0, 1.0, MS_PAGE_IN)
 
 
 # ─────────────────────────── 卡片交错入场 (手册 §3) ───────────────────────────
@@ -656,9 +1258,10 @@ class _Curtain(QWidget):
     每帧都是整卡离屏合成; 帘子只画一个纯色圆角矩形 (≈0.05ms/帧), 卡片本体
     一次性正常绘制, 视觉与透明度淡入完全等价 (帘色=页面底色)。"""
 
-    def __init__(self, host: QWidget, color: str):
+    def __init__(self, host: QWidget, color: str, animation: FrameAnimation):
         super().__init__(host)
         self._color = color
+        self._animation = animation
         self._op = 1.0
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setGeometry(host.rect())
@@ -678,6 +1281,7 @@ class _Curtain(QWidget):
     def paintEvent(self, ev):
         if self._op <= 0.005 or not self.isVisible():
             return
+        started = _time.perf_counter()
         p = QPainter(self)
         p.setOpacity(self._op)
         p.setPen(Qt.NoPen)
@@ -685,6 +1289,7 @@ class _Curtain(QWidget):
         p.drawRoundedRect(QRectF(0.0, 0.0, float(self.width()), float(self.height())),
                           22.0, 22.0)
         p.end()
+        self._animation._record_paint(_time.perf_counter() - started)
 
 
 def _page_of(container: QWidget) -> QWidget:
@@ -722,28 +1327,22 @@ def _stagger_cards(page: QWidget) -> list:
 
 
 def _cancel_stagger(container: QWidget) -> None:
-    """代际取消: 停掉旧定时器动画, 把被压透明的卡片**复原** (否则永远隐身)。"""
+    """Stop the outgoing cards and unblock any that were waiting to paint."""
     page = _page_of(container)
     st = getattr(page, '_alp_reveal', None)
+    page._alp_reveal = None
     if st:
         for a in st.get('anims', []):
-            try:
+            if _qt_valid(a):
                 a.stop()
-            except RuntimeError:
-                pass
+                a.deleteLater()
         for cur in st.get('curtains', []):
-            try:
+            if _qt_valid(cur):
+                cur.hide()
                 cur.deleteLater()
-            except RuntimeError:
-                pass
         for gate in st.get('gates', []):
-            try:
+            if _qt_valid(gate):
                 gate.open()
-                gate.detach()
-            except RuntimeError:
-                pass
-        page._alp_reveal = None
-    page._alp_reveal_gen = getattr(page, '_alp_reveal_gen', 0) + 1
 
 
 def stagger_reveal(container: QWidget, step_ms: int = MS_STAGGER,
@@ -753,14 +1352,13 @@ def stagger_reveal(container: QWidget, step_ms: int = MS_STAGGER,
     ⚠️ **全部可见卡片都参与**: 前 max_slots 张依次入场, 其余共享最后一档延迟:
     整页都在动, 没有一张"抢跑", 总时长仍封在 (max_slots-1)×step + dur。
 
-    代际计数 —— 快速连点时旧任务整体作废并复原; 页面不可见时直接跳过。"""
+    一条时间轴管理所有卡片，切页或隐藏时也会释放尚未到点的卡片。"""
     if duration(dur_ms) == 0 or container is None:
         return
     page = _page_of(container)
-    if page.isHidden():
+    if not visible_for_motion(page):
         return
     _cancel_stagger(container)
-    gen = page._alp_reveal_gen
     cards = _stagger_cards(page)
     if not cards:
         return
@@ -769,47 +1367,45 @@ def stagger_reveal(container: QWidget, step_ms: int = MS_STAGGER,
     dark = bool(getattr(getattr(win, 'cfg', None), 'dark', False))
     from .theme import DARK, LIGHT
     bg = DARK['bg'] if dark else LIGHT['bg']
-    st = {'anims': [], 'cards': [], 'curtains': [], 'gates': []}
+    curtains = {}
+    pending = deque()
+    st = {'anims': [], 'curtains': curtains, 'gates': []}
     page._alp_reveal = st
-    for i, w in enumerate(cards):
-        delay = min(i, max_slots - 1) * step_ms
-        if delay <= 0:
-            # 首张卡片本帧直接盖帘淡入, 免装/卸子树事件过滤器
-            cur = _Curtain(w, bg)
-            cur.show()
-            cur.raise_()
-            a = QPropertyAnimation(cur, b'op', cur)
-            a.setStartValue(1.0)
-            a.setEndValue(0.0)
-            a.setDuration(dur_ms)
-            a.setEasingCurve(ease(EASE_SIGNATURE))
-            a.finished.connect(cur.deleteLater)
-            a.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
-            st['curtains'].append(cur)
-            st['anims'].append(a)
-            continue
+    for i, card in enumerate(cards):
+        delay = min(i, max(0, max_slots - 1)) * max(0, step_ms)
+        gate = _PaintGate(card) if delay else None
+        if gate is not None:
+            st['gates'].append(gate)
+        pending.append((delay, card, gate))
+    total = pending[-1][0] + dur_ms
+    curve = ease()
 
-        gate = _PaintGate(w)                 # 封笔: 延迟卡片首帧不绘, 到档位再解封
-        st['gates'].append(gate)
+    def tick(elapsed):
+        while pending and pending[0][0] <= elapsed:
+            delay, card, gate = pending.popleft()
+            if gate is not None and _qt_valid(gate):
+                gate.open()
+            if elapsed < delay + dur_ms and visible_for_motion(card):
+                curtain = _Curtain(card, bg, animation)
+                curtains[curtain] = delay
+                curtain.show()
+                curtain.raise_()
+        for curtain, delay in tuple(curtains.items()):
+            progress = (elapsed - delay) / dur_ms
+            if not _qt_valid(curtain):
+                del curtains[curtain]
+            elif progress >= 1.0:
+                del curtains[curtain]
+                curtain.hide()
+                curtain.deleteLater()
+            else:
+                curtain._set_op(1.0 - curve.valueForProgress(progress))
 
-        def _start(w=w, gate=gate):
-            if getattr(page, '_alp_reveal_gen', -1) != gen:
-                return                       # 新一代已接管, 本任务作废
-            gate.open()                      # 本帧解封并立即卸除过滤器
-            cur = _Curtain(w, bg)            # 盖帘 → 淡出 = 卡片淡入
-            cur.show()
-            cur.raise_()
-            a = QPropertyAnimation(cur, b'op', cur)
-            a.setStartValue(1.0)
-            a.setEndValue(0.0)
-            a.setDuration(dur_ms)
-            a.setEasingCurve(ease(EASE_SIGNATURE))
-            a.finished.connect(cur.deleteLater)
-            a.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
-            st['curtains'].append(cur)
-            st['anims'].append(a)
-
-        QTimer.singleShot(duration(delay), _start)
+    animation = FrameAnimation(page, tick, curve=QEasingCurve(QEasingCurve.Type.Linear))
+    animation.finished.connect(lambda: _cancel_stagger(container))
+    st['anims'].append(animation)
+    tick(0)
+    animation.start(0, total, total)
 
 
 # ─────────────────────────── 卡片 hover 微交互 (手册 §8) ───────────────────────────
@@ -832,7 +1428,7 @@ def pop_icon(btn, src_pm, base: int = 21, ms: int = MS_POP) -> None:
     杜绝高 DPI 二次缩放发虚, 且不改变图标外框尺寸 (展开态文字零抖动)。"""
     cancel_icon_pop(btn)
     ms = duration(ms)
-    if ms == 0:
+    if ms == 0 or not visible_for_motion(btn):
         return
 
     meta = getattr(src_pm, '_icon_meta', None)
@@ -873,19 +1469,8 @@ def pop_icon(btn, src_pm, base: int = 21, ms: int = MS_POP) -> None:
         last_q[0] = q
         btn.setIcon(_render_scale(q))
 
-    def _fin():
-        btn._alp_pop_anim = None
-        btn.setIcon(_render_scale(1.0))
-
-    anim = QVariantAnimation(btn)
-    anim.setStartValue(0.0)
-    anim.setEndValue(1.0)
-    anim.setDuration(ms)
-    anim.setEasingCurve(ease(EASE_SIGNATURE))
-    anim.valueChanged.connect(_scale)
-    anim.finished.connect(_fin)
-    btn._alp_pop_anim = anim
-    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+    _scale(0.0)
+    _animate_progress(btn, '_alp_pop_anim', ms, _scale)
 
 
 # ─────────────────────────── 对话框淡入淡出 (手册 §4) ───────────────────────────
@@ -901,8 +1486,11 @@ class DialogFader(QObject):
         self.ms = duration(ms)
         self._exit_ms = max(90, int(round(self.ms * 0.73))) if self.ms else 0
         self._closing = False
+        self._closing_code = None
+        self._pending_close = None
         self._anim = None
         dlg.installEventFilter(self)
+        dlg.finished.connect(self._cancel_close)
         if self.ms:
             dlg.setWindowOpacity(0.0)
 
@@ -912,40 +1500,48 @@ class DialogFader(QObject):
         t = ev.type()
         if t == QEvent.Show:
             self._closing = False
+            self._closing_code = None
+            self._pending_close = None
             cur = max(0.0, min(1.0, float(self.dlg.windowOpacity())))
             if cur >= 0.99:
                 cur = 0.0
             self._run(cur, 1.0, ease(EASE_SIGNATURE), ms=self.ms)
-        elif t == QEvent.Close and not self._closing:
-            ev.ignore()
-            self.close(QDialog.DialogCode.Rejected)
-            return True
-        elif t == QEvent.KeyPress and ev.key() == Qt.Key.Key_Escape and not self._closing:
+        elif t == QEvent.Hide and self._closing:
+            self._cancel_close()
+        elif t == QEvent.Close or (t == QEvent.KeyPress and ev.key() == Qt.Key.Key_Escape):
+            if self._closing:
+                self._cancel_close()
+                return False  # Let QDialog handle rejection after cancelling the pending result.
+            if t == QEvent.Close:
+                ev.ignore()
             self.close(QDialog.DialogCode.Rejected)
             return True
         return False
 
+    def _cancel_close(self):
+        self._pending_close = None
+        if self._closing and self._anim is not None and _qt_valid(self._anim):
+            self._anim.stop()
+
     def _run(self, a: float, b: float, curve, on_done=None, ms: int | None = None):
-        if self._anim is not None:
-            try:
-                self._anim.stop()
-            except RuntimeError:
-                pass
-        anim = QPropertyAnimation(self.dlg, b'windowOpacity', self.dlg)
-        anim.setDuration(self.ms if ms is None else ms)
-        anim.setStartValue(a)
-        anim.setEndValue(b)
-        anim.setEasingCurve(curve)
-        if on_done:
-            anim.finished.connect(on_done)
-        anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
-        self._anim = anim
+        if self._anim is not None and _qt_valid(self._anim):
+            self._anim.stop()
+        self.dlg.setWindowOpacity(a)
+        _animate_values(self, '_anim', a, b, self.ms if ms is None else ms,
+                        self.dlg.setWindowOpacity, curve, on_done=on_done, widget=self.dlg,
+                        cancel_on_hide=on_done is not None)
 
     def close(self, code) -> None:
         """淡出后再 done(code); exec() 的返回值语义不变。重复调用只生效一次。"""
         if self._closing:
+            if (self._pending_close is not None and code == QDialog.DialogCode.Rejected
+                    and self._closing_code != QDialog.DialogCode.Rejected):
+                self._cancel_close()
+                self._closing_code = code
+                self.dlg.done(code)
             return
         self._closing = True
+        self._closing_code = code
         if not self.ms:
             self.dlg.done(code)
             return
@@ -954,8 +1550,15 @@ class DialogFader(QObject):
             self.dlg.done(code)
             return
         exit_ms = max(45, int(round(self._exit_ms * cur)))
-        self._run(cur, 0.0, ease(EASE_SIGNATURE),
-                  on_done=lambda: self.dlg.done(code), ms=exit_ms)
+        request = self._pending_close = object()
+
+        def submit_result():
+            if self._pending_close is request:
+                self._pending_close = None
+                if self.dlg.isVisible():
+                    self.dlg.done(code)
+
+        self._run(cur, 0.0, ease(EASE_SIGNATURE), on_done=submit_result, ms=exit_ms)
 
 
 def dialog_fade(dlg: QDialog, ms: int = MS_DIALOG) -> DialogFader:
@@ -969,7 +1572,7 @@ _MAX_H = 16777215      # QWIDGETSIZE_MAX
 def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
     """条件性内容块的展开/收起: 高度 0↔内容高 + 透明度, 展开 200ms / 收起 150ms 签名缓动。
 
-    对应手册 §6 折叠区与 §7 浮动面板的 Qt 合并映射。由同一 QVariantAnimation 驱动
+    对应手册 §6 折叠区与 §7 浮动面板的 Qt 合并映射。由同一 FrameAnimation 驱动
     高度与透明度, 支持中途反向打断自当前高度与透明度平滑续接。"""
     # 幂等: 状态没变且没有进行中的动画就直接返回 —— 控制/曲线页的周期 tick
     # 会反复调 reveal_block(True), 不挡的话信息行每 3s 重放一次开场动画
@@ -999,8 +1602,8 @@ def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
         cur_op = float(existing_eff.opacity()) if isinstance(existing_eff, QGraphicsOpacityEffect) else (1.0 if was_visible else 0.0)
         w.setMaximumHeight(_MAX_H)           # 先复位, sizeHint 才是完整内容高
         w.setVisible(True)
-        h = max(1, w.sizeHint().height())
-        start_h = max(0, min(h, cur_h))
+        start_h = max(0, cur_h)
+        h = max(1, w.sizeHint().height(), start_h)
         start_op = max(0.0, min(1.0, cur_op))
         w.setMaximumHeight(start_h)
         eff = _ensure_opacity(w)
@@ -1009,12 +1612,12 @@ def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
 
         def _tick(v):
             w.setMaximumHeight(max(0, int(round(start_h + (h - start_h) * v))))
-            eff.setOpacity(start_op + (1.0 - start_op) * v)
+            if _qt_valid(eff):
+                eff.setOpacity(start_op + (1.0 - start_op) * v)
 
         def _fin():
             w.setMaximumHeight(_MAX_H)       # 复位, 后续改文案能自然重排
             _drop_opacity(w)
-            w._alp_reveal_anim = None        # 清引用 (DeleteWhenStopped 后是僵尸), 幂等守卫才生效
             if on_done:
                 on_done()
     else:
@@ -1026,30 +1629,94 @@ def reveal_block(w: QWidget, show: bool, ms: int = 200, on_done=None) -> None:
 
         def _tick(v):
             w.setMaximumHeight(max(0, int(round(start_h * (1.0 - v)))))
-            eff.setOpacity(max(0.0, start_op * (1.0 - v)))
+            if _qt_valid(eff):
+                eff.setOpacity(max(0.0, start_op * (1.0 - v)))
 
         def _fin():
             w.setVisible(False)
             w.setMaximumHeight(_MAX_H)
             _drop_opacity(w)
-            w._alp_reveal_anim = None        # 同上
             if on_done:
                 on_done()
 
-    anim = QVariantAnimation(w)
-    anim.setStartValue(0.0)
-    anim.setEndValue(1.0)
-    anim.setDuration(run_ms)
-    anim.setEasingCurve(ease(EASE_SIGNATURE))
-    anim.valueChanged.connect(_tick)
-    anim.finished.connect(_fin)
-    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
-    w._alp_reveal_anim = anim
+    _animate_values(w, '_alp_reveal_anim', 0.0, 1.0, run_ms, _tick, on_done=_fin)
 
 
 # ─────────────────────────── 宽度 / 导航滑块动画 ───────────────────────────
+class NavIndicator(QWidget):
+    """Paint a sidebar highlight at its own bounds, including during a fade."""
+
+    def __init__(self, parent: QWidget, color: QColor | None = None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._color = QColor(theme_colors(False)['nav_indicator'] if color is None else color)
+        self._alpha = self._scale = 1.0
+        self._alp_rect_anim = None
+        self._departure = None
+        self._departure_destroyed_conn = None
+
+    def set_color(self, color: str) -> None:
+        fill = _theme_color(color)
+        if self._color != fill:
+            self._color = fill
+            self.update()
+            if self._departure is not None and _qt_valid(self._departure):
+                self._departure.set_color(color)
+
+    def _set_visual(self, alpha: float, scale: float) -> None:
+        if (self._alpha, self._scale) != (alpha, scale):
+            self._alpha, self._scale = alpha, scale
+            self.update()
+
+    def _set_departure(self, departure: 'NavIndicator') -> None:
+        self._clear_departure()
+        self._departure = departure
+
+        def _drop(_obj=None, dep=departure):
+            if _qt_valid(dep):
+                dep.hide()
+                dep.deleteLater()
+
+        self._departure_destroyed_conn = self.destroyed.connect(_drop)
+
+    def _clear_departure(self) -> None:
+        conn, self._departure_destroyed_conn = self._departure_destroyed_conn, None
+        if conn:
+            try:
+                QObject.disconnect(conn)
+            except RuntimeError:
+                pass
+        departure, self._departure = self._departure, None
+        if departure is not None and _qt_valid(departure):
+            departure.hide()
+            departure.deleteLater()
+
+    def event(self, event):
+        if event.type() == QEvent.DeferredDelete:
+            self._clear_departure()
+        return super().event(event)
+
+    def paintEvent(self, event):
+        if self._alpha <= 0.0:
+            return
+        bounds = QRectF(self.rect())
+        center = bounds.center()
+        outline = QPainterPath()
+        outline.addRoundedRect(bounds, 14.0, 14.0)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setOpacity(self._alpha)
+        painter.translate(center)
+        painter.scale(self._scale, self._scale)
+        painter.translate(-center)
+        painter.fillPath(outline, self._color)
+        painter.setClipPath(outline)
+        painter.fillRect(QRectF(0.0, 0.0, bounds.width(), 1.0), QColor(255, 255, 255, 26))
+        painter.end()
+
+
 def cancel_nav_indicator(indicator: QWidget) -> None:
-    """取消导航滑块位移动画 (窗口/侧栏尺寸调整时调用)。"""
+    """停止滑动或淡入，清除离场高亮并复位绘制状态。"""
     anim = getattr(indicator, '_alp_rect_anim', None)
     if anim is not None:
         try:
@@ -1057,27 +1724,280 @@ def cancel_nav_indicator(indicator: QWidget) -> None:
         except RuntimeError:
             pass
         indicator._alp_rect_anim = None
+    if isinstance(indicator, NavIndicator) and _qt_valid(indicator):
+        indicator._clear_departure()
+        indicator._set_visual(1.0, 1.0)
 
 
-def animate_nav_indicator(indicator: QWidget, target: QRect, ms: int = MS_POP) -> None:
+def animate_nav_indicator(indicator: QWidget, target: QRect, ms: int = MS_POP, *,
+                          anchor_first_frame: bool = False) -> None:
     """侧栏选中滑块位移动画 (geometry 过渡, 支持连点中断)。"""
     cancel_nav_indicator(indicator)
     d = duration(ms)
-    if d == 0 or not indicator.isVisible() or indicator.geometry() == target:
+    start = indicator.geometry()
+    if d == 0 or not visible_for_motion(indicator) or start == target:
         indicator.setGeometry(target)
         return
-    anim = QPropertyAnimation(indicator, b'geometry', indicator)
-    anim.setStartValue(indicator.geometry())
-    anim.setEndValue(target)
-    anim.setDuration(d)
-    anim.setEasingCurve(ease(EASE_SIGNATURE))
-    anim.finished.connect(lambda: setattr(indicator, '_alp_rect_anim', None))
-    indicator._alp_rect_anim = anim
-    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+    start_rect, end_rect = QRectF(start), QRectF(target)
+
+    def tick(progress):
+        indicator.setGeometry(_interpolate_rect(start_rect, end_rect, progress).toRect())
+
+    _animate_progress(indicator, '_alp_rect_anim', d, tick, start_value=start, end_value=target,
+                      anchor_first_frame=anchor_first_frame)
+
+
+def fade_nav_indicator(indicator: NavIndicator, target: QRect) -> None:
+    """Fade out at the current bounds and fade in at the target on the same clock."""
+    start = indicator.geometry()
+    # On a rapid reversal the current highlight may still be coming into view.
+    start_alpha, start_scale = indicator._alpha, indicator._scale
+    cancel_nav_indicator(indicator)
+    d = duration(MS_MICRO)
+    if d == 0 or start == target or not visible_for_motion(indicator):
+        indicator.setGeometry(target)
+        return
+
+    exit_ms = 80
+    indicator._set_visual(0.0, 0.93)
+    indicator.setGeometry(target)
+    departure = None
+    if start_alpha > 0.0:
+        departure = NavIndicator(indicator.parentWidget(), indicator._color)
+        departure._set_visual(start_alpha, start_scale)
+        departure.setGeometry(start)
+        departure.lower()
+        departure.show()
+        indicator._set_departure(departure)
+
+    def tick(progress):
+        indicator._set_visual(progress, 0.93 + 0.07 * progress)
+        dep = indicator._departure
+        if dep is not None and _qt_valid(dep):
+            animation = indicator._alp_rect_anim
+            elapsed_fraction = min(1.0, animation.currentTime() / exit_ms)
+            fade = animation.easingCurve().valueForProgress(elapsed_fraction)
+            dep._set_visual(start_alpha * (1.0 - fade),
+                            start_scale + (0.94 - start_scale) * fade)
+            if elapsed_fraction == 1.0:
+                indicator._clear_departure()
+
+    def _cleanup_fade(active: bool) -> None:
+        if active:
+            return
+        if departure is not None and _qt_valid(departure):
+            if _qt_valid(indicator) and indicator._departure is departure:
+                indicator._clear_departure()
+            else:
+                departure.hide()
+                departure.deleteLater()
+        if _qt_valid(indicator) and indicator._alp_rect_anim is None:
+            indicator._set_visual(1.0, 1.0)
+
+    animation = _animate_progress(indicator, '_alp_rect_anim', d, tick,
+                                  start_value=start, end_value=target,
+                                  anchor_first_frame=True)
+    if animation.state() == FrameAnimation.State.Stopped:
+        _cleanup_fade(False)
+    else:
+        animation.activeChanged.connect(_cleanup_fade)
+
+
+def _interpolate_rect(start: QRectF, end: QRectF, progress: float) -> QRectF:
+    return QRectF(start.topLeft() + (end.topLeft() - start.topLeft()) * progress,
+                  start.bottomRight() + (end.bottomRight() - start.bottomRight()) * progress)
+
+
+def _theme_color(value: str) -> QColor:
+    if value.startswith('rgba('):
+        red, green, blue, alpha = (part.strip() for part in value[5:-1].split(','))
+        opacity = int(alpha) if alpha.isdecimal() else int(float(alpha) * 255)
+        return QColor(int(red), int(green), int(blue), opacity)
+    return QColor(value)
+
+
+class SelectionSlideOverlay(QWidget):
+    """Draw the group's selection across button geometries in container coordinates."""
+
+    slidingChanged = Signal(bool)
+
+    def __init__(self, container: QWidget, group: QButtonGroup, *, color_fn=None,
+                 radius: float = 12.0, paint_at_rest: bool = True,
+                 pill: bool = False, behind: bool = False, border_width: float = 1.6,
+                 fill_alpha: tuple[int, int] = (15, 24)):
+        super().__init__(container)
+        self._container = container
+        self._group = group
+        self._color_fn = color_fn
+        self._radius = radius
+        self._paint_at_rest = paint_at_rest
+        self._pill = pill
+        self._behind = behind
+        self._border_width = border_width
+        self._fill_alphas = fill_alpha
+        self._selected = None
+        self._outline = QRectF()
+        self._start = QRectF()
+        self._target = QRectF()
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setGeometry(container.rect())
+        self._animation = FrameAnimation(self, self._on_frame, anchor_first_frame=True)
+        self._animation.activeChanged.connect(self._on_sliding)
+        self.set_dark(False)
+
+        watched = {container}
+        for button in group.buttons():
+            if container.isAncestorOf(button):
+                node = button
+                while node not in watched:
+                    watched.add(node)
+                    node = node.parentWidget()
+        for widget in watched:
+            widget.installEventFilter(self)
+        group.buttonToggled.connect(self._on_selection)
+        group.destroyed.connect(self._on_group_destroyed)
+        self._refresh_selection()
+
+    def set_dark(self, dark: bool, accent: str | None = None):
+        self._colors = theme_colors(dark, accent or 'default')
+        self._fill_alpha = self._fill_alphas[1 if dark else 0]
+        self._update_color()
+        if self._behind:
+            self.lower()
+        self.update(self._outline.toAlignedRect())
+
+    def sync_motion(self):
+        if reduced_motion() or not visible_for_motion(self._container):
+            self._refresh_selection(snap=True)
+
+    def refresh_selection(self):
+        """Update once after a caller has applied a group of signal-blocked changes."""
+        self._refresh_selection(animate=True)
+
+    def _on_selection(self, _button, _checked):
+        if self._group.checkedButton() is not self._selected:
+            self.refresh_selection()
+
+    def _on_group_destroyed(self):
+        self._group = None
+        self._refresh_selection()
+
+    def _update_color(self):
+        if self._pill:
+            self._color = _theme_color(self._colors['chip_border'])
+            self._fill = _theme_color(self._colors['chip_bg'])
+        else:
+            color = (self._color_fn(self._selected) if self._color_fn and self._selected is not None
+                     else self._colors['primary'])
+            self._color = QColor(color)
+            self._fill = QColor(self._color)
+            self._fill.setAlpha(self._fill_alpha)
+
+    def _refresh_selection(self, *, animate=False, snap=False):
+        button = self._group.checkedButton() if self._group is not None else None
+        target = QRectF()
+        if button is not None and self._container.isAncestorOf(button):
+            target = QRectF(QRect(button.mapTo(self._container, QPoint()), button.size()))
+        visible = not target.isEmpty() and button.isVisible() and visible_for_motion(self._container)
+        if not visible:
+            self._selected = button
+            self._target = self._outline = target
+            self._animation.stop()
+            self.hide()
+            return
+
+        was_visible = self.isVisible()
+        same_button = button is self._selected
+        if was_visible and same_button and target == self._target and not snap:
+            return
+        self._selected = button
+        self._target = target
+        if same_button and not snap and self._animation.state() != QAbstractAnimation.Stopped:
+            # Resize the destination in place while layout settles after a tab switch.
+            return
+        ms = duration(MS_PAGE_IN) if animate else 0
+        if ms and was_visible and self._outline != target:
+            self._update_color()
+            self._start = self._outline
+            self._animation.start(0.0, 1.0, ms)
+        else:
+            self._animation.stop()
+            self._update_color()
+            self._set_outline(target)
+            if not was_visible:
+                self.show()
+
+    def _set_outline(self, rect):
+        if self._outline != rect:
+            dirty = self._outline.united(rect).adjusted(-1, -1, 1, 1).toAlignedRect()
+            self._outline = rect
+            self.update(dirty)
+
+    def _on_sliding(self, sliding):
+        self.slidingChanged.emit(sliding)
+        self.update(self._outline.toAlignedRect())
+
+    def _on_frame(self, progress):
+        rect = _interpolate_rect(self._start, self._target, progress)
+        if not self._pill:
+            # The framed cards settle with a small horizontal overshoot near arrival.
+            t = self._animation.currentTime() / self._animation.duration()
+            stretch = 12.0 * t * t * (1.0 - t)
+            rect.adjust(-stretch, 0, stretch, 0)
+        self._set_outline(rect)
+
+    def eventFilter(self, obj, ev):
+        kind = ev.type()
+        if kind == QEvent.Resize and obj is self._container:
+            self.setGeometry(obj.rect())
+            if self._behind:
+                self.lower()
+        if kind in (QEvent.Resize, QEvent.Move, QEvent.Show, QEvent.Hide):
+            button = self._group.checkedButton() if self._group is not None else None
+            if obj is self._container or (button is not None and (obj is button or obj.isAncestorOf(button))):
+                self._refresh_selection()
+        return False
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self._behind:
+            self.lower()
+        else:
+            self.raise_()
+
+    def hideEvent(self, ev):
+        self._animation.stop()
+        self._outline = self._target
+        super().hideEvent(ev)
+
+    def paintEvent(self, ev):
+        if not self._paint_at_rest and self._animation.state() == QAbstractAnimation.Stopped:
+            return
+        started = _time.perf_counter()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(self._fill)
+        p.setPen(QPen(self._color, self._border_width) if self._border_width else Qt.NoPen)
+        # Keep the 1.6 px stroke centered across the inner edge at fractional DPI.
+        inset = 1.4 if self._border_width else 0.0
+        radius = self._radius - inset
+        p.drawRoundedRect(self._outline.adjusted(inset, inset, -inset, -inset), radius, radius)
+        p.end()
+        self._animation._record_paint(_time.perf_counter() - started)
+
+
+def attach_selection_slide(container: QWidget, group: QButtonGroup, *,
+                           color_fn=None, radius: float = 12.0,
+                           paint_at_rest: bool = True, pill: bool = False,
+                           behind: bool = False, border_width: float = 1.6,
+                           fill_alpha: tuple[int, int] = (15, 24)) -> SelectionSlideOverlay:
+    return SelectionSlideOverlay(container, group, color_fn=color_fn, radius=radius,
+                                 paint_at_rest=paint_at_rest, pill=pill, behind=behind,
+                                 border_width=border_width, fill_alpha=fill_alpha)
 
 
 def animate_width(w: QWidget, target: int, ms: int = MS_DOCK, on_done=None) -> None:
-    """64↔192 side dock; follow every Qt tick, skip only identical pixels."""
+    """64↔192 side dock; apply each distinct width from the shared frame clock."""
     old = getattr(w, '_alp_width_anim', None)
     if old is not None:
         try:
@@ -1086,31 +2006,17 @@ def animate_width(w: QWidget, target: int, ms: int = MS_DOCK, on_done=None) -> N
             pass
         w._alp_width_anim = None
     d = duration(ms)
-    if d == 0 or w.width() == target:
+    if d == 0 or w.width() == target or not visible_for_motion(w):
         w.setFixedWidth(target)
         if on_done:
             on_done()
         return
-    anim = QVariantAnimation(w)
-    anim.setStartValue(float(w.width()))
-    anim.setEndValue(float(target))
-    anim.setDuration(d)
-    anim.setEasingCurve(ease(EASE_SIGNATURE))
-
     def _tick(v):
         width = int(round(v))
         if width != w.width():
             w.setFixedWidth(width)
 
-    def _fin():
-        w._alp_width_anim = None
-        if on_done:
-            on_done()
-
-    anim.valueChanged.connect(_tick)
-    anim.finished.connect(_fin)
-    anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
-    w._alp_width_anim = anim
+    _animate_values(w, '_alp_width_anim', float(w.width()), float(target), d, _tick, on_done=on_done)
 
 
 # ─────────────────────────── 主题扫描线 (手册 §12) ───────────────────────────

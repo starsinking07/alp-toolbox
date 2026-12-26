@@ -7,6 +7,7 @@ trimming. Never imports QtWidgets, QtWebEngine, brb02.gui, or .NET CLR.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import ctypes
 from dataclasses import asdict, fields
 import json
@@ -19,7 +20,9 @@ import time
 from unittest.mock import patch
 import uuid
 
-from PySide6.QtCore import QObject, QCoreApplication, QEventLoop, QLockFile, QProcess, QProcessEnvironment, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QObject, QCoreApplication, QEventLoop, QLockFile, QProcess, QProcessEnvironment, Qt, QTimer, Signal, Slot,
+)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 from brb02.config import Config, DEFAULT_PRESETS
@@ -36,6 +39,7 @@ from brb02.hotkeys import (
 from brb02.logbuf import LOGBUF
 from brb02.official_guard import OfficialStartupGuard
 from brb02.overlay_extension import overlay_extension_binary
+from brb02.temps import _PAWNIO_REPAIR_BUSY, _PAWNIO_REPAIR_LOCK, _pawnio_setup_path, _repair_pawnio_driver
 from . import CHILD_ROLE_EXES, ROLE_ENGINE, ROLE_PANEL, ROLE_SENSOR, main_executable, query_process_memory_mb, trim_process_working_set
 from .dgpu_guard import GPU_MODE_LABELS, next_gpu_read_mode, normalize_gpu_read_mode
 from .sensor_monitor import ACTIVE_INTERVAL_MS, IDLE_INTERVAL_MS, MAX_SENSOR_PACKET, RemoteTelemetry
@@ -112,12 +116,19 @@ def _reconcile_brb02_protection(worker, *, wall_enabled_before: bool, wall_temp_
     was_wall_active = bool(getattr(worker, '_temp_wall_active', False))
     resume_after_stop = start_stop_before and not cfg.start_stop_enabled and was_stopped and not was_wall_active
     if not cfg.start_stop_enabled and was_stopped:
-        worker._ss_stopped = False
+        if cfg.brb02_onboard_curve_enabled or cfg.button_follow_enabled:
+            worker._resume_from_stop()
+        else:
+            worker._ss_stopped = False
 
     threshold_changed = float(cfg.temp_wall_temp) != wall_temp_before
     reset_wall = not cfg.temp_wall_enabled or threshold_changed
     if reset_wall:
         worker._temp_wall_active = False
+    if (getattr(cfg, 'brb02_onboard_curve_enabled', False) or cfg.button_follow_enabled) and (
+        was_wall_active and reset_wall and not (was_stopped and not cfg.start_stop_enabled)
+    ):
+        worker._forget_onboard()
     if resume_after_stop or (reset_wall and (
         was_wall_active or threshold_changed or (wall_enabled_before and not cfg.temp_wall_enabled)
     )):
@@ -130,7 +141,7 @@ def _reconcile_brb02_protection(worker, *, wall_enabled_before: bool, wall_temp_
     if not (resume_after_stop or resume_after_wall):
         return
     if (
-        cfg.curve_enabled or cfg.button_follow_enabled
+        cfg.curve_enabled or cfg.button_follow_enabled or cfg.brb02_onboard_curve_enabled
         or (cfg.start_stop_enabled and was_stopped)
         or getattr(worker, '_uploading', False)
         or getattr(worker, '_paused', False)
@@ -203,7 +214,9 @@ def _build_elevated_argv(argv: list[str] | None = None, *, drop_tray_only: bool 
 class AlpEngine(QObject):
     """Sole owner of DeviceWorker, Alp Sensor Monitor, local IPC, and native tray."""
 
+    _onboardChanged = Signal()
     _asyncReplyReady = Signal(object, int, bool, str, object)
+    _pawnioActionFinished = Signal(object, str, bool, str)
 
     def __init__(
         self,
@@ -216,7 +229,10 @@ class AlpEngine(QObject):
         brb03_retest: bool = False,
     ):
         super().__init__(app)
+        self._onboardChanged.connect(self._publish_onboard)
         self._asyncReplyReady.connect(self._deliver_async_reply)
+        self._pawnioActionFinished.connect(self._on_pawnio_action_finished, Qt.ConnectionType.QueuedConnection)
+        self._pawnio_thread: threading.Thread | None = None
         self.app = app
         self.worker = worker
         self.state_dir = state_dir
@@ -237,17 +253,22 @@ class AlpEngine(QObject):
         self.overlay_installed = not self.simulated and overlay_extension_binary() is not None
         self._gear_index = -1
         self._panel_socket = None
+        self._screen_request_ids: set[int] = set()
         self._brb03_refreshed_clients: set[QLocalSocket] = set()
         self._panel_actions = {}
         self._exit_requested = False
         self._tray_close_hint_shown = False
         self._last_log_version = -1
         self._last_device_rgb_on: bool | None = None
+        self._lighting_ack_seqs: dict[str, int] = {}
+        self._rgb_switch_ack_seqs: dict[str, int] = {}
         self._last_brb03_rgb_effect: dict | None = None
         self._last_brb03_scene_ts = 0.0
         self._power_suspended = False
         self._power_restore_rgb = False
+        self._power_suspend_transport = None
         self._power_resume_attempts = 0
+        self._power_resume_wait_deadline = 0.0
         self._power_resume_timer = QTimer(app)
         self._power_resume_timer.setInterval(800)
         self._power_resume_timer.timeout.connect(self._try_restore_power_rgb)
@@ -377,6 +398,9 @@ class AlpEngine(QObject):
             'cpu_power': getattr(temps, 'cpu_power', None) if temps is not None else None,
             'gpu_power': getattr(temps, 'gpu_power', None) if temps is not None else None,
             'gpu_source': getattr(temps, 'gpu_temp_source', None) if temps is not None else None,
+            'brb02_smart_engine': cfg.brb02_smart_engine,
+            'brb02_onboard_curve_profiles': list(cfg.brb02_onboard_curve_profiles),
+            'brb02_onboard_curve_active': cfg.brb02_onboard_curve_active,
             'curve_profiles': list((getattr(cfg, 'curve_profiles', None) or {}).keys()),
             'curve_active': getattr(cfg, 'curve_active', '默认'),
             'brb03_curve_profiles': list((getattr(cfg, 'brb03_curve_profiles', None) or {}).keys()),
@@ -384,6 +408,7 @@ class AlpEngine(QObject):
             'brb03_level': cooling.get('level'),
             'brb03_mode': cooling.get('mode', ''),
             'brb03_fixed_presets': dict(getattr(cfg, 'brb03_fixed_presets', None) or {}),
+            'brb02_onboard_curve_enabled': bool(getattr(cfg, 'brb02_onboard_curve_enabled', False)),
             'curve_enabled': bool(getattr(cfg, 'curve_enabled', False)),
             'tec_auto_enabled': bool(getattr(cfg, 'tec_auto_enabled', False)),
             'button_follow_enabled': bool(getattr(cfg, 'button_follow_enabled', False)),
@@ -413,16 +438,11 @@ class AlpEngine(QObject):
             worker.uploadProgress.connect(
                 lambda cur, tot, msg='': self._broadcast(
                     {'type': 'upload_progress', 'cur': int(cur), 'tot': int(tot), 'msg': str(msg)}))
+        # 即使 worker 在受理时同步拒绝，也要等命令处理和 ACK 结束后再广播结果。
         if hasattr(worker, 'uploadFinished'):
-            worker.uploadFinished.connect(
-                lambda res: self._broadcast({
-                    'type': 'upload_finished',
-                    'result': res,
-                    'kind': str(getattr(worker, 'last_upload_kind', 'manual') or 'manual'),
-                }))
+            worker.uploadFinished.connect(self._on_upload_finished, Qt.ConnectionType.QueuedConnection)
         if hasattr(worker, 'screenReadFinished'):
-            worker.screenReadFinished.connect(
-                lambda res: self._broadcast({'type': 'screen_read_finished', 'result': res}))
+            worker.screenReadFinished.connect(self._on_screen_read_finished, Qt.ConnectionType.QueuedConnection)
         if hasattr(worker, 'protocolCaptureProgress'):
             worker.protocolCaptureProgress.connect(
                 lambda res: self._broadcast({'type': 'capture_progress', 'result': res}))
@@ -437,15 +457,32 @@ class AlpEngine(QObject):
         if hasattr(worker, 'infoChanged'):
             worker.infoChanged.connect(self._on_worker_info_changed)
 
+    def _on_upload_finished(self, result):
+        # 跨线程投递期间 last_upload_kind 可能已被下一项传输改写。
+        if 'is_restore_info_card' in result or 'screen_key' in result:
+            kind = 'screen'
+        elif 'request_id' in result:
+            kind = 'manual'
+        else:
+            kind = getattr(self.worker, 'last_upload_kind', 'manual')
+        self._broadcast({'type': 'upload_finished', 'kind': kind, 'result': result})
+        self._screen_request_ids.discard(result.get('request_id'))
+        self._screen_request_ids.difference_update(result.get('request_ids', ()))
+
+    def _on_screen_read_finished(self, result):
+        self._broadcast({'type': 'screen_read_finished', 'result': result})
+        self._screen_request_ids.discard(result.get('request_id'))
+
     def _on_worker_info_changed(self, info):
         if isinstance(info, dict) and info.get('rgb_on') is not None:
             self._last_device_rgb_on = bool(info['rgb_on'])
 
     def _on_device_gear_changed(self, gear: int, rpm: int):
         follow = bool(getattr(self.worker.config, 'button_follow_enabled', False))
+        speed = '智能变频' if rpm < 0 else f'{int(rpm)} RPM'
         self._tray_show_message(
             '挡位切换',
-            f'物理按键 LV{int(gear)} · {int(rpm)} RPM' + ('（工具箱跟随）' if follow else '（已接管）'),
+            f'物理按键 LV{int(gear)} · {speed}' + ('（工具箱跟随）' if follow else '（已接管）'),
         )
         self._broadcast({'type': 'device_gear', 'gear': int(gear), 'rpm': int(rpm)})
 
@@ -467,6 +504,7 @@ class AlpEngine(QObject):
             stream.set_capturing(False)
         self._broadcast({'type': 'capture_finished', 'result': result})
 
+    @Slot(bool, str)
     def _on_connection_changed(self, ok: bool, text: str):
         now = time.monotonic()
         msg = str(text or '')
@@ -483,8 +521,10 @@ class AlpEngine(QObject):
                 self.publish()
                 return
         self._brb03_refreshed_clients.clear()
-        if not ok and getattr(self, '_brb03_scene', None) is not None:
-            self._brb03_scene.reset()
+        if not ok:
+            self._last_brb03_rgb_effect = None
+            if getattr(self, '_brb03_scene', None) is not None:
+                self._brb03_scene.reset()
         self._last_conn_text = msg
         worker = getattr(self, 'worker', None)
         if worker is not None:
@@ -497,9 +537,9 @@ class AlpEngine(QObject):
             dev = getattr(self.worker, 'device', None)
             stream.update_connection(bool(ok), str(getattr(dev, 'model_id', '') or ''))
         self._broadcast({'type': 'connection_changed', 'connected': bool(ok), 'text': self._last_conn_text})
-        self.publish()
         if ok and self._power_restore_rgb and not self._power_suspended:
-            QTimer.singleShot(150, self._try_restore_power_rgb)
+            self._try_restore_power_rgb()
+        self.publish()
 
     def _detect_device_rgb_on(self, dev, cfg) -> bool:
         if self._last_device_rgb_on is not None:
@@ -540,12 +580,13 @@ class AlpEngine(QObject):
         self._power_resume_timer.stop()
         self._power_restore_rgb = False
         self._power_resume_attempts = 0
+        self._power_suspend_transport = getattr(dev, '_t', None) if connected else None
         if model_id == 'BRB02' and connected:
             if cfg is None or bool(getattr(cfg, 'sleep_rgb_off', True)):
                 if self._detect_device_rgb_on(dev, cfg):
                     try:
-                        worker.set_rgb(False)
-                        self._last_device_rgb_on = False
+                        if worker.set_rgb(False) is not False:
+                            self._last_device_rgb_on = False
                         self._power_restore_rgb = True
                     except Exception as exc:
                         LOGBUF.write(f'[电源] 睡眠前关闭灯效失败（已忽略）: {exc}')
@@ -561,7 +602,10 @@ class AlpEngine(QObject):
             return
         if not paused:
             self._power_restore_rgb = False
+            self._power_suspend_transport = None
             return
+        if not self._power_restore_rgb:
+            self._power_suspend_transport = None
         self._power_suspended = True
         stream = getattr(self, '_brb03_light_stream', None)
         if stream is not None:
@@ -579,7 +623,10 @@ class AlpEngine(QObject):
         worker = getattr(self, 'worker', None)
         if worker is None:
             self._power_restore_rgb = False
+            self._power_suspend_transport = None
             return
+        self._power_resume_attempts = 0
+        self._power_resume_wait_deadline = time.monotonic() + 60.0
         try:
             worker.resume_connection()
         except Exception as exc:
@@ -588,7 +635,6 @@ class AlpEngine(QObject):
         self._record_retest('power_resume', model=str(getattr(dev, 'model_id', '') or ''))
         LOGBUF.write('[电源] 检测到系统从睡眠/休眠恢复，已请求重新连接散热器')
         if self._power_restore_rgb:
-            self._power_resume_attempts = 0
             self._try_restore_power_rgb()
             if self._power_restore_rgb and not self._stopping:
                 self._power_resume_timer.start()
@@ -599,24 +645,30 @@ class AlpEngine(QObject):
             return
         worker = getattr(self, 'worker', None)
         dev = getattr(worker, 'device', None) if worker is not None else None
-        if dev is None or str(getattr(dev, 'model_id', '') or '') != 'BRB02':
-            self._power_restore_rgb = False
-            self._power_resume_timer.stop()
-            return
-        if bool(getattr(dev, 'connected', False)) and not bool(getattr(worker, '_uploading', False)):
+        model = getattr(dev, 'model_id', '')
+        old_transport = getattr(self, '_power_suspend_transport', None)
+        if (model == 'BRB02' and not getattr(worker, '_uploading', False) and not getattr(worker, '_paused', False)
+                and not getattr(worker, '_disconnect_requested', False)
+                and getattr(dev, 'connected', False)
+                and (old_transport is None or getattr(dev, '_t', None) is not old_transport)):
             try:
-                worker.set_rgb(True)
+                restored = worker.set_rgb(True) is not False
+            except Exception as exc:
+                restored = False
+                LOGBUF.write(f'[电源] 唤醒恢复灯效失败: {exc}')
+            if restored:
                 self._last_device_rgb_on = True
                 LOGBUF.write('[电源] 唤醒重连完成，已恢复散热器灯效')
-            except Exception as exc:
-                LOGBUF.write(f'[电源] 唤醒恢复灯效失败（已忽略）: {exc}')
-            self._power_restore_rgb = False
-            self._power_resume_timer.stop()
-            return
-        self._power_resume_attempts += 1
-        if self._power_resume_attempts >= 15:
-            self._power_restore_rgb = False
-            self._power_resume_timer.stop()
+            else:
+                self._power_resume_attempts += 1
+                if self._power_resume_attempts < 15:
+                    return
+        elif not (model and model != 'BRB02' and getattr(dev, 'connected', False)):
+            if time.monotonic() < self._power_resume_wait_deadline:
+                return
+        self._power_restore_rgb = False
+        self._power_suspend_transport = None
+        self._power_resume_timer.stop()
 
     def _on_brb03_result(self, result):
         scene = getattr(self, '_brb03_scene', None)
@@ -625,8 +677,12 @@ class AlpEngine(QObject):
         if result.get('action') == 'refresh':
             self._brb03_refreshed_clients.update(self.clients)
         snap = result.get('snapshot') if isinstance(result, dict) else None
-        if isinstance(snap, dict) and 'rgb_effect' in snap:
-            self._last_brb03_rgb_effect = dict(snap['rgb_effect'])
+        # A queued result may predate a physical push or a device reset.
+        current_rgb = getattr(self.worker.device, 'last_rgb_effect', None)
+        if current_rgb is None or (result.get('action') == 'rgb_effect' and result.get('uncertain_write')):
+            self._last_brb03_rgb_effect = None
+        elif isinstance(snap, dict) and 'rgb_effect' in snap:
+            self._last_brb03_rgb_effect = dict(current_rgb)
         if isinstance(result, dict) and result.get('ok') and isinstance(snap, dict):
             cfg = self.worker.config
             cooling = snap.get('fixed_preset') or snap.get('cooling')
@@ -675,13 +731,18 @@ class AlpEngine(QObject):
         dev = getattr(worker, 'device', None)
         model_id = str(getattr(dev, 'model_id', '') or '') if dev is not None else ''
         connected = bool(getattr(dev, 'connected', False)) if dev is not None else False
-        busy = bool(getattr(worker, '_brb03_queue', None) is not None and worker._brb03_queue.qsize() > 0)
-        capturing = getattr(worker, '_protocol_capture', None) is not None
-        paused = bool(getattr(worker, '_paused', False))
-        scene.tick(
-            connected, model_id,
-            busy=busy, paused=paused, capturing=capturing, simulated=self.simulated,
-        )
+        active = connected and model_id == 'BRB03'
+        with worker.brb03_scene_guard() if active else nullcontext():
+            busy = active and worker.is_brb03_busy()
+            if active and not busy:
+                # The worker may have committed before Qt delivered its result.
+                current_rgb = getattr(dev, 'last_rgb_effect', None)
+                self._last_brb03_rgb_effect = dict(current_rgb) if current_rgb else None
+            scene.tick(
+                connected, model_id, busy=busy, simulated=self.simulated,
+                paused=bool(getattr(worker, '_paused', False)),
+                capturing=getattr(worker, '_protocol_capture', None) is not None,
+            )
 
     def _prime_brb03_panel(self):
         # The worker may have delivered the first readback before the panel existed.
@@ -707,6 +768,53 @@ class AlpEngine(QObject):
             self._send_panel_action('panel_exit')
             fallback_ms = 25000 if self._panel_socket is not None else 4000
             QTimer.singleShot(fallback_ms, self.app.quit)
+
+    @property
+    def pawnio_busy(self) -> bool:
+        return self._pawnio_thread is not None
+
+    def _request_pawnio_action(self, action: str, *, requester_sock=None) -> tuple[bool, str]:
+        if self.simulated:
+            return False, '模拟模式下不执行系统驱动安装或重装。'
+        if requester_sock is None or requester_sock is not self._panel_socket:
+            return False, '仅允许已连接的主控制面板发起 PawnIO 操作。'
+        if action not in ('install', 'repair'):
+            return False, '未知的 PawnIO 操作。'
+        if self.pawnio_busy or _PAWNIO_REPAIR_LOCK.locked():
+            return False, _PAWNIO_REPAIR_BUSY
+        if self._exit_requested or self._stopping:
+            return False, '工具箱正在退出，请重开后再操作 PawnIO。'
+        exe = _pawnio_setup_path()
+        if not exe:
+            return False, '工具箱未找到随包 PawnIO 安装器，请到 https://pawnio.eu 查看手动安装方式。'
+
+        def run():
+            try:
+                ok, message = _repair_pawnio_driver(exe, action=action)
+            except Exception as error:
+                ok, message = False, f'PawnIO 操作失败（{error}）。'
+            LOGBUF.write(f'[PawnIO] {message}')
+            self._pawnioActionFinished.emit(requester_sock, action, ok, message)
+
+        thread = threading.Thread(target=run, name='AlpEngine-PawnIO', daemon=False)
+        self._pawnio_thread = thread
+        try:
+            thread.start()
+        except RuntimeError:
+            self._pawnio_thread = None
+            raise
+        return True, ''
+
+    @Slot(object, str, bool, str)
+    def _on_pawnio_action_finished(self, requester_sock, action: str, ok: bool, message: str):
+        self._pawnio_thread = None
+        if (not self._exit_requested and not self._stopping
+                and requester_sock is not None
+                and requester_sock is self._panel_socket
+                and requester_sock in self.clients):
+            self._write_packet(requester_sock, {
+                'type': 'pawnio_result', 'action': action, 'ok': ok, 'message': message,
+            })
 
     def request_admin_restart(self):
         self.restart_admin_requested = True
@@ -866,30 +974,25 @@ class AlpEngine(QObject):
         return self.select_brb03_gear(target_gear)
 
     def set_exclusive_mode(self, mode: str):
-        """Three mutually exclusive control modes (matches v6 MainWindow.set_exclusive_mode)."""
+        """Switch control modes. The worker reconciles the device on its next tick."""
         if getattr(self.worker.device, 'model_id', '') == 'BRB03':
             if mode in ('curve', 'manual'):
                 self.toggle_brb03_smart(mode == 'curve')
             return
         cfg = self.worker.config
-        if mode == 'follow':
-            cfg.button_follow_enabled = True
-            cfg.curve_enabled = False
-            cfg.tec_auto_enabled = False
-        elif mode == 'curve':
-            cfg.curve_enabled = True
-            cfg.button_follow_enabled = False
-            cfg.tec_auto_enabled = False
-        elif mode == 'tec':
-            cfg.tec_auto_enabled = True
-            cfg.button_follow_enabled = False
-            cfg.curve_enabled = False
-        elif mode == 'manual':
-            cfg.curve_enabled = False
-            cfg.button_follow_enabled = False
-            cfg.tec_auto_enabled = False
-        else:
+        if mode not in ('manual', 'curve', 'follow', 'tec', 'onboard'):
             return
+        if mode == 'onboard':
+            self._apply_onboard_profile()
+            return
+        if mode == 'curve':
+            cfg.brb02_smart_engine = 'host'
+        cfg.curve_enabled = mode == 'curve'
+        cfg.button_follow_enabled = mode == 'follow'
+        cfg.tec_auto_enabled = mode == 'tec'
+        cfg.brb02_onboard_curve_enabled = mode == 'onboard'
+        if mode != 'onboard' and hasattr(self.worker, '_forget_onboard'):
+            self.worker._forget_onboard()
         cfg.save()
         self.config_revision += 1
         self._send_config()
@@ -904,11 +1007,28 @@ class AlpEngine(QObject):
             return
         cfg = self.worker.config
         current = (
+            'onboard' if cfg.brb02_onboard_curve_enabled else
             'curve' if cfg.curve_enabled else
             'tec' if cfg.tec_auto_enabled else
             'follow' if cfg.button_follow_enabled else None
         )
+        if current is None and mode == 'curve' and cfg.brb02_smart_engine == 'onboard':
+            mode = 'onboard'
         self.set_exclusive_mode('manual' if current == mode else mode)
+
+    def _apply_onboard_profile(self, name=None):
+        cfg = self.worker.config
+        profile = cfg.onboard_profile(name)
+        if not profile:
+            return
+        result = self.worker.apply_brb02_onboard_curve(**profile, enable=True)
+        if result.get('ok'):
+            if name is not None:
+                cfg.brb02_onboard_curve_active = name
+                cfg.save()
+        else:
+            self._tray_show_message('板载曲线未应用', result['message'], warning=True)
+        self._publish_onboard()
 
     def select_curve_profile(self, name: str):
         name = str(name or '')
@@ -926,6 +1046,9 @@ class AlpEngine(QObject):
                 self.select_brb03_gear(4)
             else:
                 self.publish()
+            return
+        if cfg.use_onboard_profiles():
+            self._apply_onboard_profile(name)
             return
         if name != '默认' and name not in (cfg.curve_profiles or {}):
             return
@@ -1027,6 +1150,7 @@ class AlpEngine(QObject):
         dev = self.worker.device
         needs_fast = (
             bool(cfg.curve_enabled)
+            or (getattr(dev, "model_id", "") != "BRB03" and cfg.brb02_onboard_curve_enabled)
             or bool(cfg.temp_wall_enabled)
             or (getattr(dev, 'model_id', '') == 'BRB03' and bool(cfg.brb03_curve_temperature))
         )
@@ -1108,6 +1232,7 @@ class AlpEngine(QObject):
             mode = mode_text(getattr(dev, 'last_cooling', None))
         else:
             mode = (
+                '板载四点曲线' if self.worker.config.brb02_onboard_curve_enabled else
                 '物理按键跟随' if follow else
                 '智能变频' if self.worker.config.curve_enabled else
                 '档位自动切换' if self.worker.config.tec_auto_enabled else
@@ -1156,6 +1281,9 @@ class AlpEngine(QObject):
         return {k: full[k] for k in SYNCABLE_CONFIG_KEYS if k in full}
 
     def _send_config(self, sock=None):
+        sync_target_mode = getattr(self.worker, '_sync_follow_target_mode', None)
+        if callable(sync_target_mode):
+            sync_target_mode()
         msg = {'type': 'config', 'revision': self.config_revision, 'config': self._export_config()}
         if sock is not None:
             self._write_packet(sock, msg)
@@ -1306,9 +1434,20 @@ class AlpEngine(QObject):
             req_id = msg.get('id')
             if self._maybe_handle_async_command(sock, req_id, msg):
                 continue
-            ok, err = self._handle_command(msg)
+            ok, err = self._handle_command(msg, sock=sock)
             if req_id is not None and sock in self.clients:
-                self._write_packet(sock, {'type': 'ack', 'id': req_id, 'ok': ok, 'error': err})
+                ack = {'type': 'ack', 'id': req_id, 'ok': ok, 'error': err}
+                if ok and msg['cmd'] == 'restore_info_card':
+                    # 完成信号排队投递，ACK 时登记的 ID 精确对应已受理的上屏任务。
+                    ack['data'] = {'uploaded': req_id in self._screen_request_ids}
+                self._write_packet(sock, ack)
+
+    def _publish_onboard(self):
+        self.config_revision += 1
+        self._send_config()
+        self._sync_sensor_mode(trim=False)
+        self.publish()
+        self._update_tooltip()
 
     def _maybe_handle_async_command(self, sock, req_id, msg: dict) -> bool:
         cmd = msg['cmd']
@@ -1319,6 +1458,23 @@ class AlpEngine(QObject):
             result = self.reload_extensions()
             if sock in self.clients:
                 self._write_packet(sock, {'type': 'ack', 'id': int(req_id), 'ok': True, 'data': result, 'error': ''})
+            return True
+        if cmd in ('apply_brb02_onboard_curve', 'read_brb02_onboard_curve'):
+            def _run():
+                if cmd == 'read_brb02_onboard_curve':
+                    return worker.read_brb02_onboard_curve(msg.get('level'))
+                result = worker.apply_brb02_onboard_curve(
+                    msg.get('points'), msg.get('source'), msg.get('level'), msg.get('enable', True))
+                self._onboardChanged.emit()
+                return result
+            self._run_async_reply(sock, int(req_id), _run)
+            return True
+        if cmd == 'apply_button_profiles':
+            def _run():
+                result = worker.apply_button_profiles(msg.get('profiles'), msg.get('only', 0))
+                self._onboardChanged.emit()
+                return result
+            self._run_async_reply(sock, int(req_id), _run)
             return True
         if cmd == 'read_device_button_profiles':
             def _run():
@@ -1383,11 +1539,25 @@ class AlpEngine(QObject):
             return True
         return False
 
-    def _handle_command(self, msg: dict) -> tuple[bool, str]:
+    @staticmethod
+    def _record_light_write_ack(acks: dict[str, int], msg: dict):
+        client_id = msg.get('client_id')
+        seq = msg.get('write_seq')
+        if isinstance(client_id, str) and 0 < len(client_id) <= 64 and type(seq) is int and seq > 0:
+            acks[client_id] = max(acks.pop(client_id, 0), seq)
+            # Bound the snapshot across repeated panel restarts.
+            if len(acks) > 64:
+                del acks[next(iter(acks))]
+
+    def _handle_command(self, msg: dict, sock=None) -> tuple[bool, str]:
         cmd = msg['cmd']
         worker = self.worker
         cfg = worker.config
         try:
+            if cmd == 'pawnio_action':
+                if msg.keys() - {'cmd', 'id', 'action'}:
+                    return False, 'PawnIO 请求只接受操作类型。'
+                return self._request_pawnio_action(msg.get('action'), requester_sock=sock)
             if cmd == 'open_panel':
                 self.open_panel()
                 return True, ''
@@ -1418,14 +1588,30 @@ class AlpEngine(QObject):
                 if not isinstance(patch_data, dict):
                     return False, 'invalid patch'
                 changed = False
+                push_blocked = False
                 hotkeys_before = cfg.hotkeys_enabled
                 start_stop_before = bool(cfg.start_stop_enabled)
                 wall_enabled_before = bool(cfg.temp_wall_enabled)
                 wall_temp_before = float(cfg.temp_wall_temp)
                 for key, value in patch_data.items():
-                    if key in SYNCABLE_CONFIG_KEYS and hasattr(cfg, key) and getattr(cfg, key) != value:
-                        setattr(cfg, key, value)
-                        changed = True
+                    if key not in SYNCABLE_CONFIG_KEYS or not hasattr(cfg, key):
+                        continue
+                    # 与自动卡入队互斥，只锁检查和赋值，绝不持队列锁保存配置。
+                    guard = nullcontext()
+                    if key == 'screen_param_push':
+                        guard = getattr(worker, '_screen_qlock', guard)
+                    with guard:
+                        if key == 'screen_param_push' and getattr(worker, 'screen_active', False):
+                            push_blocked = True
+                            continue
+                        if getattr(cfg, key) != value:
+                            setattr(cfg, key, value)
+                            changed = True
+                if push_blocked and not changed:
+                    # 只有被拦截的字段时，无需等待磁盘写入或递增配置版本。
+                    self._send_config()
+                    self.publish()
+                    return True, ''
                 cfg._normalize()
                 cfg.save()
                 if changed:
@@ -1459,8 +1645,15 @@ class AlpEngine(QObject):
                 return accepted, '' if accepted else 'busy or rejected'
             if cmd == 'set_rgb':
                 rgb_state = bool(msg.get('on', False))
-                worker.set_rgb(rgb_state)
-                self._last_device_rgb_on = rgb_state
+                if worker.set_rgb(rgb_state) is not False:
+                    self._last_device_rgb_on = rgb_state
+                    if getattr(self, '_power_restore_rgb', False):
+                        self._power_restore_rgb = False
+                        self._power_suspend_transport = None
+                        timer = getattr(self, '_power_resume_timer', None)
+                        if timer is not None:
+                            timer.stop()
+                self._record_light_write_ack(self._rgb_switch_ack_seqs, msg)
                 self.publish()
                 return True, ''
             if cmd == 'set_lighting':
@@ -1471,6 +1664,7 @@ class AlpEngine(QObject):
                     tuple(int(c) for c in rgb[:3]),
                     color_option=msg.get('color_option'),
                 )
+                self._record_light_write_ack(self._lighting_ack_seqs, msg)
                 self.publish()
                 return True, ''
             if cmd == 'apply_light_mode_effects':
@@ -1498,30 +1692,42 @@ class AlpEngine(QObject):
                     worker.set_lcd_switch(bool(msg.get('on', True)))
                 self.publish()
                 return True, ''
-            if cmd == 'start_image_upload':
-                path = str(msg.get('path', ''))
-                if not path or not Path(path).is_file():
-                    return False, 'image file not found'
-                worker.start_image_upload(
-                    path,
-                    flip_h=bool(msg.get('flip_h', False)),
-                    flip_v=bool(msg.get('flip_v', False)),
-                    fit=str(msg.get('fit', 'stretch')),
-                    zoom=int(msg.get('zoom', 100)),
-                    pan_x=int(msg.get('pan_x', 0)),
-                    pan_y=int(msg.get('pan_y', 0)),
-                )
-                return True, ''
             if cmd == 'cancel_image_upload':
                 if hasattr(worker, 'cancel_image_upload'):
                     worker.cancel_image_upload()
                 return True, ''
-            if cmd == 'start_screen_read':
-                ok = bool(worker.start_screen_read()) if hasattr(worker, 'start_screen_read') else False
-                return ok, '' if ok else 'screen read unavailable'
-            if cmd == 'restore_info_card':
-                if hasattr(worker, 'restore_info_card'):
-                    worker.restore_info_card()
+            if cmd in ('start_image_upload', 'start_screen_read', 'restore_info_card'):
+                request_id = msg.get('id')
+                pending = vars(self).setdefault('_screen_request_ids', set())
+                if request_id is not None and request_id in pending:
+                    return False, 'duplicate screen request'
+                if cmd == 'start_image_upload':
+                    path = str(msg.get('path', ''))
+                    if not path or not Path(path).is_file():
+                        return False, 'image file not found'
+                    worker.start_image_upload(
+                        path,
+                        flip_h=bool(msg.get('flip_h', False)),
+                        flip_v=bool(msg.get('flip_v', False)),
+                        fit=str(msg.get('fit', 'stretch')),
+                        zoom=int(msg.get('zoom', 100)),
+                        pan_x=int(msg.get('pan_x', 0)),
+                        pan_y=int(msg.get('pan_y', 0)),
+                        request_id=request_id,
+                    )
+                elif cmd == 'start_screen_read':
+                    if not hasattr(worker, 'start_screen_read') or not worker.start_screen_read(request_id=request_id):
+                        return False, 'screen read unavailable'
+                else:
+                    upload = msg.get('upload')
+                    if not isinstance(upload, bool):
+                        upload = None
+                    uploaded = bool(worker.restore_info_card(request_id=request_id, upload=upload))
+                    if not uploaded:
+                        return True, ''  # 仅保存偏好时不等待上屏事件。
+                # 异常统一走外层错误 ACK，只有实际受理的任务才登记。
+                if request_id is not None:
+                    pending.add(request_id)
                 return True, ''
             if cmd == 'send_param_page_config':
                 if hasattr(worker, 'send_param_page_config'):
@@ -1675,6 +1881,8 @@ class AlpEngine(QObject):
 
     def build_snapshot(self) -> dict:
         dev = self.worker.device
+        # worker 已释放设备时，Qt 队列中仍可能有尚未广播的完成事件。
+        screen_ids = sorted(vars(self).get('_screen_request_ids', ()))
         status = self.worker._last_status or {}
         temps = self.worker.temps
         load = temps.load_snapshot() if hasattr(temps, 'load_snapshot') else {}
@@ -1683,6 +1891,19 @@ class AlpEngine(QObject):
         if self.simulated and hasattr(dev, 'get_cur_cooling'):
             cooling = dev.get_cur_cooling()
         sensor_pid = int(self.sensor_proc.processId() or getattr(temps, 'sensor_pid', 0))
+        with getattr(self.worker, '_light_lock', nullcontext)():
+            rgb_on = getattr(dev, 'rgb_on', None)
+            rgb_switch_gen = getattr(self.worker, '_rgb_switch_gen', 0)
+            lighting = getattr(dev, 'lighting', None)
+            lighting_gen = getattr(self.worker, '_lighting_gen', 0)
+        with getattr(self.worker, '_target_lock', nullcontext)():
+            target_state = {
+                'last_dev_level': getattr(self.worker, '_last_dev_level', None),
+                'last_tec_sent': getattr(self.worker, '_last_tec_sent', None),
+                'last_send_ts': float(getattr(self.worker, '_last_send_ts', 0.0) or 0.0),
+                'target_rpm': self.worker._last_sent_rpm,
+                'target_source': str(getattr(self.worker, '_last_send_source', '') or ''),
+            }
         return {
             'type': 'snapshot',
             'process_group': 'Alp Toolbox',
@@ -1709,13 +1930,12 @@ class AlpEngine(QObject):
             'actual_rpm': status.get('rpm'),
             'power_good': status.get('power_good') if 'power_good' in status else getattr(dev, 'last_power_good', None),
             'last_status_ts': float(getattr(self.worker, '_last_status_ts', 0.0) or 0.0),
-            'last_dev_level': getattr(self.worker, '_last_dev_level', None),
-            'last_tec_sent': getattr(self.worker, '_last_tec_sent', None),
-            'last_send_ts': float(getattr(self.worker, '_last_send_ts', 0.0) or 0.0),
-            'screen_active': bool(getattr(self.worker, 'screen_active', False)),
+            **target_state,
+            'screen_active': bool(screen_ids or getattr(self.worker, 'screen_active', False)),
+            'screen_request_ids': screen_ids,
+            'screen_param_push': bool(getattr(self.worker.config, 'screen_param_push', False)),
             'uploading': bool(getattr(self.worker, 'uploading', False)),
             'last_upload_kind': str(getattr(self.worker, 'last_upload_kind', 'manual') or 'manual'),
-            'target_rpm': self.worker._last_sent_rpm,
             'fixed_rpm': self.worker.config.fixed_rpm,
             'board_cpu_c': temps.cpu,
             'board_gpu_c': temps.gpu,
@@ -1734,17 +1954,27 @@ class AlpEngine(QObject):
             'gpu_name': temps.gpu_name,
             'cpu_valid': temps.cpu_ok,
             'cpu_reason': getattr(temps, 'cpu_reason', None),
+            'sensor_is_admin': getattr(temps, 'is_admin', self.is_admin),
             'pawnio_version': getattr(temps, 'pawnio_version', None),
+            'pawnio_service': getattr(temps, 'pawnio_service', None),
+            'pawnio_busy': getattr(self, 'pawnio_busy', False),
+            'lhm_version': getattr(temps, 'lhm_version', ''),
+            'lhm_error': getattr(temps, 'lhm_error', ''),
             'gpu_source': getattr(temps, 'gpu_temp_source', 'simulated' if self.simulated else 'init'),
+            'gpu_temp_reason': getattr(temps, 'gpu_temp_reason', None),
             'cooling': cooling,
             'firmware': getattr(dev, 'firmware', ''),
             'firmware_version': getattr(self.worker, 'firmware_version', '') or getattr(dev, 'firmware', ''),
             'allow_controls': bool(getattr(dev, 'allow_controls', False)),
             'allow_fixed_experiment': bool(getattr(dev, 'allow_fixed_experiment', False)),
-            'rgb_on': getattr(dev, 'rgb_on', None),
+            'rgb_on': rgb_on,
+            'rgb_switch_gen': rgb_switch_gen,
+            'rgb_switch_ack_seqs': self._rgb_switch_ack_seqs.copy(),
             'lcd_on': getattr(dev, 'screen_on', None),
             'switches': getattr(dev, 'last_switches', None),
-            'lighting': getattr(dev, 'lighting', None),
+            'lighting': lighting,
+            'lighting_gen': lighting_gen,
+            'lighting_ack_seqs': self._lighting_ack_seqs.copy(),
             'curve_enabled': self.worker.config.curve_enabled,
             'config_revision': self.config_revision,
             'idle_trims': self.idle_trims,
@@ -1761,9 +1991,12 @@ class AlpEngine(QObject):
         pop_fn = getattr(dev, 'pop_brb03_pushed_snapshot', None)
         if callable(pop_fn):
             pushed = pop_fn()
+            if getattr(dev, 'last_rgb_effect', None) is None:
+                self._last_brb03_rgb_effect = None
             if pushed:
                 if 'rgb_effect' in pushed:
-                    self._last_brb03_rgb_effect = dict(pushed['rgb_effect'])
+                    current_rgb = getattr(dev, 'last_rgb_effect', None)
+                    self._last_brb03_rgb_effect = dict(current_rgb) if current_rgb else None
                 stream = getattr(self, '_brb03_light_stream', None)
                 if stream is not None:
                     stream.update_from_snapshot(pushed)
@@ -1784,6 +2017,13 @@ class AlpEngine(QObject):
 
     def stop(self) -> bool:
         self._stopping = True
+        pawnio_thread = self._pawnio_thread
+        if pawnio_thread is not None and pawnio_thread.is_alive():
+            pawnio_thread.join(timeout=65.0)
+            if pawnio_thread.is_alive():
+                LOGBUF.write('[PawnIO] 操作仍在运行，完成后再退出工具箱。')
+                pawnio_thread.join()
+        self._pawnio_thread = None
         self._stop_hotkeys()
         self._power_resume_timer.stop()
         self.timer.stop()
@@ -1871,10 +2111,22 @@ def _make_simulated_worker(model: str, channel: str, temps: RemoteTelemetry, cfg
         def get_cur_cooling(self):
             if self.model_id == 'BRB03':
                 return dict(self.last_cooling)
-            return {'level': self.level, 'on': self.level, 'rpm': self.rpm, 'mode': 1}
+            src = getattr(self, '_curve_src', None)
+            if src is not None:
+                return dict(src=src, mode=src, level=self.level, on=self.level, form=1, rpm=None)
+            return dict(src=1, mode=1, level=self.level, on=self.level, form=0, rpm=self.rpm)
 
-        def get_curve(self, _level):
-            return None
+        def get_curve(self, level):
+            if self.model_id == 'BRB03':
+                return None
+            from brb02.config import ONBOARD_DEFAULT
+            return list(getattr(self, '_curves', {}).get(level, ONBOARD_DEFAULT))
+
+        def set_curve(self, pts, *, level, src):
+            self._writes += 1
+            self.level, self._curve_src = level, src
+            self.__dict__.setdefault('_curve_sources', {})[level] = src
+            self.__dict__.setdefault('_curves', {})[level] = list(map(tuple, pts))
 
         def get_rgb_switch(self):
             return self.rgb_on
@@ -1889,6 +2141,14 @@ def _make_simulated_worker(model: str, channel: str, temps: RemoteTelemetry, cfg
             pass
 
         def _send(self, frame, **_kwargs):
+            if self.model_id == 'BRB02' and frame[2] == 0x26:
+                from brb02 import protocol
+                level = frame[4]
+                pts = self.get_curve(level)
+                if pts is None:
+                    return []
+                src = getattr(self, '_curve_sources', {}).get(level, 0)
+                return [(0x26, protocol.set_cooling_curve(pts, level, src)[3:-1])]
             self._writes += 1
             return [(frame[2], b'\0')]
 
@@ -1896,6 +2156,7 @@ def _make_simulated_worker(model: str, channel: str, temps: RemoteTelemetry, cfg
             return {'items': [(0, 0, 0), (1, 0, 0), (7, 0, 0)]}
 
         def set_fixed_rpm(self, rpm, *, level, **_kwargs):
+            self._curve_src = None
             self._writes += 1
             self.rpm, self.level = rpm, level
 

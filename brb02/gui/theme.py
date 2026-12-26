@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import math
+import re
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QPainter, QPalette, QPen, QPixmap
+
+if TYPE_CHECKING:
+    from .theme_store import ThemePack
 
 
 def _pen(color: str, width: float) -> QPen:
@@ -16,39 +21,37 @@ def _pen(color: str, width: float) -> QPen:
 
 
 LIGHT = {
-    # 《UI复刻细节手册》§3.1 精确对表 (FanControl 亮色令牌原值)
-    'bg': '#f6f8fc',
+    'bg': '#f2f5fa',
     'fg': '#111827',
     'card': '#ffffff',
-    'muted': '#edf2f9', 'muted_fg': '#66758a',
-    'border': '#e1e7f0',
+    'muted': '#edf2f8', 'muted_fg': '#66758a',
+    'border': '#dfe7f2',
     'input': '#d3ddea',
     'primary': '#2f6df6', 'primary_fg': '#ffffff',
     'danger': '#dc2626',
-    'sidebar': '#ffffff', 'sidebar_border': '#e5ebf4', 'sidebar_accent': '#eef4ff',
+    'sidebar': '#ffffff', 'sidebar_border': '#e2e9f3', 'sidebar_accent': '#eef4ff',
     'hot': '#ef4444', 'warm': '#f97316', 'ok': '#10b981',
     'chip_bg': '#e8eefc', 'chip_border': '#d5e0fa',
     'shadow': '0 10px 30px -12px rgba(23,31,54,0.10), 0 2px 6px -2px rgba(23,31,54,0.05)',
     'shadow_soft': '0 4px 14px -6px rgba(23,31,54,0.08)',
-    'tile': '#f5f7fb',
-    'hover_line': '#c9d8fb',
+    'tile': '#f5f8fc',
+    'hover_line': '#bfd3fb',
     'nav_indicator': '#cddcfd',   # primary@24% 混 sidebar (§2 滑块)
 }
 
 DARK = {
-    # §3.1 暗色令牌原值 (此前已基本一致, 补齐 input/sidebar 族)
-    'bg': '#07090d', 'fg': '#eef2f7',
-    'card': '#11161d', 'muted': '#1a2029', 'muted_fg': '#98a2b3',
-    'border': '#232a35',
+    'bg': '#080b11', 'fg': '#eef2f7',
+    'card': '#111622', 'muted': '#1c2434', 'muted_fg': '#98a2b3',
+    'border': '#232c3d',
     'input': '#2b3442',
     'primary': '#ff4b26', 'primary_fg': '#fff7f3',
     'danger': '#ef4444',
-    'sidebar': '#0a0d12', 'sidebar_border': '#202631', 'sidebar_accent': '#171c24',
+    'sidebar': '#0b0f17', 'sidebar_border': '#1f2838', 'sidebar_accent': '#171c24',
     'hot': '#ef4444', 'warm': '#fb923c', 'ok': '#34d399',
     'chip_bg': 'rgba(255,75,38,0.12)', 'chip_border': 'rgba(255,75,38,0.30)',
     'shadow': '0 12px 34px -14px rgba(0,0,0,0.65)',
     'shadow_soft': '0 4px 14px -6px rgba(0,0,0,0.5)',
-    'tile': '#161c24',
+    'tile': '#171e2c',
     'hover_line': 'rgba(255,75,38,0.4)',
     'nav_indicator': '#451c17',   # primary@24% 混 sidebar (§2 滑块)
 }
@@ -61,12 +64,96 @@ CHART = {
     'tick': ('#6b7280', '#98a2b3'),
 }
 
+_active_pack: ThemePack | None = None
+_active_colors = {}
+_font_id = -1
+_font_family = ''
+
+
+def active_theme() -> ThemePack | None:
+    return _active_pack
+
+
+def set_active_theme(pack: ThemePack | None) -> bool:
+    """Activate a validated theme and own its Qt font until the next switch."""
+    global _active_pack, _active_colors, _font_id, _font_family
+    if pack is _active_pack:
+        return True
+    if _font_id >= 0:
+        QFontDatabase.removeApplicationFont(_font_id)
+    _active_pack, _active_colors, _font_id, _font_family = None, {}, -1, ''
+    if pack is None:
+        return True
+    if pack.font is not None:
+        from .theme_store import MAX_ZIP_BYTES
+
+        if not isinstance(QGuiApplication.instance(), QGuiApplication) or not pack.font_path:
+            return False
+        try:
+            with open(pack.font_path, 'rb') as handle:
+                data = handle.read(MAX_ZIP_BYTES + 1)
+        except OSError:
+            return False
+        if not 0 < len(data) <= MAX_ZIP_BYTES:
+            return False
+        # A file-backed Qt font can stay open in Windows widget font caches.
+        font_id = QFontDatabase.addApplicationFontFromData(data)
+        if font_id < 0:
+            return False
+        families = QFontDatabase.applicationFontFamilies(font_id)
+        if not families:
+            QFontDatabase.removeApplicationFont(font_id)
+            return False
+        _font_id, _font_family = font_id, families[0]
+    _active_pack, _active_colors = pack, colors_for_pack(pack)
+    return True
+
+
+def colors_for_pack(pack: ThemePack) -> dict:
+    colors = dict(DARK if pack.dark else LIGHT)
+    colors.update(pack.palette)
+    primary = QColor(colors['primary'])
+
+    def blend(key, weight):
+        base_rgb = QColor(colors[key]).getRgb()[:3]
+        return QColor(*(round(a + (b - a) * weight)
+                        for a, b in zip(base_rgb, primary.getRgb()[:3]))).name()
+
+    def linear(channel):
+        return channel / 12.92 if channel <= .04045 else ((channel + .055) / 1.055) ** 2.4
+
+    background = QColor(colors['card'])
+    rgb = (a * primary.alphaF() + b * (1 - primary.alphaF())
+           for a, b in zip(primary.getRgbF()[:3], background.getRgbF()[:3]))
+    luminance = sum(weight * linear(channel) for weight, channel in zip((.2126, .7152, .0722), rgb))
+    defaults = dict(chip_bg=blend('card', .14), chip_border=blend('card', .28),
+                    sidebar_accent=blend('sidebar', .12), nav_indicator=blend('sidebar', .26),
+                    hover_line=blend('card', .4), primary_fg='#000000' if luminance > .179 else '#ffffff')
+    colors.update((key, value) for key, value in defaults.items() if key not in pack.palette)
+    return colors
+
+
+def _qss_string(value: str) -> str:
+    # Escape CSS delimiters and controls, including newlines, inside a quoted family.
+    escaped = ''.join(f'\\{ord(ch):x} ' if ch in '"\\{};:' or ord(ch) < 32 or ord(ch) == 127 else ch
+                      for ch in value)
+    return f'"{escaped}"'
+
 
 def chart_color(key: str, dark: bool) -> str:
+    if _active_pack is not None:
+        if key in _active_pack.chart:
+            return _active_pack.chart[key]
+        if key == 'cpu':
+            return _active_colors['primary']
+        dark = _active_pack.dark
     return CHART[key][1] if dark else CHART[key][0]
 
 
 def temp_color(temp, dark=False) -> str:
+    if _active_pack is not None:
+        key = 'muted_fg' if not temp else 'hot' if temp > 85 else 'warm' if temp > 75 else 'primary'
+        return _active_colors[key]
     if not temp:
         return '#98a2b3'
     if temp > 85:
@@ -104,6 +191,8 @@ _ACCENT_COLORS = {
 
 
 def theme_colors(dark: bool, accent: str = 'default') -> dict:
+    if _active_pack is not None:
+        return _active_colors.copy()
     base = DARK if dark else LIGHT
     colors = _ACCENT_COLORS.get(accent)
     if not colors:
@@ -125,6 +214,10 @@ def theme_colors(dark: bool, accent: str = 'default') -> dict:
 
 def appearance_colors(dark: bool, accent: str, *, liquid: bool = False) -> dict:
     colors = theme_colors(dark, accent)
+    if _active_pack is not None:
+        if _active_pack.card_style == 'liquid':
+            return {'control': colors['tile'], 'focus': colors['muted'], 'caption': colors['muted_fg'], **colors}
+        return colors
     if not liquid:
         return colors
     # Keep opaque palettes for popup windows and translucent surfaces for in-window controls.
@@ -139,17 +232,27 @@ def appearance_colors(dark: bool, accent: str, *, liquid: bool = False) -> dict:
                 focus='rgba(232,243,245,222)', caption='#435873')
 
 
-def build_qss(dark: bool, accent: str = 'default', soft_cards: bool = False, *, liquid: bool = False, soft_opacity: int = 80) -> str:
+def build_qss(dark: bool, accent: str = 'default', soft_cards: bool = False, *,
+              liquid: bool = False, soft_opacity: int | None = None) -> str:
+    pack = _active_pack
+    if pack is not None:
+        dark, liquid, soft_cards = pack.dark, pack.card_style == 'liquid', pack.card_style == 'soft'
+    if soft_opacity is None:
+        soft_opacity = pack.opacity if pack is not None else 80
     t = appearance_colors(dark, accent, liquid=liquid)
     control = t.get('control', t['card'])
     focus = t.get('focus', t['card'])
+    filter_fg = t['bg'] if pack is None and dark and t['primary'] == DARK['primary'] else t['primary_fg']
     close_button = f'QPushButton#WinBtnClose {{ background: {control}; color: {t["caption"]}; }}' if liquid else ''
     surface = t['card']
-    outline = 'transparent'
+    badge_surface = t['card']
+    win_btn_bg = 'transparent'
+    win_btn_border = 'none'
+    outline = t['border']
     sidebar = t['sidebar']
     sidebar_border = t['sidebar_border']
     if liquid:
-        surface = sidebar = sidebar_border = 'transparent'
+        surface = outline = sidebar = sidebar_border = 'transparent'
     elif soft_cards:
         base = QColor(surface).getRgb()[:3]
         accent_rgb = QColor(t['primary']).getRgb()[:3]
@@ -160,10 +263,32 @@ def build_qss(dark: bool, accent: str = 'default', soft_cards: bool = False, *, 
             return f'rgba({red},{green},{blue},{opacity})'
 
         opacity = round(255 * soft_opacity / 100)
-        surface = (f'qlineargradient(x1:0, y1:0, x2:0.84, y2:1, '
-                   f'stop:0 {stop(0.16, opacity)}, stop:1 {stop(0.055, opacity)})')
-        sidebar = surface
-        outline = sidebar_border = t['chip_border']
+        if pack is not None and pack.id == 'cyberpunk2077':
+            r, g, b = base
+            top_c = f'rgba({min(255, r + 2)},{min(255, g + 3)},{min(255, b + 4)},{opacity})'
+            mid_c = f'rgba({max(0, r - 3)},{max(0, g - 4)},{max(0, b - 5)},{min(255, opacity + 4)})'
+            bot_c = f'rgba({max(0, r - 7)},{max(0, g - 9)},{max(0, b - 12)},{min(255, opacity + 9)})'
+            surface = f'qlineargradient(x1:0, y1:0, x2:0.22, y2:1, stop:0 {top_c}, stop:0.58 {mid_c}, stop:1 {bot_c})'
+            sb_base = QColor(t['sidebar']).getRgb()[:3]
+            sidebar = (f'qlineargradient(x1:0, y1:0, x2:0, y2:1, '
+                       f'stop:0 rgba({sb_base[0]},{sb_base[1]},{sb_base[2]},{min(255, opacity + 6)}), '
+                       f'stop:1 rgba({sb_base[0] + 3},{sb_base[1] + 5},{sb_base[2] + 7},{min(255, opacity + 4)}))')
+        else:
+            surface = (f'qlineargradient(x1:0, y1:0, x2:0.84, y2:1, '
+                       f'stop:0 {stop(0.025, opacity)}, stop:1 {stop(0.008, opacity)})')
+            sidebar = surface
+        badge_surface = stop(0.02, min(240, max(195, opacity)))
+        win_btn_bg = stop(0.02, 168)
+        win_btn_border = f'1px solid {t["border"]}'
+        close_button = (f'QPushButton#WinBtnClose {{ background: {win_btn_bg}; '
+                        f'border: {win_btn_border}; border-radius: 8px; color: {t["muted_fg"]}; }}')
+        outline = sidebar_border = t['border']
+    tile_border = f'1px solid {t["border"]}' if pack is not None else 'none'
+    row_border = f'1px solid {t["border"]}' if pack is not None else 'none'
+    segbar_border = f'1px solid {t["border"]}' if pack is not None else 'none'
+    nav_border = f'1px solid {t["chip_border"]}' if pack is not None else 'none'
+    seg_checked_border = f'1px solid {t["chip_border"]}' if pack is not None else 'none'
+    slider_track = '#1c3545' if (pack is not None and pack.id == 'cyberpunk2077') else (t['input'] if pack is not None else t['muted'])
     chevron = _chevron_path(dark).replace('\\', '/')
     primary_c = QColor(t['primary'])
     ok_c = QColor(t['ok'])
@@ -171,9 +296,17 @@ def build_qss(dark: bool, accent: str = 'default', soft_cards: bool = False, *, 
     ok_bd = f'rgba({ok_c.red()},{ok_c.green()},{ok_c.blue()},0.38)'
     primary_hover = primary_c.darker(106).name()
     primary_pressed = primary_c.darker(116).name()
+    families = '"Manrope", "Microsoft YaHei UI", "Segoe UI", sans-serif'
+    font_size = ''
+    size_delta = pack.font.size_delta if pack is not None and pack.font is not None else 0
+    if _font_family:
+        families = f'{_qss_string(_font_family)}, {families}'
+    if size_delta:
+        size = QGuiApplication.font().pointSizeF()
+        font_size = f'\n    font-size: {max(6, (size if size > 0 else 9) + size_delta):g}pt;'
     qss = f"""
 * {{
-    font-family: "Manrope", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-family: {families};{font_size}
     outline: none;
 }}
 QMainWindow, QWidget#AppShell {{
@@ -196,7 +329,7 @@ QLabel#StatVal, QWidget#TitleBadge, QWidget#TitleBadgeActive, QLabel#HeroRpm {{
 
 
 /* ---- 卡片: 大圆角 + 柔和阴影 ----
-   border 常态 1px 透明 + :hover 换色 —— 两侧同宽, hover 时不跳版 (QSS 无 transition,
+   border 常态 1px，:hover 仅换色 (QSS 无 transition,
    "升起感"由 motion.attach_card_hover 的阴影动画补上, 边框色瞬切即可)。 */
 QFrame[card="true"] {{
     background: {surface}; border: 1px solid {outline};
@@ -210,17 +343,17 @@ QLabel#PageTitle {{ font-size: 24px; font-weight: 800; color: {t['fg']}; backgro
 /* ---- 标题栏徽章: 白底胶囊 ---- */
 QWidget#TitleBar {{ background: transparent; }}
 QWidget#TitleBadge {{
-    background: {t['card']}; border: 1px solid {t['border']};
+    background: {badge_surface}; border: 1px solid {t['border']};
     border-radius: 18px; padding: 6px 16px; font-size: 13px; font-weight: 600;
     color: {t['muted_fg']};
 }}
 QWidget#TitleBadgeActive {{
-    background: {t['card']}; border: 1px solid {t['chip_border']};
+    background: {badge_surface}; border: 1px solid {t['chip_border']};
     border-radius: 18px; padding: 6px 16px; font-size: 13px; font-weight: 700;
     color: {t['primary']};
 }}
 QPushButton#WinBtn {{
-    border: none; background: transparent; border-radius: 8px;
+    border: {win_btn_border}; background: {win_btn_bg}; border-radius: 8px;
     color: {t['muted_fg']}; font-size: 13px;
 }}
 QPushButton#WinBtn:hover {{ background: {t['muted']}; color: {t['fg']}; }}
@@ -236,7 +369,8 @@ QWidget#Sidebar {{
 /* 选中滑块指示器 (§2: 独立绝对定位 pill, primary@24% 混 sidebar 底) */
 QWidget#NavIndicator {{
     background: {t['nav_indicator']}; border-radius: 14px;
-    border-top: 1px solid rgba(255,255,255,0.10);
+    border: {nav_border};
+    border-top: 1px solid rgba(255,255,255,0.12);
 }}
 QLabel#Brand {{
     color: {t['primary']}; font-size: 21px; font-weight: 800;
@@ -280,12 +414,12 @@ QPushButton#GearBtn:pressed {{ background: {t['muted']}; border-color: {t['prima
 QPushButton#GearBtn:checked {{ border: 2px solid {t['primary']}; }}
 
 /* ---- 瓦片 / 设置行 ---- */
-QFrame#StatTile {{ background: {t['tile']}; border: none; border-radius: 16px; }}
+QFrame#StatTile {{ background: {t['tile']}; border: {tile_border}; border-radius: 16px; }}
 QFrame#StatTile QLabel {{ background: transparent; border: none; }}
 QLabel#StatCap {{ font-size: 12px; color: {t['muted_fg']}; }}
 QLabel#StatVal {{ font-size: 16px; font-weight: 700; color: {t['fg']}; }}
 QFrame#SettingRow {{
-    background: {t['tile']}; border: none; border-radius: 16px;
+    background: {t['tile']}; border: {row_border}; border-radius: 16px;
 }}
 QFrame#SettingRow:hover {{ background: {t['muted']}; border-left: 2px solid {t['primary']}; }}
 QFrame#SettingRow QLabel {{ background: transparent; }}
@@ -297,7 +431,7 @@ QFrame#IconBox {{
 QLabel#IconChar {{ font-size: 15px; color: {t['muted_fg']}; background: transparent; }}
 
 /* ---- 分段页签 ---- */
-QWidget#SegmentBar {{ background: {t['tile']}; border-radius: 16px; }}
+QWidget#SegmentBar {{ background: {t['tile']}; border: {segbar_border}; border-radius: 16px; }}
 QPushButton#Segment {{
     background: transparent; border: none; border-radius: 13px;
     color: {t['muted_fg']}; font-size: 14px; font-weight: 600; min-height: 44px;
@@ -306,19 +440,20 @@ QPushButton#Segment:hover {{ color: {t['fg']}; }}
 QPushButton#Segment:pressed {{ background: {t['muted']}; }}
 QPushButton#Segment:checked {{
     background: {t['chip_bg']}; color: {t['primary']}; font-weight: 700;
+    border: {seg_checked_border};
 }}
 
-QSlider::groove:horizontal {{ height: 8px; border-radius: 4px; background: {t['muted']}; }}
-QSlider::sub-page:horizontal {{ background: {t['primary']}; border-radius: 4px; }}
+QSlider::groove:horizontal {{ height: 6px; border-radius: 3px; background: {slider_track}; }}
+QSlider::sub-page:horizontal {{ background: {t['primary']}; border-radius: 3px; }}
 QSlider::handle:horizontal {{
-    width: 18px; height: 18px; margin: -6px 0; border-radius: 9px;
+    width: 16px; height: 16px; margin: -5px 0; border-radius: 8px;
     background: {t['primary']}; border: 2px solid {t['card']};
 }}
 /* 禁用态 (2026-10-08): 此前无此规则 ⇒ 被禁用的滑条仍是主色蓝, 看起来像可用 ——
    屏幕图片页"缩放与位置"在「拉伸铺满」下禁用时尤其误导 (用户以为滑条坏了)。 */
-QSlider::sub-page:horizontal:disabled {{ background: {t['muted']}; border-radius: 4px; }}
+QSlider::sub-page:horizontal:disabled {{ background: {slider_track}; border-radius: 3px; }}
 QSlider::handle:horizontal:disabled {{
-    width: 18px; height: 18px; margin: -6px 0; border-radius: 9px;
+    width: 16px; height: 16px; margin: -5px 0; border-radius: 8px;
     background: {t['muted_fg']}; border: 2px solid {t['card']};
 }}
 
@@ -411,11 +546,14 @@ QPushButton#ExtFilterPill {{
 }}
 QPushButton#ExtFilterPill:hover {{ color: {t['fg']}; border-color: {t['hover_line']}; }}
 QPushButton#ExtFilterPill:checked {{
-    background: {t['primary']}; color: {t['primary_fg']};
+    background: {t['primary']}; color: {filter_fg};
     border-color: {t['primary']}; font-weight: 700;
 }}
+QPushButton#ExtFilterPill[selectionSliding="true"]:checked {{
+    background: {t['tile']}; border-color: {t['border']}; color: {t['fg']}; font-weight: 700;
+}}
 QFrame#ExtIconBox {{
-    background: {t['chip_bg']}; border: 1px solid {t['chip_border']};
+    background: {t['tile']}; border: 1px solid {t['border']};
     border-radius: 12px;
 }}
 QLabel#ExtVerPill {{
@@ -424,8 +562,8 @@ QLabel#ExtVerPill {{
     padding: 3px 10px; min-height: 18px; font-size: 11px; font-weight: 600;
 }}
 QLabel#ExtModePill {{
-    background: {t['chip_bg']}; color: {t['primary']};
-    border: 1px solid {t['chip_border']}; border-radius: 10px;
+    background: {t['muted']}; color: {t['muted_fg']};
+    border: 1px solid {t['border']}; border-radius: 10px;
     padding: 3px 10px; min-height: 18px; font-size: 11px; font-weight: 600;
 }}
 QLabel#ExtStatusPill {{
@@ -463,6 +601,9 @@ QFrame#ExtNoticeBox {{
     border-radius: 14px;
 }}
 """
+    if size_delta:
+        qss = re.sub(r'(font-size:\s*)(\d+)px',
+                     lambda m: f'{m[1]}{int(m[2]) + size_delta}px', qss)
     return qss
 
 
@@ -473,6 +614,8 @@ def build_palette(dark: bool, accent: str = 'default', *, liquid: bool = False) 
     的文字走 Qt 调色板 = 浅色系统的黑字, 深色下全部不可见 (hero 标题/FAQ 问题行/
     日志文本/开源仓库行等)。Fusion + 深色调色板是标准兜底, 顺带把原生弹窗
     (QMessageBox/QMenu/提示框) 一并染深。"""
+    if _active_pack is not None:
+        liquid = _active_pack.card_style == 'liquid'
     t = appearance_colors(dark, accent, liquid=liquid)
     pal = QPalette()
     pal.setColor(QPalette.Window, QColor(t['card']))
@@ -485,7 +628,8 @@ def build_palette(dark: bool, accent: str = 'default', *, liquid: bool = False) 
     pal.setColor(QPalette.ToolTipBase, QColor(t['card']))
     pal.setColor(QPalette.ToolTipText, QColor(t['fg']))
     pal.setColor(QPalette.Highlight, QColor(t['primary']))
-    pal.setColor(QPalette.HighlightedText, QColor(t['primary_fg'] if accent != 'default' else '#ffffff'))
+    pal.setColor(QPalette.HighlightedText,
+                 QColor(t['primary_fg'] if _active_pack is not None or accent != 'default' else '#ffffff'))
     try:
         pal.setColor(QPalette.PlaceholderText, QColor(t['muted_fg']))
     except Exception:

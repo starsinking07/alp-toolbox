@@ -10,7 +10,10 @@ from brb02.brb03_cooling import (
     PLAN_TEMPERATURES, estimate_rpm, fit_device_curve, is_curve_plan, sample_curve_plan,
 )
 from brb02.brb03_protocol import MAX_RPM, MIN_RPM
+from .theme import active_theme, chart_color
+
 MAX_TEMP = 110
+_CPU_MARKER, _GPU_MARKER = '#4f8ff7', '#f19343'
 
 
 def cooling_points(cooling):
@@ -93,7 +96,7 @@ class Brb03Curve(QWidget):
         points = cooling_points(cooling)
         markers = []
         if (cooling or {}).get('mode') == 'curve':
-            for temperature, color in ((cpu, '#4f8ff7'), (gpu, '#f19343')):
+            for temperature, color in ((cpu, _CPU_MARKER), (gpu, _GPU_MARKER)):
                 rpm = estimate_rpm(points, temperature)
                 if rpm is not None:
                     markers.append((temperature, rpm, color))
@@ -156,6 +159,11 @@ class Brb03Curve(QWidget):
         grid = QColor('#252b35' if self.dark else '#e8edf5')
         foreground = QColor('#b8c1d1' if self.dark else '#607087')
         accent = QColor(self.accent or ('#ff4b26' if self.dark else '#2f6df6'))
+        themed = active_theme() is not None
+        if themed:
+            grid = QColor(chart_color('grid', self.dark))
+            foreground = QColor(chart_color('tick', self.dark))
+            accent = QColor(chart_color('fan', self.dark))
         rect = self.plot_rect()
         for temperature in (0, 20, 40, 60, 80, 100, MAX_TEMP):
             x = self.point_pos(temperature, MIN_RPM).x()
@@ -188,6 +196,8 @@ class Brb03Curve(QWidget):
             draw_curve(self.points, QPen(accent, 2.5))
         p.setPen(Qt.NoPen)
         for temperature, rpm, color in self.sensor_points:
+            if themed:
+                color = chart_color('cpu' if color == _CPU_MARKER else 'gpu', self.dark)
             p.setBrush(QColor(color))
             p.drawEllipse(self.point_pos(temperature, rpm), 4, 4)
         p.setPen(QPen(accent, 2.5))

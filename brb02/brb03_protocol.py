@@ -299,15 +299,15 @@ def on_off_settings(smart_start_stop, power_on_self_start):
 
 
 def parse_heartbeat(payload: bytes) -> dict | None:
-    """Decode BRB03 4-byte 0x06 heartbeat: [rpm_lo, rpm_hi, power_good, status_byte]."""
+    """Decode 0x06 RPM. Firmware 1.0.9's single trailing flag is opaque."""
     data = bytes(payload)
-    if len(data) != 4:
+    if len(data) not in (3, 4):
         return None
-    pg = (data[2] == 1) if data[2] in (0, 1) else None
+    pg = (data[2] == 1) if len(data) == 4 and data[2] in (0, 1) else None
     return {
         'rpm': int.from_bytes(data[:2], 'little'),
         'power_good': pg,
-        'status_byte': data[3],
+        'status_byte': data[3] if len(data) == 4 else None,
         'raw_flags': data[2:].hex(' '),
     }
 

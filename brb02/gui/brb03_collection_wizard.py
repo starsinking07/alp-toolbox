@@ -218,15 +218,17 @@ class Brb03CollectionWizard(QDialog):
     def open_folder(self):
         folder=self.case.directory.parent if self.case else self.root;folder.mkdir(parents=True,exist_ok=True);QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
     def shutdown_pending(self):
-        return (any(t.is_alive() for t in self._jobs) or
+        # The pack worker can exit before Qt delivers its result to _finished.
+        return (self.busy=='packing' or any(t.is_alive() for t in self._jobs) or
                 bool(self.case and not self.case.closed and self.busy!='failed'))
 
     def begin_shutdown(self):
         self.close_wanted=True;self.rotate.stop()
-        if self.case is None or self.case.closed or self.busy=='failed':
+        if self.shutdown_pending():
+            self.abort()
+        else:
             self.poll.stop();self.close()
-        else:self.abort()
 
     def closeEvent(self,e):
-        if self.case and not self.case.closed and self.busy!='failed':self.close_wanted=True;self.abort();e.ignore()
+        if self.shutdown_pending():self.close_wanted=True;self.abort();e.ignore()
         else:self.poll.stop();super().closeEvent(e)

@@ -64,6 +64,7 @@ class NativeTray:
     EXIT = 1002
     MODE_CURVE = 1003
     MODE_TEC = 1004
+    MODE_ONBOARD = 1006
     MODE_FOLLOW = 1005
     TOGGLE_OVERLAY = 1007
     OPEN_CAPTURE = 1008
@@ -103,6 +104,7 @@ class NativeTray:
         if on_toggle_mode is not None:
             self.actions[self.MODE_CURVE] = lambda: on_toggle_mode('curve')
             self.actions[self.MODE_TEC] = lambda: on_toggle_mode('tec')
+            self.actions[self.MODE_ONBOARD] = lambda: on_toggle_mode('onboard')
             self.actions[self.MODE_FOLLOW] = lambda: on_toggle_mode('follow')
         elif on_toggle_curve is not None:
             self.actions[self.MODE_CURVE] = on_toggle_curve
@@ -235,17 +237,24 @@ class NativeTray:
         curve_enabled = bool(st.get('curve_enabled', False))
         tec_auto_enabled = bool(st.get('tec_auto_enabled', False))
         button_follow_enabled = bool(st.get('button_follow_enabled', False))
+        is_brb03 = (model == 'BRB03')
         active_mode = (
+            'onboard' if not is_brb03 and st.get('brb02_onboard_curve_enabled') else
             'curve' if curve_enabled else
             'tec' if tec_auto_enabled else
             'follow' if button_follow_enabled else None
         )
-        is_brb03 = (model == 'BRB03')
         profile_src = st.get('brb03_curve_profiles') if is_brb03 else st.get('curve_profiles')
+        onboard_profiles = not is_brb03 and (
+            active_mode == 'onboard' or (not curve_enabled and st.get('brb02_smart_engine') == 'onboard'))
+        if onboard_profiles:
+            profile_src = st.get('brb02_onboard_curve_profiles')
         profiles = ['默认'] + sorted(str(k) for k in (profile_src or ()) if str(k) != '默认')
         curve_active = str(
             (st.get('brb03_curve_active') if is_brb03 else st.get('curve_active')) or '默认'
         )
+        if onboard_profiles:
+            curve_active = st.get('brb02_onboard_curve_active', '默认')
         if curve_active not in profiles:
             curve_active = '默认'
 
@@ -324,6 +333,13 @@ class NativeTray:
         })
         if not is_brb03:
             items.extend([
+                {
+                    'kind': 'item',
+                    'id': self.MODE_ONBOARD,
+                    'label': '板载四点曲线',
+                    'checked': active_mode == 'onboard',
+                    'enabled': active_mode in (None, 'onboard'),
+                },
                 {
                     'kind': 'item',
                     'id': self.MODE_TEC,

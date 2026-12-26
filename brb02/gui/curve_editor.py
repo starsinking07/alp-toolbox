@@ -6,6 +6,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen, QFont
 from PySide6.QtWidgets import QWidget
 
+from .theme import active_theme, chart_color, theme_colors
+
 TEMPS = list(range(20, 111, 5))        # 19 个温度点
 DEFAULT_PCT = [0, 10, 18, 24, 30, 36, 42, 48, 55, 62, 70, 78, 86, 92, 96, 100, 100, 100, 100]
 
@@ -136,6 +138,12 @@ class CurveEditor(QWidget):
         tick = QColor('#98a2b3' if self.dark else '#6b7280')
         fg = QColor('#eef2f7' if self.dark else '#111827')
         primary = QColor('#ff4b26' if self.dark else '#2f6df6')
+        pack = active_theme()
+        if pack is not None:
+            grid = QColor(chart_color('grid', self.dark))
+            tick = QColor(chart_color('tick', self.dark))
+            fg = QColor(theme_colors(self.dark)['fg'])
+            primary = QColor(theme_colors(self.dark)['primary'])
         f_small = QFont(); f_small.setPointSize(8); p.setFont(f_small)
 
         # 网格 + Y 刻度
@@ -160,12 +168,20 @@ class CurveEditor(QWidget):
         # 面积填充 + 曲线
         pts = [QPointF(self._x(i, w), self._y(self.pct[i], h)) for i in range(len(TEMPS))]
         path_pts = pts + [QPointF(w - self._pad_r, h - self._pad_b), QPointF(self._pad_l, h - self._pad_b)]
-        from PySide6.QtGui import QPainterPath, QPolygonF
+        from PySide6.QtGui import QLinearGradient, QPainterPath, QPolygonF
         area = QPainterPath(QPointF(pts[0]))
         area.addPolygon(QPolygonF(path_pts))
-        fill = QColor(primary)
-        fill.setAlpha(36)
-        p.fillPath(area, fill)
+        if pack is not None:
+            grad = QLinearGradient(0, self._pad_t, 0, h - self._pad_b)
+            top_fill = QColor(primary); top_fill.setAlpha(68)
+            bot_fill = QColor(primary); bot_fill.setAlpha(10)
+            grad.setColorAt(0.0, top_fill)
+            grad.setColorAt(1.0, bot_fill)
+            p.fillPath(area, grad)
+        else:
+            fill = QColor(primary)
+            fill.setAlpha(36)
+            p.fillPath(area, fill)
         pen = QPen(primary, 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         p.setPen(pen)
         for a, b in zip(pts, pts[1:]):
@@ -175,19 +191,36 @@ class CurveEditor(QWidget):
         if self.current_temp:
             tx = self._pad_l + (w - self._pad_l - self._pad_r) * (self.current_temp - 20) / 90
             tx = max(self._pad_l, min(w - self._pad_r, tx))
-            hot = QColor('#ff7048' if self.dark else '#ef4444')
+            is_cp = pack is not None and pack.id == 'cyberpunk2077'
+            _TEMP_LINES = {
+                'cyberpunk2077': '#ff2bd6',
+                'doro': '#cc7f9f',
+                'maodie': '#d65d5d',
+                'miku-01': '#db5f91',
+                'xiaoba': '#ff8aa2',
+                'shinchan': '#ef4b2a',
+            }
+            hot = QColor(_TEMP_LINES[pack.id]) if (pack is not None and pack.id in _TEMP_LINES) else QColor('#ff7048' if self.dark else '#ef4444')
             p.setPen(QPen(hot, 2, Qt.DashLine))
             p.drawLine(int(tx), int(self._pad_t), int(tx), int(h - self._pad_b))
-            p.setBrush(hot)
-            p.setPen(Qt.NoPen)
-            p.drawRoundedRect(QRectF(tx - 44, self._pad_t - 18, 88, 17), 4, 4)
-            p.setPen(QColor('white'))
-            p.drawText(QRectF(tx - 44, self._pad_t - 18, 88, 17), Qt.AlignCenter, f'当前 {self.current_temp:.0f}°C')
+            badge_rect = QRectF(tx - 44, self._pad_t - 18, 88, 17)
+            if is_cp:
+                p.setBrush(QColor(8, 12, 18, 245))
+                p.setPen(QPen(QColor('#e8dd32'), 1))
+                p.drawRoundedRect(badge_rect, 4, 4)
+                p.setPen(QColor('#e8dd32'))
+            else:
+                p.setBrush(hot)
+                p.setPen(Qt.NoPen)
+                p.drawRoundedRect(badge_rect, 4, 4)
+                p.setPen(QColor('white'))
+            p.drawText(badge_rect, Qt.AlignCenter, f'当前 {self.current_temp:.0f}°C')
 
-        # 锚点
-        for i, pt in enumerate(pts):
-            r = 8 if i == self.drag_idx else 6
-            c = QColor(primary).lighter(130) if i == self.drag_idx else primary
-            p.setBrush(c)
-            p.setPen(QPen(QColor('white' if not self.dark else '#11161d'), 2))
-            p.drawEllipse(pt, r, r)
+        # 锚点 (仅可编辑模式绘制拖拽圆点; 首页只读预览纯留曲线)
+        if self.editable:
+            for i, pt in enumerate(pts):
+                r = 8 if i == self.drag_idx else 6
+                c = QColor(primary).lighter(130) if i == self.drag_idx else primary
+                p.setBrush(c)
+                p.setPen(QPen(QColor('white' if not self.dark else '#11161d'), 2))
+                p.drawEllipse(pt, r, r)

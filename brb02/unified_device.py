@@ -1,15 +1,25 @@
 """One active cooler session; BRB02 commands remain in its proven implementation."""
 import asyncio
-from collections import deque
+from concurrent.futures import Future, wait
 import threading
 import time
 from .device import Brb02Device
-from .device_models import MODELS, ble_candidates, model_for_ble_name, model_info, usb_candidates
+from .device_models import (
+    MODELS,
+    ble_candidates,
+    ble_direct_target,
+    model_for_ble_name,
+    model_info,
+    usb_candidates,
+)
 from .device_trace import DeviceTrace, TracedTransport
 from . import brb03_protocol as wire
 from .brb03_connection import Brb03USB, Brb03Session
-from .brb03_ble import Brb03BLE
+from .brb03_ble import Brb03BLE, Brb03RxPending
 from .paired_ble import paired_ble_candidates
+
+
+_PUSH_COMMANDS = (0x25, 0x13, 0x29, 0x28, 0x11)
 
 
 class CombinedCancel:
@@ -25,6 +35,7 @@ class CombinedCancel:
 
 class UnifiedDevice(Brb02Device):
     unified = True
+    _PROBE_DISCONNECT_TIMEOUT = 1.0
 
     def __init__(self, conn_type='usb', config=None):
         super().__init__(conn_type)
@@ -34,6 +45,8 @@ class UnifiedDevice(Brb02Device):
         self.last_model = getattr(config, 'last_device_model', '')
         self.trace = DeviceTrace()
         self._session = None
+        self._brb03_request_lock = threading.Lock()
+        self._brb03_timeout_streak = 0
         self._connecting = False
         self._connection_live = False
         self._connection_metadata = {}
@@ -49,10 +62,16 @@ class UnifiedDevice(Brb02Device):
         self.last_power_good = None
         self.last_rgb_effect = None
         self.last_decorative = None
-        self._pushed_events = deque(maxlen=16)
+        self._push_revisions = {}
+        self.last_rgb_on = self.last_gear_light = None
+        self._push_lock = threading.Lock()
+        self._pushed_events = {}
         self._candidate_ble = None
+        self._pro_ble_address: str | None = None
         self._cached_address_backoff = {}
         self._rejected_pro_addresses = set()
+        self._pro_direct_probe_next_ts = 0.0
+        self._pro_probe: tuple[str, Future] | None = None
         self.last_ble_scan = {}
         self.last_connection_hint = ''
 
@@ -62,6 +81,8 @@ class UnifiedDevice(Brb02Device):
 
     @property
     def connected(self):
+        if self._connecting:
+            return False
         if self.model_id == 'BRB03':
             try: live = self._t is not None and self._t.is_connected
             except Exception: live = False
@@ -84,15 +105,174 @@ class UnifiedDevice(Brb02Device):
     def probe_usb(self, same_model=False):
         return self._choose(usb_candidates(), self.model_id if same_model else None)
 
+    def _remembered_pro_address(self) -> str:
+        # Once BRB03 takes over the shared transport address, use the saved Pro address.
+        address = self.ble_address if self._pro_ble_address is None else self._pro_ble_address
+        return str(address or getattr(self.config, 'ble_address', '') or '').strip()
+
+    def _pro_probe_pending(self, address: str | None = None) -> bool:
+        probe = self._pro_probe
+        return (probe is not None and not probe[1].done()
+                and (address is None or probe[0] == address.upper()))
+
+    def _probe_remembered_pro_ble(
+        self,
+        address: str,
+        timeout: float = 4.0,
+        *,
+        cancel_event=None,
+        observations: dict | None = None,
+    ):
+        from bleak import BleakClient
+        from bleak.backends.device import BLEDevice
+        from bleak.exc import BleakDeviceNotFoundError
+        details = observations if observations is not None else {}
+
+        def report(status, **info):
+            details['remembered_pro_probe'] = {'address': address, 'status': status, **info}
+
+        if cancel_event is not None and cancel_event.is_set():
+            report('cancelled')
+            raise InterruptedError('蓝牙探测已取消')
+        if self._pro_probe_pending():
+            report('cleanup_pending')
+            return None
+
+        abandoned = threading.Event()
+        completed = Future()
+        probe_timeout = max(float(timeout or 4.0) + 2.0, 2.0)
+        target = ble_direct_target(address)
+
+        async def identify(client):
+            await client.connect()
+            if not client.is_connected:
+                return {'status': 'unreachable'}
+            raw_name = await client.read_gatt_char('00002a00-0000-1000-8000-00805f9b34fb')
+            gap_name = bytes(raw_name).decode('utf-8', errors='replace')
+            gap_model = model_for_ble_name(gap_name)
+            if gap_model == 'BRB02':
+                return {'status': 'matched', 'model': 'BRB02'}
+            return {'status': 'identity_rejected', 'reported_model': gap_model,
+                    'name_present': bool(gap_name.strip(' \t\r\n\0'))}
+
+        async def _disconnect_client(client_obj):
+            if client_obj is None:
+                return None
+            try:
+                await asyncio.wait_for(client_obj.disconnect(), self._PROBE_DISCONNECT_TIMEOUT)
+                if client_obj.is_connected:
+                    raise ConnectionError('临时蓝牙会话仍在线')
+                return None
+            except Exception as error:
+                return {'status': 'disconnect_failed', 'error_type': type(error).__name__}
+
+        async def run_probe():
+            if abandoned.is_set():
+                return {'status': 'cancelled'}
+            attempts = ({'use_cached_services': False},)
+            if isinstance(target, BLEDevice):
+                attempts = (
+                    {'use_cached_services': False},
+                    {'use_cached_services': False, 'address_type': 'public'},
+                )
+            deadline_at = asyncio.get_running_loop().time() + probe_timeout
+            result = {'status': 'unreachable'}
+            for idx, winrt_opts in enumerate(attempts):
+                if abandoned.is_set():
+                    return {'status': 'cancelled'}
+                remaining_probe = deadline_at - asyncio.get_running_loop().time()
+                if remaining_probe <= 0:
+                    return {'status': 'unreachable', 'error_type': 'TimeoutError'}
+                client = BleakClient(target, timeout=timeout, winrt=dict(winrt_opts))
+                task = asyncio.create_task(identify(client))
+                retry_public = False
+                try:
+                    async with asyncio.timeout(remaining_probe):
+                        while not task.done() and not abandoned.is_set():
+                            await asyncio.wait({task}, timeout=0.05)
+                        if task.done():
+                            result = await task
+                            if idx > 0 and isinstance(result, dict):
+                                result['address_type_fallback'] = 'public'
+                        else:
+                            result = {'status': 'cancelled'}
+                except BleakDeviceNotFoundError as error:
+                    result = {'status': 'unreachable', 'error_type': type(error).__name__}
+                    retry_public = (idx + 1 < len(attempts)) and not abandoned.is_set()
+                except Exception as error:
+                    result = {'status': 'unreachable', 'error_type': type(error).__name__}
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                    disconnect_err = await _disconnect_client(client)
+                    if disconnect_err is not None:
+                        result = disconnect_err
+                        retry_public = False
+                if not retry_public:
+                    break
+            return result
+
+        def probe_in_thread():
+            try:
+                result = asyncio.run(run_probe())
+            except (Exception, asyncio.CancelledError) as error:
+                result = {'status': 'unreachable', 'error_type': type(error).__name__}
+            completed.set_result(result)
+
+        # WinRT can block inside native Close(). Keep that wait off the device
+        # worker and allow only one temporary probe while its cleanup is pending.
+        thread = threading.Thread(target=probe_in_thread, name='BRB02-BLE-probe', daemon=True)
+        deadline = time.monotonic() + probe_timeout + self._PROBE_DISCONNECT_TIMEOUT
+        thread.start()
+        self._pro_probe = (address.upper(), completed)
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    report('cancelled')
+                    raise InterruptedError('蓝牙探测已取消')
+                if completed.done():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    report('unreachable', error_type='TimeoutError')
+                    return None
+                wait((completed,), timeout=min(0.05, remaining))
+        finally:
+            abandoned.set()
+
+        result = completed.result()
+        report(**result)
+        if result['status'] == 'matched':
+            return ('BRB02', None)
+        if result['status'] == 'identity_rejected':
+            self._rejected_pro_addresses.add(address.upper())
+            self.last_connection_hint = '记忆蓝牙地址未能确认是风神 Pro，已跳过旧地址，正在等待重新扫描'
+        return None
+
     def probe_ble(self, timeout=4, same_model=False, cancel_event=None):
         from copy import deepcopy
+        self._candidate_ble = None
         observations = {}
-        remembered = getattr(self.config, 'brb03_ble_address', '')
+        remembered = str(getattr(self.config, 'brb03_ble_address', '') or '').strip()
+        known_addresses = {remembered: 'BRB03'} if remembered else {}
+        pro_addr = self._remembered_pro_address()
+        allow_pro_remembered = (
+            self.preferred_model in ('', 'auto', 'BRB02')
+            and not (same_model and self.model_id == 'BRB03')
+        )
+        if (
+            pro_addr
+            and allow_pro_remembered
+            and pro_addr.upper() not in self._rejected_pro_addresses
+            and pro_addr.upper() not in {k.upper() for k in known_addresses}
+        ):
+            known_addresses[pro_addr] = 'BRB02'
         async def discover():
             paired_observations = {}
             air, paired = await asyncio.gather(
                 ble_candidates(timeout, observations=observations,
-                    known_addresses={remembered: 'BRB03'} if remembered else {}, cancel_event=cancel_event),
+                    known_addresses=known_addresses, cancel_event=cancel_event),
                 paired_ble_candidates(observations=paired_observations, cancel_event=cancel_event))
             observations['windows_paired'] = paired_observations
             # Prefer fresh advertisements when both sources describe the same MAC.
@@ -101,17 +281,44 @@ class UnifiedDevice(Brb02Device):
                 merged[(model,str(getattr(dev,'address',id(dev))).upper())] = (model,dev)
             observations['combined_candidates'] = len(merged)
             return list(merged.values())
+        candidate = None
+        target_model = ((self.model_id if same_model else None)
+                        or (self.preferred_model if self.preferred_model in MODELS else self.last_model))
         try:
             candidates = asyncio.run(discover())
+            candidates = [pair for pair in candidates
+                          if not self._pro_probe_pending(str(getattr(pair[1], 'address', '') or ''))]
             candidate = self._choose(candidates, self.model_id if same_model else None)
+            if (
+                candidate is None
+                and self.conn_type == 'usb'
+                and target_model in ('', 'auto', 'BRB02')
+                and pro_addr
+                and pro_addr.upper() not in self._rejected_pro_addresses
+                and time.monotonic() >= self._cached_address_backoff.get(pro_addr, 0)
+                and time.monotonic() >= self._pro_direct_probe_next_ts
+            ):
+                self._pro_direct_probe_next_ts = time.monotonic() + 15.0
+                direct = self._probe_remembered_pro_ble(
+                    pro_addr,
+                    timeout=min(timeout or 4, 4),
+                    cancel_event=cancel_event,
+                    observations=observations,
+                )
+                if direct is not None:
+                    self._pro_ble_address = pro_addr
+                    candidate = direct
+                    observations['combined_candidates'] = 1
         finally:
             self.last_ble_scan = deepcopy(observations)
             self.trace.event('ble_scan_result', **deepcopy(observations))
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError('蓝牙探测已取消')
         self._candidate_ble = candidate
-        target_model = ((self.model_id if same_model else None)
-                        or (self.preferred_model if self.preferred_model in MODELS else self.last_model))
         if candidate:
             self.last_connection_hint = ''
+        elif (observations.get('remembered_pro_probe') or {}).get('status') == 'identity_rejected':
+            pass
         elif target_model == 'BRB03':
             self.last_connection_hint = (
                 '未发现广播中或 Windows 已连接的散热器；BRB03 可能已过 60 秒广播窗口或不在可发现状态，'
@@ -141,8 +348,7 @@ class UnifiedDevice(Brb02Device):
                 candidate, self._candidate_ble = self._candidate_ble, None
                 if candidate is not None: candidate = self._choose([candidate])
                 remembered = getattr(self.config, 'last_device_model', '')
-                address = (getattr(self.config, 'brb03_ble_address', '') if remembered == 'BRB03'
-                           else self.ble_address if remembered in ('', 'BRB02') else '')
+                address = self._remembered_pro_address()
                 cached_model = 'BRB03' if remembered == 'BRB03' else 'BRB02'
                 compatible = self.preferred_model not in MODELS or self.preferred_model == cached_model
                 scanned = False
@@ -164,10 +370,18 @@ class UnifiedDevice(Brb02Device):
                 self.trace.event('not_found', channel=self.conn_type)
                 return False
             model, discovered = candidate
+            needs_gap_verify = self.conn_type == 'ble' and (
+                discovered is None
+                or model_for_ble_name(getattr(discovered, 'name', None) or '') != model
+                or (
+                    isinstance(getattr(discovered, 'details', None), dict)
+                    and discovered.details.get('alp_source') == 'windows_paired'
+                )
+            )
             self.trace.event('identified', model=model, channel=self.conn_type,
                              source='usb_vid_pid' if self.conn_type=='usb' else 'windows_paired_pending_gap'
                              if isinstance(getattr(discovered,'details',None),dict) and discovered.details.get('alp_source')=='windows_paired'
-                             else 'ble_name' if discovered is not None else 'gap_name_verification_required')
+                             else 'gap_name_verification_required' if needs_gap_verify else 'ble_name')
             self._connection_metadata.update(model=model, pid=f'0x{MODELS[model].pid:04X}')
             self.model_id = model
             self.trace.set_context(model=model, channel=self.conn_type, session_id=self.trace.context['session_id'])
@@ -178,15 +392,18 @@ class UnifiedDevice(Brb02Device):
             self._last_heartbeat = None
             self._last_heartbeat_ts = 0.0
             if model == 'BRB02':
-                if self.conn_type == 'ble' and discovered is not None:
-                    self.ble_address = discovered.address
+                if self.conn_type == 'ble':
+                    address = discovered.address if discovered is not None else self._remembered_pro_address()
+                    if not address or self._pro_probe_pending(address):
+                        return False
+                    self.ble_address = address
                 ok = super().connect(timeout=timeout, cancel_event=cancellation)
                 if not ok:
                     if self.conn_type == 'ble' and discovered is None and address:
                         self._cached_address_backoff[address] = time.monotonic()+15
                         self.trace.event('cached_address_backoff', seconds=15)
                     return False
-                if self.conn_type == 'ble' and discovered is None:
+                if needs_gap_verify:
                     # A remembered address is not identity proof. Verify GAP name
                     # before publishing a model or sending any application command.
                     raw_name = self._t._sched(self._t._client.read_gatt_char(
@@ -201,9 +418,10 @@ class UnifiedDevice(Brb02Device):
                         self.model_id = ''
                         self.last_connection_hint = '记忆蓝牙地址未能确认是风神 Pro，已跳过旧地址，正在等待重新扫描'
                         return False
-                elif self.conn_type == 'ble':
+                if self.conn_type == 'ble':
                     # Fresh identification may establish that a previously rejected address is valid again.
-                    self._rejected_pro_addresses.discard(discovered.address.upper())
+                    self._pro_ble_address = self.ble_address
+                    self._rejected_pro_addresses.discard(address.upper())
                 self._t = TracedTransport(self._t, self.trace)
             else:
                 if self.conn_type == 'usb':
@@ -223,9 +441,15 @@ class UnifiedDevice(Brb02Device):
                         self.trace.event('ble_auth_pair_retry', att_code=f'0x{int(error.code):02X}')
                         transport = Brb03BLE.open(cancel=cancellation, device=discovered,
                             timeout=timeout or 6, pair=True, address=remembered_address, trace=self.trace)
+                    if self._pro_ble_address is None:
+                        self._pro_ble_address = self._remembered_pro_address()
                     self.ble_address = discovered.address if discovered is not None else remembered_address
                 self._t = TracedTransport(transport, self.trace)
-                self._session = Brb03Session(self._t, cancellation)
+                self._session = Brb03Session(
+                    self._t, cancellation, harvest_pushes=self._harvest_brb03_unsolicited_pushes,
+                    on_temperature_state=self._observe_temperature_state)
+                self._passive_decoder = self._session.rx_decoder
+                self._brb03_timeout_streak = 0
                 self.firmware = wire.firmware_version(self._session.request(wire.query(1)))
             if cancellation.is_set():
                 self.disconnect(); return False
@@ -235,7 +459,7 @@ class UnifiedDevice(Brb02Device):
                 'vid': '0xE2B7', 'pid': f'0x{MODELS[model].pid:04X}',
                 'ble_address': self.ble_address if self.conn_type == 'ble' else None,
                 'identity_source': 'usb_vid_pid' if self.conn_type=='usb' else 'ble_gap_name'
-                    if discovered is None or (model == 'BRB03' and
+                    if needs_gap_verify or (model == 'BRB03' and
                         (getattr(discovered, 'name', None) != wire.DEVICE_NAME or
                          isinstance(getattr(discovered,'details',None),dict) and discovered.details.get('alp_source')=='windows_paired'))
                     else 'ble_advertisement'}
@@ -282,9 +506,12 @@ class UnifiedDevice(Brb02Device):
         self.allow_controls = False
         self.brb03_temperature_sync = False
         self.last_power_good = None
-        self.last_rgb_effect = None
-        self.last_decorative = None
-        self._pushed_events.clear()
+        with self._push_lock:
+            if self.model_id == 'BRB03':
+                self.last_cooling = None
+            self.last_rgb_effect = self.last_decorative = None
+            self.last_rgb_on = self.last_gear_light = None
+            self._pushed_events.clear()
         self._passive_decoder = wire.ReceiveBuffer()
 
     def diagnostic_snapshot(self):
@@ -298,11 +525,23 @@ class UnifiedDevice(Brb02Device):
                 'switches': self.last_switches, 'power_good': self.last_power_good,
                 'fixed_experiment_enabled': self.allow_fixed_experiment,
                 'controls_enabled':self.allow_controls,'logo_temperature_sync':self.brb03_temperature_sync,
+                'brb03_timeout_streak': self._brb03_timeout_streak,
                 'last_heartbeat_at': self._last_heartbeat_ts or None,
                 'last_heartbeat_hex': self._last_heartbeat.raw.hex(' ') if self._last_heartbeat else None,
                 'trace': self.trace.snapshot()}
 
-    def brb03_request(self, packet, allow_fixed=False, *, allow_control=False):
+    def is_brb03_request_in_flight(self) -> bool:
+        return self._brb03_request_lock.locked()
+
+    def brb03_request(self, packet, allow_fixed=False, *, allow_control=False,
+                      disconnect_on_timeout=False, before_send=None):
+        # Include final push harvesting in the in-flight interval.
+        with self._brb03_request_lock:
+            return self._brb03_request(packet, allow_fixed, allow_control=allow_control,
+                                       disconnect_on_timeout=disconnect_on_timeout, before_send=before_send)
+
+    def _brb03_request(self, packet, allow_fixed=False, *, allow_control=False,
+                       disconnect_on_timeout=False, before_send=None):
         if self.model_id != 'BRB03' or self._session is None:
             raise ConnectionError('当前未连接黑鲨风神 BRB03')
         if allow_fixed and not self.allow_fixed_experiment:
@@ -311,17 +550,94 @@ class UnifiedDevice(Brb02Device):
             if not self.allow_controls:raise ValueError('请先启用本次连接的 BRB03 测试控制')
             Brb03Session.validate_control(packet)
         else:Brb03Session.validate(packet, allow_fixed)
-        self._passive_decoder.pending.clear()
         try:
-            reply = self._session.request(packet, allow_fixed=allow_fixed, allow_control=allow_control)
+            reply = self._session.request(packet, allow_fixed=allow_fixed, allow_control=allow_control,
+                                          before_send=before_send)
+            if reply is None:
+                return None
+            self._brb03_timeout_streak = 0
             self.trace.event('matched_reply', command=f'0x{reply.command:02X}', payload=reply.payload.hex(' '),
                              tail=reply.tail, integrity=reply.checksum_kind)
             return reply
-        except Exception as error:
-            self.trace.error('request', error, command=f'0x{packet[2]:02X}')
-            # A timed-out reply has no sequence id; do not reuse this session.
-            self.disconnect()
+        except Brb03RxPending as error:
+            # Background temperature writes can be skipped. The poller already
+            # handles a missed sample without releasing a healthy connection.
+            if packet[2] == 0x07 and before_send is not None:
+                return None
+            if packet[2] == 0x25:
+                raise Brb03Session._tag_write_sent(TimeoutError(str(error)), False) from error
             raise
+        except (ValueError, InterruptedError):
+            raise
+        except Exception as error:
+            fatal = isinstance(error, (ConnectionError, BufferError)) or not self.connected
+            details = {}
+            if isinstance(error, TimeoutError):
+                fatal = fatal or disconnect_on_timeout
+                if not fatal:
+                    self._brb03_timeout_streak += 1
+                details.update(timeout_kept_alive=not fatal, timeout_streak=self._brb03_timeout_streak,
+                               write=bool(allow_fixed or allow_control))
+            self.trace.error('request', error, command=f'0x{packet[2]:02X}', **details)
+            if fatal:
+                self.disconnect()
+            raise
+        finally:
+            if self._session is not None:
+                if self.conn_type == 'usb':
+                    self._harvest_brb03_heartbeats()
+                self._harvest_brb03_unsolicited_pushes()
+
+    def _observe_temperature_state(self, command, payload):
+        """Apply current-state replies even if their caller later fails to finish."""
+        from .brb03_actions import _decode_snapshot
+        name = 'cooling' if command == 0x25 else 'decorative'
+        if payload is None:
+            if name == 'decorative':
+                self._commit_brb03_state(name, None, pushed=True)
+            elif (self.last_cooling or {}).get('mode') == 'curve':
+                # Wait for the next clean poll. Never publish the late response
+                # as a gear change or interfere with independent logo demand.
+                self._commit_brb03_state(name, None, invalidated=True)
+            return
+        try:
+            value = _decode_snapshot(name, payload)
+        except ValueError as error:
+            self._commit_brb03_state(name, None, invalidated=True)
+            self.trace.error('invalid_state_reply', error, command=f'0x{command:02X}')
+            return
+        self._commit_brb03_state(name, value)
+
+    def _harvest_brb03_unsolicited_pushes(self):
+        for frame in self._session.take_clean_pushes():
+            if frame.command in _PUSH_COMMANDS:
+                self._ingest_brb03_unsolicited_frame(frame, ignore_dirty=True)
+
+    def _harvest_brb03_heartbeats(self):
+        # Drained USB reports can be padded or contain several complete frames.
+        # Consume each heartbeat once so stale traffic cannot extend liveness.
+        pending = self._session.unsolicited
+        latest = None
+        for _ in range(len(pending)):
+            raw = pending.popleft()
+            if b'\x06' not in raw:
+                pending.append(raw)
+                continue
+            frames = wire.ReceiveBuffer().feed(raw)
+            retained = []
+            for frame in frames:
+                parsed = (wire.parse_heartbeat(frame.payload)
+                          if frame.command == 6 and frame.checksum_kind != 'invalid' else None)
+                if parsed is None:
+                    retained.append(frame.raw)
+                else:
+                    self._last_heartbeat, self._last_heartbeat_ts = frame, time.time()
+                    latest = parsed
+            if len(retained) == len(frames):
+                pending.append(raw)
+            else:
+                pending.extend(retained)
+        return latest
 
     def send_brb03_stream(self, packet, *, lock_timeout: float = 0.0) -> bool:
         """Send 0x15/0x16 stream packet non-blockingly without breaking the active session."""
@@ -346,13 +662,26 @@ class UnifiedDevice(Brb02Device):
         if value and value != '?': self.firmware = value
         return value
 
+    def _read_brb03_current(self, name, packet, decode):
+        revision = None
+
+        def remember_revision():
+            nonlocal revision
+            revision = self.brb03_push_revision(name)
+
+        reply = self.brb03_request(packet, before_send=remember_revision)
+        if revision is not None and revision != self.brb03_push_revision(name):
+            return getattr(self, 'last_' + name)
+        value = decode(reply.payload)
+        self._commit_brb03_state(name, value)
+        return value
+
     def get_cur_cooling(self):
         if self.model_id != 'BRB03':
             value = super().get_cur_cooling()
         else:
-            payload = self.brb03_request(wire.query(0x25)).payload
             from .brb03_cooling import decode
-            value = decode(payload)
+            return self._read_brb03_current('cooling', wire.query(0x25), decode)
         self.last_cooling = value
         return value
 
@@ -369,7 +698,11 @@ class UnifiedDevice(Brb02Device):
 
     def get_rgb_switch(self):
         if self.model_id == 'BRB03':
-            return bool(self.brb03_request(wire.query(0x11, 0)).payload[0])
+            def decode_switch(payload):
+                if payload not in (bytes([0]), bytes([1])):
+                    raise ValueError('RGB 开关状态未确认')
+                return bool(payload[0])
+            return self._read_brb03_current('rgb_on', wire.query(0x11, 0), decode_switch)
         return super().get_rgb_switch()
 
     def get_rgb_effect(self):
@@ -386,47 +719,94 @@ class UnifiedDevice(Brb02Device):
     def push_host_info(self, entries):
         if self.model_id != 'BRB03': return super().push_host_info(entries)
 
-    def _ingest_brb03_unsolicited_frame(self, frame):
+    @property
+    def logo_push_revision(self) -> int:
+        return self.brb03_push_revision('decorative')
+
+    def brb03_push_revision(self, name: str) -> int:
+        with self._push_lock:
+            return self._push_revisions.get(name, 0)
+
+    def commit_brb03_readback(self, name, value):
+        self._commit_brb03_state(name, value)
+
+    def _commit_brb03_state(self, name, value, *, pushed=False, invalidated=False):
+        # Single worker receives in wire order. Publish runs on the engine
+        # thread, so replace the cache and pending value together.
+        with self._push_lock:
+            setattr(self, 'last_' + name, value)
+            if name == 'decorative':
+                self.brb03_temperature_sync = bool(value and value['group'] == 0)
+            if pushed or invalidated:
+                self._push_revisions[name] = self._push_revisions.get(name, 0) + 1
+            if pushed:
+                self._pushed_events[name] = value
+            else:
+                self._pushed_events.pop(name, None)
+
+    def _ingest_brb03_unsolicited_frame(self, frame, *, ignore_dirty: bool = False):
+        # A timed-out query can arrive while the worker polls for heartbeats.
+        # Never publish it as a fresh physical-button event.
+        if not ignore_dirty and self._session is not None and self._session.quarantine_push(frame):
+            self._session.unsolicited.append(frame.raw)
+            return
         if frame.checksum_kind == 'invalid':
             if self._session is not None:
                 self._session.unsolicited.append(frame.raw)
             return
         cmd = frame.command
         payload = frame.payload
-        if cmd == 0x25 and len(payload) in (5, 15):
+        if cmd == 0x25:
             from .brb03_cooling import decode
             decoded = decode(payload)
             if decoded.get('mode') in ('fixed', 'curve'):
-                self.last_cooling = decoded
-                self._pushed_events.append(('cooling', decoded))
+                self._commit_brb03_state('cooling', decoded, pushed=True)
                 self.trace.event('device_push_sync', command='0x25',
                                  level=decoded.get('level'), mode=decoded.get('mode'))
                 return
+            self._observe_temperature_state(cmd, None)
         elif cmd == 0x13 and len(payload) == 8:
-            from . import brb03_actions
-            parsed = {'effect': payload[0], **brb03_actions._light(payload)}
-            self.last_rgb_effect = parsed
-            self._pushed_events.append(('rgb_effect', parsed))
+            from .brb03_actions import _rgb_effect
+            try:
+                parsed = _rgb_effect(payload)
+            except ValueError as error:
+                self.trace.error('device_push_sync', error, command='0x13')
+                return
+            self._commit_brb03_state('rgb_effect', parsed, pushed=True)
             self.trace.event('device_push_sync', command='0x13', effect=parsed['effect'])
             return
-        elif cmd == 0x29 and len(payload) == 9:
+        elif cmd == 0x29:
             from . import brb03_actions
+            try:
+                brb03_actions._check_logo_page(payload)
+            except ValueError as error:
+                self._commit_brb03_state('decorative', None, invalidated=True)
+                self.trace.error('device_push_sync', error, command='0x29')
+                return
             parsed = brb03_actions._light(payload, True)
-            self.last_decorative = parsed
-            self.brb03_temperature_sync = (parsed.get('group') == 0)
-            self._pushed_events.append(('decorative', parsed))
+            self._commit_brb03_state('decorative', parsed, pushed=True)
             self.trace.event('device_push_sync', command='0x29',
                              group=parsed.get('group'), slot=parsed.get('slot'))
+            return
+        elif cmd == 0x11 and len(payload) == 1 and payload[0] in (0, 1):
+            self._commit_brb03_state('rgb_on', bool(payload[0]), pushed=True)
+            return
+        elif cmd == 0x28:
+            from .brb03_actions import _gear_light
+            try:
+                parsed = _gear_light(payload)
+            except ValueError as error:
+                self.trace.error('device_push_sync', error, command='0x28')
+                return
+            self._commit_brb03_state('gear_light', parsed, pushed=True)
             return
         if self._session is not None:
             self._session.unsolicited.append(frame.raw)
 
     def pop_brb03_pushed_snapshot(self) -> dict:
-        snapshot = {}
-        while self._pushed_events:
-            key, val = self._pushed_events.popleft()
-            snapshot[key] = val
-        return snapshot
+        with self._push_lock:
+            snapshot, self._pushed_events = self._pushed_events, {}
+            return snapshot
 
     def poll_report(self, seconds=1.1):
         if self.model_id != 'BRB03':
@@ -442,7 +822,9 @@ class UnifiedDevice(Brb02Device):
             transport = self._t.transport
             frame = transport.last_heartbeat
             received = transport.last_heartbeat_at
-            if frame and received != getattr(self, '_ble_heartbeat_seen', None):
+            if (frame and received != getattr(self, '_ble_heartbeat_seen', None)
+                    and frame.command == 6 and frame.checksum_kind != 'invalid'
+                    and wire.parse_heartbeat(frame.payload) is not None):
                 self._ble_heartbeat_seen = received
                 if not getattr(transport, 'traces_notifications', False):
                     self.trace.frame('rx', frame.raw, layer='heartbeat')
@@ -465,15 +847,27 @@ class UnifiedDevice(Brb02Device):
                 finally:
                     self._session._lock.release()
         else:
-            deadline = time.monotonic()+min(seconds, .3)
+            nonblocking = seconds <= 0
+            deadline = time.monotonic() + min(seconds, .3)
             with self._session._lock:
-                while time.monotonic() < deadline:
-                    try: chunk = self._t.read(50)
+                self._harvest_brb03_heartbeats()
+                # A zero USB timeout means wait forever. Bound an immediate poll
+                # by both a 1 ms read and the number of already queued reports.
+                immediate_reads = 16 if nonblocking else 0
+                while immediate_reads > 0 or time.monotonic() < deadline:
+                    if nonblocking:
+                        immediate_reads -= 1
+                    try:
+                        chunk = self._t.read(1 if nonblocking else 50)
                     except Exception as error:
-                        if Brb03Session._timeout(error): continue
-                        raise
+                        if not Brb03Session._timeout(error):
+                            raise
+                        if nonblocking:
+                            break
+                        continue
                     for frame in self._passive_decoder.feed(chunk):
-                        if frame.command == 6 and len(frame.payload) == 4:
+                        if (frame.command == 6 and frame.checksum_kind != 'invalid'
+                                and wire.parse_heartbeat(frame.payload) is not None):
                             self._last_heartbeat, self._last_heartbeat_ts = frame, time.time()
                         else: self._ingest_brb03_unsolicited_frame(frame)
         if self._last_heartbeat and time.time()-self._last_heartbeat_ts < 3.5:

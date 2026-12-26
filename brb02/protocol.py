@@ -110,10 +110,8 @@ def parse_frame(rx: bytes) -> Optional[tuple[int, bytes]]:
     CK 恰为 0x00 时, 校验字节连同尾部填充一起被吃掉, LEN 超过剩余长度, 合法帧
     被整帧丢弃。现在直接在原始包上按 LEN 切帧, 不用 rstrip 决定载荷。
     尾字节歧义处理: 先按累加和自检 —— 对得上则尾字节是校验 (裁掉),
-    对不上则尾字节是数据 (保留)。⚠️ 设备→主机**命令应答**的尾字节其实是 CRC16-CCITT
-    低字节 (非累加和, 固件实证 2026-10-08), 故对命令应答本函数会**保留该字节** ——
-    这是有意为之 (各解析器按已知长度从头部读, 尾字节自然被忽略); 切勿"修"成裁掉,
-    否则 0x25 六字节简版应答会少一字节, 致 parse_cur_cooling 判长失败。"""
+    对不上则尾字节是数据 (保留)。设备→主机命令应答使用 CRC16-CCITT 的低字节。
+    CRC 低字节恰好等于累加和时也会被裁掉, 命令解析器应按实际载荷长度读取。"""
     if not rx or len(rx) < 4 or rx[0] != HEADER:
         return None
     ln = rx[1]
@@ -343,22 +341,30 @@ def parse_status_report(data: bytes) -> Optional[dict]:
 def parse_cur_cooling(data: bytes) -> Optional[dict]:
     """cmd 0x25 应答解析 (形态感知)。固件 `dec_1b87c.c case 0x25` 实证字段:
     头 3B = `[src][form][level]`, 之后按 form 分流:
-      form=0 (固定转速) → 追加 rpm16, 共 6B;  form=1 (智能变频) → 追加 12B 曲线锚点, 共 16B。
+      form=0 (固定转速) → 追加 rpm16, 5B;  form=1 (智能变频) → 追加 12B 曲线锚点, 15B。
+    CRC 字节可能由 parse_frame 保留, 此时长度分别为 6B / 16B。
     与 0x26 应答**完全同构** (0x26 = 读"指定档位", 0x25 = 读"当前档位")。
     ⚠️ 三个历史键名是误称, 保留仅为兼容: `mode`=参照源(0=CPU/1=GPU, 同 0x22/0x23)、
       `on`=**档位 1..4 (不是开关!)**、`percent`=CRC16-CCITT 尾字节(不是百分比)。
       新代码请用 `src` / `level` / `crc`。
     form=1 时**无独立 rpm 字段** → rpm 返回 None (绝不能把锚点字节当 rpm, 45076 案)。
     rpm 超出物理范围 (>4800) 一律视为解析失败置 None。"""
-    if len(data) < 6:
+    if len(data) < 5:
         return None
-    rpm = data[3] | (data[4] << 8) if len(data) == 6 else None
+    src, form, level = data[:3]
+    if form == 0 and len(data) in (5, 6):
+        rpm = data[3] | (data[4] << 8)
+        crc = data[5] if len(data) == 6 else None
+    elif form == 1 and len(data) in (15, 16):
+        rpm = None
+        crc = data[15] if len(data) == 16 else None
+    else:
+        return None
     if rpm is not None and rpm > 4800:
         rpm = None
-    src, form, level = data[0], data[1], data[2]
     return {'src': src, 'form': form, 'level': level,
             'mode': src, 'on': level,        # 兼容旧键名 (mode=参照源; on 实为档位 1..4)
-            'rpm': rpm, 'percent': data[-1], 'crc': data[-1]}
+            'rpm': rpm, 'percent': crc, 'crc': crc}
 
 
 def parse_firmware_version(data: bytes) -> str:
@@ -381,16 +387,16 @@ def parse_curve(data: bytes) -> Optional[list[tuple[int, int]]]:
 
 
 def parse_rgb_effect(data: bytes) -> Optional[dict]:
-    """cmd 0x13 应答 (9 字节数据): [模式][速度16LE][亮度][单彩][R][G][B][动态1B]。
+    """cmd 0x13 应答: [模式][速度16LE][亮度][单彩][R][G][B][可选尾字节]。
     字段语义 2026-10-02 USBPcap 抓官方软件实测。"""
-    if len(data) < 9:
+    if len(data) < 8:
         return None
     return {'mode': data[0],
             'speed': data[1] | (data[2] << 8),
             'brightness': data[3],
             'color_mode': data[4],
             'rgb': (data[5], data[6], data[7]),
-            'extra': data[8],
+            'extra': data[8] if len(data) > 8 else 0,
             'cfg': bytes(data[:5])}     # 配置头 5B (device.set_rgb_color 挡位灯回写依赖此键)
 
 

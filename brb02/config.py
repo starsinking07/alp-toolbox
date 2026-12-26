@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 from dataclasses import dataclass, field, asdict
 
@@ -26,6 +27,44 @@ ALL_OVERLAY_ITEMS = (
     'gpu_load', 'gpu_temp', 'gpu_power',
     'ram', 'vram', 'fan_rpm',
 )
+
+_THEME_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
+
+
+def valid_theme_id(value: object) -> bool:
+    return isinstance(value, str) and _THEME_ID.fullmatch(value) is not None
+
+
+ONBOARD_DEFAULT = ((35, 1000), (55, 1800), (70, 3000), (85, 4200))
+
+
+def onboard_points(points):
+    if not isinstance(points, (list, tuple)) or len(points) != 4:
+        raise ValueError('需要四个锚点')
+    result = []
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ValueError('锚点需要温度和转速')
+        t, rpm = point
+        if (type(t) is not int or type(rpm) is not int or
+                not 0 <= t <= 110 or not 0 <= rpm <= 4800 or
+                (result and (t <= result[-1][0] or rpm < result[-1][1]))):
+            raise ValueError('温度须在 0–110°C 严格递增，转速须在 0–4800 RPM 非递减')
+        result.append([t, rpm])
+    return result
+
+
+def estimate_onboard(points, temp):
+    if temp <= points[0][0]:
+        return points[0][1]
+    for (a, x), (b, y) in zip(points, points[1:]):
+        if temp <= b:
+            return round(x + (y - x) * (temp - a) / (b - a))
+    return points[-1][1]
+
+
+def button_onboard_default(index):
+    return [[t, rpm + index * 400] for t, rpm in DEFAULT_CURVE]
 
 
 @dataclass
@@ -63,6 +102,13 @@ class Config:
     fixed_rpm: int = 1200
     pre_curve_rpm: int = 0              # 档位记忆: 开启智能变频前的手动转速 (关闭后恢复)
     restore_on_start: bool = False
+    brb02_smart_engine: str = 'onboard'
+    brb02_onboard_curve_profiles: dict = field(default_factory=dict)
+    brb02_onboard_curve_active: str = '默认'
+    brb02_onboard_curve_enabled: bool = False
+    brb02_onboard_curve: list = field(default_factory=lambda: onboard_points(ONBOARD_DEFAULT))
+    brb02_onboard_curve_source: str = 'cpu'
+    brb02_onboard_curve_level: int = 4
     curve_enabled: bool = False
     curve: list = field(default_factory=lambda: [list(x) for x in DEFAULT_CURVE])
     curve_source: str = 'auto'          # auto/cpu/gpu
@@ -88,13 +134,12 @@ class Config:
     tec_hysteresis: float = 2.0         # 降档回落滞回 °C
     # ---- 物理按键控制模式 (0.1.10) ----
     # 档位由**设备物理按键**决定, 工具箱「跟随」而非覆盖。每档 (LV1-4) 独立配置:
-    #   mode='fixed' → 用该档的 rpm;  mode='curve' → 用该档**自己**的 curve (4 档曲线互不影响)。
-    # 开启后: ①档位自动化 (TEC 自动档位) 停用 (档位归设备) ②配置写进**设备档位槽**,
-    # 于是不开工具箱时设备自己也能按每档配置工作 (智能变频除外 —— 它要靠主机读 CPU/GPU 温度)。
+    # fixed 固定转速，onboard_curve 设备四点，curve 主机 19 点。切换跟随不批量写槽。
     button_follow_enabled: bool = False
     button_profiles: list = field(default_factory=lambda: [
-        {'mode': 'fixed', 'rpm': 1200, 'curve': [list(x) for x in DEFAULT_CURVE]}
-        for _ in range(4)])
+        {'mode': 'fixed', 'rpm': 1200, 'curve': [list(x) for x in DEFAULT_CURVE],
+         'onboard_curve': button_onboard_default(i), 'onboard_source': 'cpu'}
+        for i in range(4)])
     # 智能启停
     start_stop_enabled: bool = False
     start_stop_off_below: float = 45.0  # 低于此温度关风扇
@@ -147,6 +192,8 @@ class Config:
     param_slot3: str = 'cpu_load'
     # 散热器屏幕内容 (v3.21: 信息卡默认, 自定义图片是用户的选择)
     screen_mode: str = 'card'           # 'card'=信息卡(默认) | 'custom'=自定义图片
+    screen_param_push_ver: int = 4
+    screen_param_push: bool = True      # 1Hz 推送 0x07 实时温度参数页; 板载调速独立喂温
     screen_cards: bool = False          # 情境卡片 (v3.32): 默认关, 有需要的人在设置里开
     screen_card_auto: bool = False      # 自动上屏 (连接恢复 + 日期轮转); 默认关, 用户显式开启
     # 挡位预设
@@ -176,10 +223,12 @@ class Config:
     # ---- 系统电源与社区便捷能力 (0.2.2) ----
     sleep_quiet_enabled: bool = True        # Windows 睡眠/休眠前自动静音/释放连接，唤醒恢复
     sleep_rgb_off: bool = True              # 睡眠前自动关闭灯效（仅 Pro 生效）
-    github_mirror: str = 'direct'           # GitHub 更新/下载/扩展源: direct / ghfast / ghproxy_net / custom
+    github_mirror: str = 'direct'           # GitHub 更新/下载/扩展源: direct / jsdelivr / ghfast / custom
     github_mirror_custom: str = ''          # 自定义 HTTPS 镜像前缀
     resonance_avoid_min: int = 0            # 共振避让区下限 RPM (0=未设置)
     resonance_avoid_max: int = 0            # 共振避让区上限 RPM (0=未设置)
+    appearance_theme_id: str = ''
+    appearance_theme_overrides: dict = field(default_factory=dict)
 
     # ---- IO ----
     @classmethod
@@ -204,7 +253,16 @@ class Config:
             for k, v in data.items():
                 if hasattr(cfg, k):
                     setattr(cfg, k, v)
+            if 'brb02_smart_engine' not in data and cfg.curve_enabled:
+                cfg.brb02_smart_engine = 'host'
+            version = data.get('screen_param_push_ver')
+            migrate = not isinstance(version, int) or version < 4
+            if migrate:
+                cfg.screen_param_push = True
+                cfg.screen_param_push_ver = 4
             cfg._normalize()
+            if migrate:
+                cfg.save()
             return cfg
         except FileNotFoundError:
             cfg = cls()
@@ -228,6 +286,22 @@ class Config:
             cfg._normalize()
             return cfg
 
+    def use_onboard_profiles(self):
+        return self.brb02_onboard_curve_enabled or (
+            not self.curve_enabled and self.brb02_smart_engine == 'onboard')
+
+    def onboard_profile(self, name=None):
+        # 无名称时恢复上次成功应用的快照，不能从可编辑的方案库推断。
+        if name is None:
+            return dict(points=onboard_points(self.brb02_onboard_curve),
+                        source=self.brb02_onboard_curve_source, level=self.brb02_onboard_curve_level)
+        profile = self.brb02_onboard_curve_profiles.get(name)
+        if profile is None and name == '默认':
+            if not self.brb02_onboard_curve_profiles:
+                return self.onboard_profile()
+            return dict(points=onboard_points(ONBOARD_DEFAULT), source='cpu', level=4)
+        return profile
+
     def _normalize(self) -> None:
         """旧配置/手改 JSON 的容错归一: 非法值回默认, 结构修正 (防延迟爆炸)。"""
         def _clamp(v, lo, hi, dflt):
@@ -235,6 +309,38 @@ class Config:
                 return max(lo, min(hi, int(v)))
             except (TypeError, ValueError, OverflowError):
                 return dflt
+
+        try:
+            self.brb02_onboard_curve = onboard_points(self.brb02_onboard_curve)
+        except ValueError:
+            self.brb02_onboard_curve = onboard_points(ONBOARD_DEFAULT)
+        if self.brb02_onboard_curve_source not in ('cpu', 'gpu'):
+            self.brb02_onboard_curve_source = 'cpu'
+        if type(self.brb02_onboard_curve_level) is not int or self.brb02_onboard_curve_level not in range(1, 5):
+            self.brb02_onboard_curve_level = 4
+        if self.brb02_smart_engine not in ('host', 'onboard'):
+            self.brb02_smart_engine = 'onboard'
+        profiles = {}
+        if isinstance(self.brb02_onboard_curve_profiles, dict):
+            for name, data in self.brb02_onboard_curve_profiles.items():
+                if (not isinstance(name, str) or not name or name != name.strip()
+                        or not name.isprintable() or not isinstance(data, dict)):
+                    continue
+                level, source = data.get('level'), data.get('source')
+                if type(level) is not int or level not in range(1, 5) or source not in ('cpu', 'gpu'):
+                    continue
+                try:
+                    points = onboard_points(data.get('points'))
+                except ValueError:
+                    continue
+                profiles[name] = dict(points=points, level=level, source=source)
+        self.brb02_onboard_curve_profiles = profiles
+        if (not isinstance(self.brb02_onboard_curve_active, str)
+                or self.brb02_onboard_curve_active not in profiles):
+            self.brb02_onboard_curve_active = '默认'
+        self.brb02_onboard_curve_enabled = self.brb02_onboard_curve_enabled is True
+        if self.brb02_onboard_curve_enabled:
+            self.curve_enabled = self.button_follow_enabled = self.tec_auto_enabled = False
 
         self.fixed_rpm = _clamp(self.fixed_rpm, 0, 4800, 1200)
         self.pre_curve_rpm = _clamp(self.pre_curve_rpm, 0, 4800, 0)
@@ -253,6 +359,19 @@ class Config:
         self.appearance_background_blur = _clamp(self.appearance_background_blur, 0, 24, 0)
         self.appearance_soft_opacity = _clamp(self.appearance_soft_opacity, 0, 100, 80)
         self.appearance_liquid_opacity = _clamp(self.appearance_liquid_opacity, 0, 100, 28)
+        if not valid_theme_id(self.appearance_theme_id):
+            self.appearance_theme_id = ''
+        overrides = {}
+        if isinstance(self.appearance_theme_overrides, dict):
+            for theme_id, values in self.appearance_theme_overrides.items():
+                if not valid_theme_id(theme_id) or not isinstance(values, dict):
+                    continue
+                cleaned = {name: max(0, min(limit, values[name]))
+                           for name, limit in (('blur', 24), ('opacity', 100))
+                           if type(values.get(name)) is int}
+                if cleaned:
+                    overrides[theme_id] = cleaned
+        self.appearance_theme_overrides = overrides
         self.page_motion_preview = bool(self.page_motion_preview)
         self.motion_fast_mode = bool(self.motion_fast_mode)
         if self.rpm_trim_mode not in ('off', 'fixed', 'loop'):
@@ -303,8 +422,14 @@ class Config:
         for _p in self.button_profiles[:4]:
             _p = _p if isinstance(_p, dict) else {}
             _m = _p.get('mode')
+            try:
+                onboard = onboard_points(_p.get('onboard_curve'))
+            except ValueError:
+                onboard = button_onboard_default(len(_bp))
             _bp.append({
-                'mode': _m if _m in ('fixed', 'curve') else 'fixed',
+                'onboard_curve': onboard,
+                'onboard_source': 'gpu' if _p.get('onboard_source') == 'gpu' else 'cpu',
+                'mode': _m if _m in ('fixed', 'onboard_curve', 'curve') else 'fixed',
                 'rpm': _clamp(_p.get('rpm'), 0, 4800, 1200),
                 'curve': _san_curve(_p.get('curve')),
             })
@@ -374,16 +499,17 @@ class Config:
             self.presets = {}
         if self.conn_type not in ('usb', 'ble'):
             self.conn_type = 'usb'
-        if str(getattr(self, 'gpu_read_mode', 'auto')).strip().lower() not in ('auto', 'always', 'never'):
-            self.gpu_read_mode = 'auto'
-        else:
-            self.gpu_read_mode = str(self.gpu_read_mode).strip().lower()
+        grm = str(getattr(self, 'gpu_read_mode', 'auto')).strip().lower()
+        self.gpu_read_mode = grm if grm in ('auto', 'always', 'never') else 'auto'
+        csrc = str(getattr(self, 'curve_source', 'auto')).strip().lower()
+        self.curve_source = csrc if csrc in ('auto', 'cpu', 'gpu') else 'auto'
         if self.gpu_read_mode == 'never' and self.curve_source == 'gpu':
             self.curve_source = 'cpu'
         if self.image_fit not in ('stretch', 'cover'):
             self.image_fit = 'stretch'
         if self.screen_mode not in ('card', 'custom'):
             self.screen_mode = 'card'
+        self.screen_param_push = bool(getattr(self, 'screen_param_push', True))
         if self.titlebar_btn not in ('thin', 'normal'):
             self.titlebar_btn = 'thin'
         # 性能浮窗字段归一化
@@ -424,9 +550,8 @@ class Config:
                 if isinstance(name, str) and name.strip())))
         self.sleep_quiet_enabled = bool(self.sleep_quiet_enabled)
         self.sleep_rgb_off = bool(self.sleep_rgb_off)
-        from brb02.github_mirror import MIRROR_MODES, validate_mirror_prefix
-        mode = str(getattr(self, 'github_mirror', 'direct') or 'direct').strip().lower()
-        self.github_mirror = mode if mode in MIRROR_MODES else 'direct'
+        from brb02.github_mirror import normalize_mirror_mode, validate_mirror_prefix
+        self.github_mirror = normalize_mirror_mode(getattr(self, 'github_mirror', 'direct'))
         self.github_mirror_custom = validate_mirror_prefix(getattr(self, 'github_mirror_custom', ''))
         r_min = _clamp(getattr(self, 'resonance_avoid_min', 0), 0, 4800, 0)
         r_max = _clamp(getattr(self, 'resonance_avoid_max', 0), 0, 4800, 0)

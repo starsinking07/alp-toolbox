@@ -182,6 +182,7 @@ class Brb03SceneController:
             self._saved_rgb_effect = None
 
     def _enqueue_profile(self, cfg, prof: dict, dev_state: dict) -> None:
+        self._restore_attempts = 0
         self._pending_steps.clear()
         scheme = str(prof.get('scheme') or '').strip()
         rpm = int(prof.get('rpm', 0) or 0)
@@ -225,7 +226,13 @@ class Brb03SceneController:
         if result.get('action') != self._pending_steps[0][0]:
             return
         self._restore_request = None
-        if result.get('verified') is True:
+        if result.get('uncertain_write') is True:
+            self._pending_steps.clear()
+            self._restoring = False
+            self._scene_applied = False
+            self._restore_attempts = _MAX_RESTORE_ATTEMPTS
+            self._log('[BRB03 情景] 恢复写入超时或异常，结果未确认，已停止自动重试，请刷新核对设备状态')
+        elif result.get('verified') is True:
             self._finish_restore_step()
         elif self._restore_attempts < _MAX_RESTORE_ATTEMPTS:
             self._log('[BRB03 情景] 恢复回读未通过，保留原配置并等待重试')
@@ -247,7 +254,8 @@ class Brb03SceneController:
                 self.reset()
             return None
 
-        if self._restore_request is not None:
+        # A pending manual readback can supersede the last physical push.
+        if busy or self._restore_request is not None:
             return None
 
         cfg = self._get_config()
@@ -294,7 +302,7 @@ class Brb03SceneController:
                         self._saved_rgb_effect = None
                         self._restoring = False
 
-        if busy or not self._pending_steps:
+        if not self._pending_steps:
             return None
         if self._restoring and self._restore_attempts >= _MAX_RESTORE_ATTEMPTS:
             return None

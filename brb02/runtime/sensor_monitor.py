@@ -15,6 +15,7 @@ import time
 from PySide6.QtCore import QCoreApplication, QTimer
 from PySide6.QtNetwork import QLocalSocket
 
+from brb02.temps import _cached_driver_info
 from . import ROLE_SENSOR, trim_process_working_set
 from .dgpu_guard import (
     DgpuSleepGuard,
@@ -71,6 +72,7 @@ class RemoteTelemetry:
         self.vram_total_gb: float | None = None
         self.is_admin: bool = False
         self.pawnio_version: str | None = None
+        self.pawnio_service: dict | None = None
         self.lhm_version: str = ''
         self.lhm_error: str = ''
         self.runtime_file_status: dict = {}
@@ -113,6 +115,14 @@ class RemoteTelemetry:
                 'disk_active': self.disk_active,
             }
 
+    def driver_info(self) -> dict:
+        with self._lock:
+            return {
+                **_cached_driver_info(self),
+                'runtimeFiles': self.runtime_file_status,
+                'runtimeTraceback': self.runtime_traceback or None,
+            }
+
     def apply_packet(self, data: dict):
         if not isinstance(data, dict):
             return
@@ -142,6 +152,9 @@ class RemoteTelemetry:
                 self.is_admin = bool(data.get('is_admin'))
             if 'pawnio_version' in data:
                 self.pawnio_version = data.get('pawnio_version')
+            if 'pawnio_service' in data:
+                service = data['pawnio_service']
+                self.pawnio_service = service.copy() if isinstance(service, dict) else None
             if 'lhm_version' in data:
                 self.lhm_version = str(data.get('lhm_version') or '')
             if 'lhm_error' in data:
@@ -185,6 +198,7 @@ class _SimSensorSource:
             'gpu_source': 'simulated' if poll_gpu else gpu_state,
             'gpu_read_state': gpu_state,
             'cpu_reason': None,
+            'pawnio_service': None,
             'cpu_load': 20.0,
             'gpu_load': 15.0 if poll_gpu else None,
             'ram': 25.0,
@@ -244,6 +258,7 @@ class _LiveSensorSource:
             'vram_total_gb': load.get('vram_total_gb') if poll_gpu else None,
             'is_admin': bool(getattr(r, 'is_admin', False)),
             'pawnio_version': getattr(r, 'pawnio_version', None),
+            'pawnio_service': getattr(r, 'pawnio_service', None),
             'lhm_version': str(getattr(r, 'lhm_version', '') or ''),
             'lhm_error': str(getattr(r, 'lhm_error', '') or ''),
             'runtime_file_status': getattr(r, 'runtime_file_status', {}) or {},

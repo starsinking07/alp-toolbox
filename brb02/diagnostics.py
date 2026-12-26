@@ -19,13 +19,19 @@ def is_preview_version(version: str) -> bool:
     return version.endswith('-Preview')
 
 
-APP_VERSION = '0.2.3-beta-v1'
+APP_VERSION = '0.2.3-beta-1226'
 IS_PREVIEW_BUILD = is_preview_version(APP_VERSION)
-BUILD_ID = '20261202-v0.2.3-beta-v1-r3-audit-recheck-fix'
+BUILD_ID = '20261226-v0.2.3-beta-1226-ai-assistant-and-clean-layout'
 # Only the dedicated BRB03 candidate overrides these two build flags.
 BRB03_LOGO_WRITES_ENABLED = True
 BRB03_RETEST_ENABLED = False
-BUILD_LABEL = 'v0.2.3 Beta v1（UI 精装、双机型协议、上屏与双轮复检修复版）'
+BUILD_LABEL = 'v0.2.3-beta-1226 测试版'
+
+# On Windows, platform.win32_ver() can fall back to a registry read.
+_OS_INFO = {
+    'os': platform.system(), 'osBuild': f'{platform.release()} {platform.version()}',
+    'machine': platform.machine(), 'windowsVersion': list(platform.win32_ver()),
+}
 
 
 def _json(value):
@@ -53,9 +59,8 @@ def export_diagnostics(cfg, worker, log_text: str, out_path: str,
         'schemaVersion': 2, 'appName': 'Alp 工具箱', 'version': APP_VERSION,
         'buildId': BUILD_ID, 'buildLabel': BUILD_LABEL,
         'generatedAt': datetime.now().astimezone().isoformat(timespec='seconds'),
-        'os': platform.system(), 'osBuild': f'{platform.release()} {platform.version()}',
-        'machine': platform.machine(), 'pythonBits': 64 if sys.maxsize>2**32 else 32,
-        'python': sys.version, 'windowsVersion': list(platform.win32_ver()),
+        **_OS_INFO, 'pythonBits': 64 if sys.maxsize>2**32 else 32,
+        'python': sys.version,
         'installType': 'exe' if getattr(sys, 'frozen', False) else 'source',
         'deviceModel': identity['model'], 'deviceName': identity['device_name'],
         'privacyNote': '包含设备蓝牙地址、原始协议记录、配置及本机文件路径；公开分享前请检查。',
@@ -95,7 +100,8 @@ def export_diagnostics(cfg, worker, log_text: str, out_path: str,
         'gpuTempReason': getattr(t, 'gpu_temp_reason', None),
         'cpuTemp': t.cpu, 'gpuTemp': t.gpu, 'cpuPower': t.cpu_power, 'gpuPower': t.gpu_power,
         'cpuName': t.cpu_name, 'gpuName': t.gpu_name, 'isAdmin': getattr(t, 'is_admin', None),
-        'pawnioVersion': getattr(t, 'pawnio_version', None), 'lhmVersion': getattr(t, 'lhm_version', ''),
+        'pawnioVersion': getattr(t, 'pawnio_version', None),
+        'pawnioService': getattr(t, 'pawnio_service', None), 'lhmVersion': getattr(t, 'lhm_version', ''),
         'cpuReason': getattr(t, 'cpu_reason', None), 'lhmError': getattr(t, 'lhm_error', '') or None,
         'officialStartupCleanup':getattr(worker,'official_cleanup_report',None),
         'historySamples': len(worker.history),

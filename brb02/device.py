@@ -7,7 +7,8 @@ import time
 from typing import Optional
 
 from . import protocol
-from .transport_usb import TransportUSB, find_device
+from .device_trace import TracedTransport
+from .transport_usb import PKT_SIZE, TransportUSB, find_device
 
 # ---- 屏幕上传的时限 (2026-10-23 v0.1.17) ----
 # 事故: 开「稳定模式」(0xC6 流控) 上屏时设备中途不再回 C6, 而流控分支每块最多等 10s 且
@@ -61,6 +62,7 @@ class Brb02Device:
         self.ble_address = None             # 上次 BLE 连接地址 (自动重连用)
         self._t = None
         self._lock = threading.Lock()
+        self._last_rx_status = None        # (当前 transport, 单调时间, 0x06 状态)
         self.firmware = ''
         self._rgb_cfg_head = None           # 0x12 写颜色所需的配置头 (GET 0x13 前 5 字节)
         self._rgb_cfg_ts = 0.0
@@ -107,12 +109,14 @@ class Brb02Device:
         return True
 
     def disconnect(self):
-        if self._t:
+        with self._lock:
+            transport, self._t = self._t, None
+            self._last_rx_status = None
+        if transport is not None:
             try:
-                self._t.close()
+                transport.close()
             except Exception:
                 pass
-            self._t = None
 
     @property
     def connected(self):
@@ -129,17 +133,74 @@ class Brb02Device:
     # ---- 底层 ----
     def _send(self, frame: bytes, wait_s: float = 0.45, max_rx: int = 6) -> list:
         """发送并收集应答。USB 通道会补零到 65 字节; BLE 直接发帧本身。"""
-        if self._t is None:      # 未连接 (启动初期/断线) 时静默忽略, 防止 None.write 崩溃
+        return self._send_on_transport(self._t, frame, wait_s, max_rx)
+
+    def _send_on_transport(self, transport, frame: bytes, wait_s: float, max_rx: int) -> list:
+        """把一次事务绑定到调用方选中的连接。"""
+        if transport is None:
             return []
         with self._lock:
-            self._t.write(frame)
+            if transport is not self._t:
+                return []
+            audio = frame[2:3] == b'\x15'
+            if audio and (not self._drain_before_audio(transport) or transport is not self._t):
+                return []
+            written = transport.write(frame)
+            if audio:
+                underlying = transport.transport if isinstance(transport, TracedTransport) else transport
+                usb = isinstance(underlying, TransportUSB) or hasattr(underlying, 'usb_addr')
+                if written is None or written < (PKT_SIZE if usb else len(frame)):
+                    return []
+                return self._read_until_reply(transport, 0x15, wait_s, max_rx)
+            # 在底层识别此查询，沿用 UnifiedDevice 和调用方的 _send 签名。
+            if frame == protocol.get_cur_cooling():
+                return self._read_until_reply(transport, protocol.Cmd.GET_CUR_COOLING_CONFIG,
+                                              wait_s, max_rx)
             time.sleep(wait_s)
-            rxs = self._t.read_all(int(wait_s * 400), max_rx)
+            raws = transport.read_all(int(wait_s * 400), max_rx)
+            return [parsed for raw in raws if (parsed := self._parse_rx(transport, raw))]
+
+    def _parse_rx(self, transport, raw: bytes) -> tuple[int, bytes] | None:
+        parsed = protocol.parse_frame(raw)
+        if parsed and parsed[0] == protocol.Cmd.SYSTEM_INFO_REPORT:
+            status = protocol.parse_status_report(parsed[1])
+            if status is not None and transport is self._t:
+                self._last_rx_status = (transport, time.monotonic(), status)
+        return parsed
+
+    def _drain_before_audio(self, transport) -> bool:
+        """丢弃积压的旧应答，保留期间读到的心跳。"""
+        for _ in range(32):
+            try:
+                raw = transport.read(1)
+            except Exception as error:
+                if _is_read_timeout(error):
+                    return True
+                raise
+            self._parse_rx(transport, raw)
+        # 未读到队列尾，留给下一拍继续清理。
+        return False
+
+    def _read_until_reply(self, transport, expect_cmd: int, wait_s: float, max_rx: int) -> list:
+        """在同一笔收发事务内等待目标应答，空读仅消耗时间预算。"""
+        if max_rx <= 0:
+            return []
+        deadline = time.monotonic() + wait_s + min(0.20, wait_s * 0.4)
         out = []
-        for rx in rxs:
-            p = protocol.parse_frame(rx)
-            if p:
-                out.append(p)
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                raw = transport.read(min(20, max(1, round(remaining * 1000))))
+            except Exception as error:
+                if _is_read_timeout(error):
+                    continue
+                break
+            parsed = self._parse_rx(transport, raw)
+            if parsed:
+                if parsed[0] == expect_cmd:
+                    out.append(parsed)
+                    break
+                if len(out) < max_rx - 1:
+                    out.append(parsed)
         return out
 
     # ---- 状态 ----
@@ -150,24 +211,44 @@ class Brb02Device:
         ⚠️ 2026-10-11: 窗口默认值从 0.6 提到 1.1 —— 实测上报周期是 **1000ms**(旧文档
         写的 500ms 是错的), 窗口短于一个周期就必然周期性漏帧, 调用方会把 None 误判成断线。
         """
-        t0 = time.time()
-        last = None
-        while time.time() - t0 < seconds:
+        start = time.monotonic()
+        deadline = start + seconds
+        transport = self._t
+        if transport is None:
+            return None
+        # 诊断锁和观察者可能等待。只把实际读和心跳缓存放在设备锁内。
+        trace = transport.trace if isinstance(transport, TracedTransport) else None
+        reader = transport.transport if trace is not None else transport
+        while time.monotonic() < deadline:
             try:
                 with self._lock:
-                    rx = self._t.read(300)
-            except Exception as e:
-                # 读超时属常态 (设备 1000ms 才推一个周期): 吃满窗口继续等, 其他异常才中断 (审计 G16)
-                # ⚠️ 判据用 _is_read_timeout: 旧写法对 pyusb 的 USBTimeoutError 全部失效 (2026-10-08 修)
-                if _is_read_timeout(e):
-                    continue
-                break
-            p = protocol.parse_frame(bytes(rx))
-            if p and p[0] == protocol.Cmd.SYSTEM_INFO_REPORT:
-                d = protocol.parse_status_report(p[1])
-                if d:
-                    last = d
-        return last
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or transport is not self._t:
+                        break
+                    rx = reader.read(min(25, max(1, round(remaining * 1000))))
+                    self._parse_rx(transport, bytes(rx))
+            except Exception as error:
+                timed_out = _is_read_timeout(error)
+                if trace is not None:
+                    if timed_out:
+                        with trace._lock:
+                            trace.counts['read_timeouts'] += 1
+                    else:
+                        trace.error('read', error)
+                if not timed_out:
+                    break
+            else:
+                if trace is not None and not getattr(reader, 'traces_notifications', False):
+                    trace.frame('rx', rx)
+            finally:
+                # 给已等待的写线程机会，避免轮询线程立即抢回锁。
+                time.sleep(0.001)
+        # An in-flight command may still be collecting a heartbeat from this window.
+        with self._lock:
+            latest = self._last_rx_status
+            if latest is not None and latest[0] is transport is self._t and latest[1] >= start:
+                return latest[2].copy()
+        return None
 
     def set_on_off_vector(self, smart_startstop: bool, power_on: bool) -> dict | None:
         """写 0x02 开关向量 (智能启停 + 通电自启) 并 0x03 回读确认。

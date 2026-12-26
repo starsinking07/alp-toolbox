@@ -337,14 +337,20 @@ class PreviewWorker(QObject):
         self.deviceSwitchesChanged.emit(switches)
 
     def set_rgb(self, enabled):
+        if not self.device.connected:
+            return False
         self.device.rgb_on = bool(enabled)
+        return True
 
     def get_rgb_switch(self):
         return self.device.rgb_on if self.device.connected else None
 
     def set_lighting(self, mode, speed, brightness, color_mode, rgb, color_option=None):
+        if not self.device.connected:
+            return False
         mode = mode if color_option is None else (mode & 0xf) | (color_option << 4)
         self.device.lighting = dict(mode=mode, speed=speed, brightness=brightness, color_mode=color_mode, rgb=rgb)
+        return True
 
     def get_lighting(self):
         return self.device.lighting.copy() if self.device.connected else None

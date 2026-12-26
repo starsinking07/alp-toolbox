@@ -34,7 +34,7 @@ def digest(path: Path) -> str:
 
 def _numeric_file_version(version: str) -> tuple[int, int, int, int]:
     match = re.fullmatch(
-        r'(\d+)\.(\d+)\.(\d+)(?:-(?:beta(?:-v(\d+))?|release)(?:-Preview)?|-Preview)?',
+        r'(\d+)\.(\d+)\.(\d+)(?:-(?:beta(?:-v?(\d+))?|release)(?:-Preview)?|-Preview)?',
         version,
     )
     if match is None:
@@ -370,10 +370,11 @@ def main():
 
     portable_root = f'Alp-toolbox-portable-v{APP_VERSION}'
     doc_inputs = [
+        (ROOT / 'docs' / '便携版使用说明.txt', '便携版使用说明.txt'),
         (ROOT / 'README.md', 'README.md'),
         (ROOT / 'PRIVACY.md', 'PRIVACY.md'),
         (ROOT / 'LICENSE', 'LICENSE'),
-        (ROOT / 'docs' / 'releases' / f'RELEASE-NOTES-v{APP_VERSION}.md', 'RELEASE-NOTES.md'),
+        (ROOT / f'RELEASE-NOTES-v{APP_VERSION}.md', 'RELEASE-NOTES.md'),
     ]
     with zipfile.ZipFile(portable_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for file_path in sorted(bundle.rglob('*')):

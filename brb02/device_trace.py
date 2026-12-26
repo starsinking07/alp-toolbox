@@ -110,6 +110,8 @@ class TracedTransport:
         self.trace.frame('tx', data)
         try: return getattr(self.transport, method)(data, *args, **kwargs)
         except Exception as error:
+            if getattr(error, 'brb03_write_sent', None) is False:
+                self.trace.event('tx_aborted', command=f'0x{data[2]:02X}', sent=False)
             self.trace.error('write', error)
             raise
 

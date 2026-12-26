@@ -12,7 +12,11 @@ GPU 走 NVAPI 不受影响 (用户反馈"CPU 温度不显示"的真因)。
 """
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
+import ntpath
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -28,26 +32,251 @@ REASON_NO_PAWNIO = 'no_pawnio'        # PawnIO 驱动未安装
 REASON_DRIVER = 'driver'              # 驱动已装但读不到 (被拦截 / 未生效)
 REASON_LHM = 'lhm_load'               # LHM 程序集加载失败
 
+_PAWNIO_PROBE_INTERVAL = 5.0
+_SERVICE_STATES = {1: 'stopped', 2: 'start_pending', 3: 'stop_pending', 4: 'running', 7: 'paused'}
+_SERVICE_START_TYPES = {0: 'boot', 1: 'system', 2: 'auto', 3: 'demand', 4: 'disabled'}
+_PAWNIO_REPAIR_LOCK = threading.Lock()
+_PAWNIO_REPAIR_BUSY = '正在安装/重装 PawnIO，请等待本次完成。'
+_PAWNIO_MUTEX_NAME = 'Local\\AlpToolboxPawnIOAction'
+_ERROR_SUCCESS_REBOOT_REQUIRED = 3010
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_ABANDONED = 0x00000080
+_WAIT_TIMEOUT = 0x00000102
+
+
+class _ServiceStatus(ctypes.Structure):
+    _fields_ = [(name, wintypes.DWORD) for name in (
+        'dwServiceType', 'dwCurrentState', 'dwControlsAccepted', 'dwWin32ExitCode',
+        'dwServiceSpecificExitCode', 'dwCheckPoint', 'dwWaitHint',
+    )]
+
 
 def _is_admin() -> bool:
     try:
-        import ctypes
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
 
 
+def _pawnio_setup_path() -> str | None:
+    """Locate the installer shipped with the bundle or source tree."""
+    candidates = []
+    base = getattr(sys, '_MEIPASS', None)
+    if base:
+        candidates.append(os.path.join(base, 'assets', 'PawnIO_setup.exe'))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates.append(os.path.join(root, 'installer', 'pawnio', 'PawnIO_setup.exe'))
+    return next((path for path in candidates if os.path.isfile(path)), None)
+
+
+def _acquire_pawnio_mutex():
+    """Acquire a non-blocking cross-process mutex on Windows; returns (acquired, handle)."""
+    if os.name != 'nt':
+        return True, None
+    try:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.CreateMutexW(None, False, _PAWNIO_MUTEX_NAME)
+        if not handle:
+            return True, None
+        wait = kernel32.WaitForSingleObject(handle, 0)
+        if wait in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
+            return True, handle
+        kernel32.CloseHandle(handle)
+        if wait == _WAIT_TIMEOUT:
+            return False, None
+        return True, None
+    except Exception:
+        return True, None
+
+
+def _release_pawnio_mutex(handle) -> None:
+    if not handle or os.name != 'nt':
+        return
+    try:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+        kernel32.ReleaseMutex.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        try:
+            kernel32.ReleaseMutex(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _repair_pawnio_driver(exe: str, *, action: str = 'repair', runner=None,
+                          is_admin_fn=None) -> tuple[bool, str]:
+    """Run one PawnIO action under the shared install and repair lock."""
+    from .logbuf import LOGBUF
+
+    if action not in ('install', 'repair'):
+        return False, '未知的 PawnIO 操作。'
+    if not _PAWNIO_REPAIR_LOCK.acquire(blocking=False):
+        return False, _PAWNIO_REPAIR_BUSY
+    mutex_handle = None
+    try:
+        acquired, mutex_handle = _acquire_pawnio_mutex()
+        if not acquired:
+            return False, _PAWNIO_REPAIR_BUSY
+        if not (is_admin_fn or _is_admin)():
+            return False, '请以管理员身份重启工具箱，再安装或重装 PawnIO。'
+        run = runner or subprocess.run
+        hint = '请检查杀毒软件、Windows 安全中心或内核反作弊是否拦截了 PawnIO。'
+        steps = [('安装', '-install')]
+        if action == 'repair':
+            steps.insert(0, ('卸载', '-uninstall'))
+        for step, option in steps:
+            try:
+                result = run([exe, option, '-silent'], timeout=30,
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            except subprocess.TimeoutExpired:
+                failure = f'{step}超时（30 秒）'
+            except OSError as error:
+                failure = f'{step}无法启动（{error}）'
+            else:
+                LOGBUF.write(f'[PawnIO] {step}退出码={result.returncode}')
+                if result.returncode == 0:
+                    continue
+                if result.returncode == _ERROR_SUCCESS_REBOOT_REQUIRED:
+                    if option == '-uninstall':
+                        return True, '旧版 PawnIO 已标记卸载，需要重启电脑释放占用。重启后请再次打开工具箱，点击顶部提示完成重新安装。'
+                    return True, 'PawnIO 已安装完成，需要重启电脑后生效。'
+                return False, f'{step}失败（退出码 {result.returncode}）。{hint}'
+            LOGBUF.write(f'[PawnIO] {failure}')
+            return False, f'{failure}。{hint}'
+        operation = '重装' if action == 'repair' else '安装'
+        return True, f'PawnIO 已{operation}完成，请完全退出工具箱再重开。若仍无读数，请重启电脑。'
+    finally:
+        _release_pawnio_mutex(mutex_handle)
+        _PAWNIO_REPAIR_LOCK.release()
+
+
 def _pawnio_version() -> str | None:
-    """PawnIO 已安装则返回版本号 (LHM 0.9.6 读 AMD SMU 必需)。"""
+    """无卸载登记返回 None，已登记但没有可读版本返回空字符串。"""
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
                             r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO') as k:
-            return str(winreg.QueryValueEx(k, 'DisplayVersion')[0])
-    except FileNotFoundError:
-        return None
+            try:
+                return str(winreg.QueryValueEx(k, 'DisplayVersion')[0] or '').strip()
+            except OSError:
+                return ''
     except Exception:
         return None
+
+
+def _query_pawnio_scm(result: dict) -> None:
+    advapi = ctypes.windll.advapi32
+    advapi.OpenSCManagerW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+    advapi.OpenSCManagerW.restype = wintypes.HANDLE
+    advapi.OpenServiceW.argtypes = (wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD)
+    advapi.OpenServiceW.restype = wintypes.HANDLE
+    advapi.QueryServiceStatus.argtypes = (wintypes.HANDLE, ctypes.POINTER(_ServiceStatus))
+    advapi.QueryServiceStatus.restype = wintypes.BOOL
+    advapi.CloseServiceHandle.argtypes = (wintypes.HANDLE,)
+    advapi.CloseServiceHandle.restype = wintypes.BOOL
+
+    scm = advapi.OpenSCManagerW(None, None, 0x0001)  # SC_MANAGER_CONNECT
+    if not scm:
+        raise OSError(f'OpenSCManagerW (WinError {ctypes.GetLastError()})')
+    try:
+        service = advapi.OpenServiceW(scm, 'PawnIO', 0x0004)  # SERVICE_QUERY_STATUS
+        if not service:
+            code = ctypes.GetLastError()
+            if code == 1060:  # ERROR_SERVICE_DOES_NOT_EXIST
+                result['state'] = 'missing'
+                return
+            raise OSError(f'OpenServiceW (WinError {code})')
+        try:
+            result['serviceExists'] = True
+            status = _ServiceStatus()
+            if not advapi.QueryServiceStatus(service, ctypes.byref(status)):
+                raise OSError(f'QueryServiceStatus (WinError {ctypes.GetLastError()})')
+            result['state'] = _SERVICE_STATES.get(status.dwCurrentState, 'unknown')
+        finally:
+            advapi.CloseServiceHandle(service)
+    finally:
+        advapi.CloseServiceHandle(scm)
+
+
+def _pawnio_driver_path(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    path = ntpath.expandvars(value.strip().strip('"')).replace('/', '\\')
+    if path.startswith(('\\??\\', '\\\\?\\')):
+        path = path[4:]
+    relative = path.lstrip('\\')
+    if relative.lower().startswith(('systemroot\\', 'system32\\')):
+        root = os.environ.get('SystemRoot') or os.environ.get('windir')
+        if not root:
+            return None
+        if relative.lower().startswith('systemroot\\'):
+            relative = relative.split('\\', 1)[1]
+        path = ntpath.join(root, relative)
+    return ntpath.normpath(path) if ntpath.isabs(path) else None
+
+
+def _registry_value(winreg, key, name):
+    try:
+        return winreg.QueryValueEx(key, name)[0]
+    except FileNotFoundError:
+        return None
+
+
+def _pawnio_service_status() -> dict:
+    """Read PawnIO status and driver metadata using query-only access."""
+    result = {'state': 'unknown', 'startType': 'unknown', 'serviceExists': False,
+              'driverExists': None, 'error': None}
+    if os.name != 'nt':
+        return result
+
+    errors = []
+    try:
+        _query_pawnio_scm(result)
+    except Exception as error:
+        result['state'] = 'error'
+        errors.append(f'SCM: {error}')
+
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r'SYSTEM\CurrentControlSet\Services\PawnIO') as key:
+            result['serviceExists'] = True
+            start = _registry_value(winreg, key, 'Start')
+            result['startType'] = _SERVICE_START_TYPES.get(start, 'unknown')
+            path = _pawnio_driver_path(_registry_value(winreg, key, 'ImagePath'))
+            if path:
+                result['driverExists'] = os.path.isfile(path)
+    except FileNotFoundError:
+        result['startType'] = 'missing'
+    except Exception as error:
+        errors.append(f'Registry: {error}')
+    result['error'] = ' | '.join(errors) or None
+    return result
+
+
+def _cached_driver_info(t) -> dict:
+    """Driver fields shared by the local reader and cached runtime mirrors."""
+    service = getattr(t, 'pawnio_service', None)
+    return {
+        'isAdmin': getattr(t, 'is_admin', None),
+        'pawnioVersion': getattr(t, 'pawnio_version', None),
+        'pawnioService': service.copy() if service is not None else None,
+        'lhmVersion': getattr(t, 'lhm_version', ''),
+        'cpuOk': getattr(t, 'cpu_ok', False),
+        'cpuReason': getattr(t, 'cpu_reason', None),
+        'gpuTempSource': getattr(t, 'gpu_temp_source', None),
+        'gpuTempReason': getattr(t, 'gpu_temp_reason', None),
+        'lhmError': getattr(t, 'lhm_error', '') or None,
+    }
 
 
 def _default_lhm_dir() -> str:
@@ -100,7 +329,11 @@ class TempReader:
         # (v0.1.16 实机日志出现过"管理员=True | 原因=no_admin"的自相矛盾行)。
         self.cpu_reason: str | None = REASON_INIT
         self.is_admin = _is_admin()
-        self.pawnio_version = _pawnio_version()
+        self.pawnio_version: str | None = None
+        self.pawnio_service: dict | None = None
+        self._pawnio_registered = False
+        self._pawnio_probe_due = 0.0
+        self._refresh_pawnio()
         self.lhm_version = ''
         self.lhm_error = ''
         self.runtime_file_status = {}
@@ -155,29 +388,29 @@ class TempReader:
         with self._lock:
             return self.cpu, self.gpu
 
-    def _cpu_fail_reason(self) -> str:
-        """CPU 温度读不到时, 判定到底卡在哪一层 (提权 / 驱动缺失 / 驱动被拦截)。
+    def _refresh_pawnio(self) -> None:
+        if self.pawnio_service is None or time.monotonic() >= self._pawnio_probe_due:
+            version = _pawnio_version()
+            self.pawnio_version = version or None
+            self._pawnio_registered = version is not None
+            self.pawnio_service = _pawnio_service_status()
+            self._pawnio_probe_due = time.monotonic() + _PAWNIO_PROBE_INTERVAL
 
-        每秒重判一次, 用户中途装好 PawnIO 或改用管理员启动都能自动恢复。
-        """
+    def _cpu_fail_reason(self) -> str:
+        """CPU 温度读不到时，按权限、卸载登记和服务状态归类。"""
         self.is_admin = _is_admin()
+        self._refresh_pawnio()
         if not self.is_admin:
             return REASON_NO_ADMIN
-        self.pawnio_version = _pawnio_version()
-        return REASON_DRIVER if self.pawnio_version else REASON_NO_PAWNIO
+        if self._pawnio_registered or self.pawnio_service['serviceExists'] or self.pawnio_service.get('error'):
+            return REASON_DRIVER
+        return REASON_NO_PAWNIO
 
     def driver_info(self) -> dict:
         """驱动层状态 (诊断包用): 一眼看出是权限、驱动还是程序集的问题。"""
         with self._lock:
             return {
-                'isAdmin': self.is_admin,
-                'pawnioVersion': self.pawnio_version,
-                'lhmVersion': self.lhm_version,
-                'cpuOk': self.cpu_ok,
-                'cpuReason': self.cpu_reason,
-                'gpuTempSource': self.gpu_temp_source,
-                'gpuTempReason': self.gpu_temp_reason,
-                'lhmError': self.lhm_error or None,
+                **_cached_driver_info(self),
                 'runtimeFiles': self.runtime_file_status,
                 'runtimeTraceback': self.runtime_traceback or None,
             }
@@ -192,33 +425,32 @@ class TempReader:
                 self._loop()
                 return                       # _loop 仅在 _stop 置位后正常返回
             except Exception as e:
+                import traceback
+                from contextlib import suppress
+                from .runtime_health import describe_load_failure
+                with suppress(Exception):
+                    self.is_admin = _is_admin()
+                with suppress(Exception):
+                    self._pawnio_probe_due = 0.0
+                    self._refresh_pawnio()
+                files, detail, hint = describe_load_failure(self._lhm_dir, e)
                 with self._lock:
+                    self.runtime_file_status = files
+                    self.runtime_traceback = traceback.format_exc()
                     self.cpu_ok = False
                     self.cpu_reason = REASON_LHM
-                    self.lhm_error = f'{type(e).__name__}: {e}'
+                    self.lhm_error = detail
                     self.cpu = self.gpu = 0.0
                     self.gpu_temp_source = 'unavailable'
                     self.gpu_temp_reason = 'lhm_load'
-                LOGBUF.write(f'[temps] LibreHardwareMonitor 初始化失败: {e} (15s 后重试)')
+                LOGBUF.write(f'[temps] LibreHardwareMonitor 初始化失败{hint}: {detail} (15s 后重试)')
                 if self._stop.wait(15.0):
                     return
 
     def _loop(self):
         from .logbuf import LOGBUF
         t_start = time.time()
-        # 冻结包常见坑: pythonnet 的 netfx loader 找不到/加载不了 Python.Runtime.dll。
-        # 失败时把关键文件是否存在一并写进 lhm_error, 让诊断包能直接定位。
-        try:
-            import clr
-        except Exception as e:
-            import traceback
-            from .runtime_health import runtime_files
-            self.runtime_file_status = runtime_files(self._lhm_dir)
-            self.runtime_traceback = traceback.format_exc()
-            detail = ', '.join(f'{name}={"有" if item["exists"] else "缺"} ({item["path"]})'
-                               for name,item in self.runtime_file_status.items())
-            raise RuntimeError(f'{type(e).__name__}: {e} | 运行库探测: {detail}') from e
-
+        import clr
         try:
             os.add_dll_directory(self._lhm_dir)
         except Exception:

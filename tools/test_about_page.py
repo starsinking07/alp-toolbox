@@ -118,7 +118,7 @@ launched = []
 orig_startfile = getattr(os, 'startfile', None)
 os.startfile = lambda p: launched.append(p)
 try:
-    page._on_dl_done('Alp工具箱-setup-v0.1.6.exe')
+    page._on_dl_done(r'D:\tmp\Alp工具箱-setup-v0.1.6.exe')
 finally:
     if orig_startfile is not None:
         os.startfile = orig_startfile
@@ -240,6 +240,142 @@ ck._on_html_finished(fk_old, 3)
 ck._seq = 0
 check('T11f 旧代次回调被丢弃', got[-1][0] != 'done' or not (got[-1][1] and got[-1][1].get('version') == '0.1.6'),
       str(got[-1]))
+
+got.clear()
+attempts = []
+ck._html_url = 'https://ghfast.top/' + uc.LATEST_URL
+ck._html_fallbacks = [uc.LATEST_URL]
+ck._start_html_request = lambda url, seq: attempts.append(url)
+ck._handle_html(_FakeReply(404))
+check('T11g 镜像404先回退官方', attempts == [uc.LATEST_URL] and not got and ck._tried_fallbacks)
+ck._handle_html(_FakeReply(302, {'Location': uc.RELEASES_URL + '/tag/' + NEWER_TAG}))
+check('T11h 官方正常发布未被镜像404遮蔽', fetched[-1] == NEWER_TAG and not got)
+partial = _FakeReply(200, body=html_mangled.encode())
+partial.error = lambda: uc.QNetworkReply.RemoteHostClosedError
+ck._assets_fallbacks = ['direct-assets']
+ck._start_assets_request = lambda url, tag, seq: attempts.append(url)
+ck._handle_assets(partial, NEWER_TAG)
+check('T11i 截断200即使含完整附件链接也须重试', attempts[-1] == 'direct-assets' and not got)
+ck._handle_assets(_FakeReply(200, body=html_mangled.encode()), NEWER_TAG)
+check('T11j 官方完整碎片通过', got[-1][1]['setup']['url'] == uc.setup_url_from_assets_html(html_mangled))
+
+got.clear()
+ck._handle_html(_FakeReply(404))
+check('T11k 直连未确认时末位镜像404不能报告无发布', got and got[-1][0] == 'fail', str(got))
+
+got.clear()
+attempts.clear()
+ck._html_url = uc.LATEST_URL
+ck._html_fallbacks = ['https://ghfast.top/' + uc.LATEST_URL]
+ck._handle_html(_FakeReply(404))
+check('T11l 官方404立即收敛不回退镜像', got == [('done', None)] and not attempts and not ck._html_fallbacks, f'{got} {attempts}')
+
+print('=== T12 真实 QNetworkAccessManager 本机回环 403/404 与析构安全 ===')
+import http.server
+import threading
+from PySide6.QtCore import QEventLoop, QTimer
+
+_loopback_mode = {'case': 'api_403'}
+
+
+class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        case = _loopback_mode['case']
+        if self.path == '/drop':
+            self.close_connection = True
+            return
+        if self.path.startswith('/api'):
+            body = json.dumps({'message': 'API rate limit exceeded for 127.0.0.1.'}).encode('utf-8')
+            self.send_response(403)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('X-RateLimit-Remaining', '0')
+            self.send_header('X-RateLimit-Reset', str(int(time.time()) + 600))
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == '/latest' and case == 'html_404':
+            self.send_response(404)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/latest' and case == 'assets_404':
+            self.send_response(302)
+            self.send_header('Location', 'https://github.com/starsinking07/alp-toolbox/releases/tag/v0.2.9')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+
+_srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _LoopbackHandler)
+_srv_port = _srv.server_address[1]
+_srv_thread = threading.Thread(target=_srv.serve_forever, daemon=True)
+_srv_thread.start()
+_orig_urls = (uc.API_RELEASES_URL, uc.LATEST_URL, uc.EXPANDED_ASSETS_URL)
+
+
+def _run_loopback_check(channel: str, *, destroy_on_fail: bool = False):
+    holder = {'ck': UpdateChecker()}
+    res = []
+    loop = QEventLoop()
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+
+    def _on_done(obj):
+        res.append(('done', obj))
+        loop.quit()
+
+    def _on_fail(msg):
+        res.append(('fail', msg))
+        if destroy_on_fail:
+            holder['ck'] = None
+        loop.quit()
+
+    holder['ck'].done.connect(_on_done)
+    holder['ck'].fail.connect(_on_fail)
+    holder['ck'].check(channel)
+    timer.start(4000)
+    loop.exec()
+    timer.stop()
+    app.processEvents()
+    return res[0] if res else ('timeout', None)
+
+
+try:
+    uc.API_RELEASES_URL = f'http://127.0.0.1:{_srv_port}/api'
+    uc.LATEST_URL = f'http://127.0.0.1:{_srv_port}/latest'
+    uc.EXPANDED_ASSETS_URL = f'http://127.0.0.1:{_srv_port}/assets/'
+
+    _loopback_mode['case'] = 'api_403'
+    r_403 = _run_loopback_check('pre', destroy_on_fail=True)
+    check('T12a 回环 API 403 → 中文限流提示且 fail 回调内销毁不崩',
+          r_403[0] == 'fail' and '限流' in str(r_403[1]) and '分钟' in str(r_403[1]), str(r_403))
+
+    _loopback_mode['case'] = 'html_404'
+    r_404 = _run_loopback_check('stable')
+    check('T12b 回环 latest 404 → done(None)', r_404 == ('done', None), str(r_404))
+
+    _loopback_mode['case'] = 'assets_404'
+    r_a404 = _run_loopback_check('stable')
+    check('T12c 回环 expanded_assets 404 → 回退命名直链',
+          r_a404[0] == 'done' and isinstance(r_a404[1], dict)
+          and r_a404[1]['setup']['url'] == uc.setup_download_url('0.2.9'), str(r_a404))
+
+    # 服务端直接断开连接，毫秒级复现真实传输失败上报（避免 Windows 闭端口 4s SYN 重试）
+    uc.API_RELEASES_URL = f'http://127.0.0.1:{_srv_port}/drop'
+    r_err = _run_loopback_check('pre', destroy_on_fail=True)
+    check('T12d 真实传输断连 → fail 正常上报且不崩', r_err[0] == 'fail' and bool(r_err[1]), str(r_err))
+finally:
+    uc.API_RELEASES_URL, uc.LATEST_URL, uc.EXPANDED_ASSETS_URL = _orig_urls
+    _srv.shutdown()
+    _srv.server_close()
 
 print('=== 汇总 ===')
 if fails:

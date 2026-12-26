@@ -1,5 +1,6 @@
 """Identity and capabilities shared by connection, UI and diagnostics."""
 from dataclasses import dataclass, asdict
+import re
 
 
 @dataclass(frozen=True)
@@ -17,7 +18,7 @@ class DeviceModel:
 
 
 MODELS = {
-    'BRB02': DeviceModel('BRB02', '黑鲨风神Pro', 'BS BRB02 Cooler', 0x7001, 4800, True, 'full'),
+    'BRB02': DeviceModel('BRB02', '黑鲨风神Pro', 'BS BRB02 Cooler Pro', 0x7001, 4800, True, 'full'),
     'BRB03': DeviceModel('BRB03', '黑鲨风神', 'BS BRB03 Cooler', 0x7002, 4000, False, 'manual'),
 }
 
@@ -71,6 +72,21 @@ def model_for_ble_name(name):
     return next((m.id for m in MODELS.values() if normalized == m.ble_name.casefold()), None)
 
 
+_MAC_RE = re.compile(r'^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$')
+
+
+def ble_direct_target(target):
+    """Wrap a 6-byte MAC string in BLEDevice so bleak 3.0.2 connects directly without rescanning."""
+    if not isinstance(target, str):
+        return target
+    text = target.strip()
+    if not _MAC_RE.match(text):
+        return target
+    from bleak.backends.device import BLEDevice
+    mac = text.replace('-', ':').upper()
+    return BLEDevice(mac, None, {'alp_source': 'remembered_address'})
+
+
 async def ble_candidates(timeout=4, *, observations=None, known_addresses=None, cancel_event=None):
     import asyncio
     from datetime import datetime
@@ -98,7 +114,7 @@ async def ble_candidates(timeout=4, *, observations=None, known_addresses=None, 
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
     known = {str(address).upper(): model for address, model in (known_addresses or {}).items()
-             if address and model == 'BRB03'}
+             if address and model in MODELS}
     found, records = [], []
     named = 0
     remembered_seen = False
@@ -121,7 +137,7 @@ async def ble_candidates(timeout=4, *, observations=None, known_addresses=None, 
             records.append({'model': model, 'address': address, 'local_name': local_name[:80],
                             'device_name': device_name[:80], 'rssi': getattr(advert, 'rssi', None),
                             'service_uuids': list(getattr(advert, 'service_uuids', []) or [])[:8],
-                            'requires_gap_verification': model == 'BRB03' and device_name != MODELS['BRB03'].ble_name})
+                            'requires_gap_verification': bool(model and device_name != MODELS[model].ble_name)})
     details.update(status='complete', total_devices=len(discovered), named_devices=named,
                    matched_devices=len(found), remembered_address_seen=remembered_seen,
                    devices=records[:32], discarded_records=max(0, len(records)-32))

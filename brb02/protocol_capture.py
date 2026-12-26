@@ -81,6 +81,8 @@ class KnownCapture:
 
     def _indexed(self):
         # Only parameters supported by supplied captures. Not an unknown-index sweep.
+        if not 1 <= self.decor_page <= 8:
+            raise ValueError(f'标志灯配置页号 {self.decor_page} 越界（应为 1–8）')
         decor=[('LOGO组%d/配置%d'%(group,slot),wire.query(0x18,self.decor_page,group|(slot<<2))) for group in (0,2) for slot in range(wire.DECORATIVE_GROUP_SIZES[group])] if self.comprehensive else [('当前装饰灯页',wire.query(0x18,self.decor_page,self.decor_slot))]
         return ([(f'灯光通道 {zone}',wire.query(0x11,zone)) for zone in range(3)]
                 +[(f'RGB 预设 {index}',wire.query(0x14,index)) for index in range(1,9)]
@@ -120,11 +122,18 @@ class KnownCapture:
                'command':f'0x{packet[2]:02X}','tx':packet.hex(' ')}
         try:
             reply = self.device.brb03_request(packet)
-            if reply.command == 0x29 and len(reply.payload) == 9:
-                self.decor_page = reply.payload[0]
-                self.decor_slot = reply.payload[1]&0x1f
             row.update(rx=reply.raw.hex(' '),payload=reply.payload.hex(' '))
-            if self.comprehensive and packet[2] in (0x14,0x18,0x26,0x28):
+            if reply.command == 0x29:
+                if len(reply.payload) != 9:
+                    raise ValueError('标志灯配置长度异常，未确认页号')
+                page, packed = reply.payload[:2]
+                if not 1 <= page <= 8:
+                    raise ValueError(f'标志灯配置页号 {page} 越界（应为 1–8）')
+                group, slot = packed & 3, (packed >> 2) & 7
+                if group >= 3 or slot >= wire.DECORATIVE_GROUP_SIZES[group]:
+                    raise ValueError(f'标志灯配置组 {group} 或槽位 {slot} 越界')
+                self.decor_page, self.decor_slot = page, packed & 0x1f
+            if packet[2] in (0x14,0x18,0x26,0x28):
                 p=reply.payload;args=packet[3:-1];c=packet[2]
                 matches=(p[0]==args[0] if c==0x14 else p[0]==args[0] and p[1]&31==args[1] if c==0x18 else p[1]==args[0] and p[2]==args[1] if c==0x26 else p[0]==args[0] and p[1]==args[1])
                 if not matches:raise ValueError('查询配置号/类别与返回不一致，保留原帧并停止本轮读取')

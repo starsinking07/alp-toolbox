@@ -1,4 +1,4 @@
-"""Expose BRB03 controls in the shared window with model-specific navigation."""
+"""Mount shared device pages and select their model-specific controls."""
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
@@ -21,6 +21,19 @@ def direct_widgets(layout):
     return result
 
 
+class _LightsPage(QWidget):
+    """Unified sidebar lights host; triggers Pro lighting readback when opened directly."""
+
+    def __init__(self, control, parent=None):
+        super().__init__(parent)
+        self._control = control
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if not self._control.pro_light_section.isHidden():
+            self._control.request_pro_light_refresh()
+
+
 def install(window):
     control = window.pages['control']
     controls = control.brb03_panel.controls
@@ -31,12 +44,16 @@ def install(window):
     controls.fan_section.hide()
     control._curve_standard = controls.fan_section
 
-    lights = QWidget()
+    lights = _LightsPage(control)
     layout = QVBoxLayout(lights)
     layout.setContentsMargins(6, 4, 6, 4)
     controls.layout().removeWidget(controls.light_section)
+    layout.addWidget(control.pro_light_section)
     layout.addWidget(controls.light_section)
     layout.addStretch()
+    standard = model_info(window.worker.device)['model'] == 'BRB03'
+    control.pro_light_section.setVisible(not standard)
+    controls.light_section.setVisible(standard)
     window.pages[LIGHTS_KEY] = lights
     window.wrappers[LIGHTS_KEY] = window._wrap_scroll(lights)
     window.stack.addWidget(window.wrappers[LIGHTS_KEY])
@@ -98,15 +115,14 @@ def update(window):
         for widget in control._pro_curve_widgets:
             widget.setVisible(not standard)
         control._curve_standard.setVisible(standard)
+        control.pro_light_section.setVisible(not standard)
+        controls.light_section.setVisible(standard)
         control._home_standard.setVisible(standard)
         if hasattr(control, '_home_gear_bar'):
             control._home_gear_bar.setVisible(standard)
         window.sidebar.LABEL['curve'] = '风扇控制' if standard else '曲线'
         window.sidebar._apply_collapsed_text()
         for button in window.sidebar.nav_btns:
-            if button._page_key == LIGHTS_KEY:
-                button.setVisible(standard)
-                button.setEnabled(standard)
             if button._page_key in ('screen', 'buttons'):
                 button.setVisible(not standard)
                 button.setEnabled(not standard)

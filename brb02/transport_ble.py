@@ -19,6 +19,10 @@ import time
 from typing import Optional
 
 from bleak import BleakClient, BleakScanner
+from bleak.backends.device import BLEDevice
+from bleak.exc import BleakDeviceNotFoundError
+
+from .device_models import ble_direct_target
 
 DEVICE_NAME = 'BS BRB02 Cooler Pro'
 UUID_WRITE = '0000ae41-0000-1000-8000-00805f9b34fb'
@@ -29,14 +33,23 @@ UUID_AE10 = '0000ae10-0000-1000-8000-00805f9b34fb'
 class TransportBLE:
     """与 TransportUSB 同接口: write / read / read_all / close / serial"""
 
+    _DISCONNECT_TIMEOUT = 2.0
+
     def __init__(self, address: Optional[str] = None, verbose: bool = False):
-        self.address = address
+        if not isinstance(address, str) and hasattr(address, 'address'):
+            self._ble_device = address
+            self.address = address.address
+        else:
+            self._ble_device = None
+            self.address = address
         self.verbose = verbose
         self._rx: queue.Queue = queue.Queue()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._client: Optional[BleakClient] = None
+        self._connect_task: asyncio.Task | None = None
         self._ready = threading.Event()
         self._closed = False
+        self._close_lock = threading.Lock()
         self._mtu_warned = False             # MTU 超限一次性告警 flag (审计 G21)
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop_main, daemon=True)
@@ -76,8 +89,11 @@ class TransportBLE:
     # ---- 连接 ----
     def connect(self, timeout: float = 45.0, cancel_event=None) -> bool:
         t0 = time.time()
+        if self._closed or (cancel_event is not None and cancel_event.is_set()):
+            return False
         try:
-            ok = self._sched(self._connect_coro(timeout), timeout=timeout + 10,
+            ok = self._sched(self._connect_in_loop(timeout),
+                             timeout=timeout + self._DISCONNECT_TIMEOUT + 1.0,
                              cancel_event=cancel_event)
         except CancelledError:
             return False
@@ -87,35 +103,129 @@ class TransportBLE:
             print(f'[ble] 连接失败 ({time.time()-t0:.0f}s)')
         return ok
 
+    async def _connect_in_loop(self, timeout: float) -> bool:
+        if self._closed or self._connect_task is not None:
+            return False
+        if self._client is not None:
+            return self.is_connected
+        self._connect_task = asyncio.current_task()
+        try:
+            return await self._connect_coro(timeout)
+        finally:
+            self._connect_task = None
+
+    async def _release_client(self) -> None:
+        client = self._client
+        if client is None:
+            return
+
+        async def disconnect():
+            try:
+                async with asyncio.timeout(self._DISCONNECT_TIMEOUT):
+                    await client.disconnect()
+                if client.is_connected:
+                    raise ConnectionError('蓝牙会话仍在线')
+            except Exception as error:
+                # Keep ownership on failure so close() can retry and fallback cannot overlap.
+                print(f'[ble] 蓝牙断连未确认: {error!r}')
+                return
+            self._client = None
+
+        cleanup = asyncio.create_task(disconnect())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
+
     async def _connect_coro(self, timeout: float) -> bool:
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + max(0.0, float(timeout))
         address = self.address
+        target_dev = getattr(self, '_ble_device', None)
+        from_scan = target_dev is not None
         # 未指定地址则扫描等待广播
-        while address is None and time.time() < deadline:
-            devs = await BleakScanner.discover(timeout=2.0, return_adv=True)
+        while address is None and not self._closed:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            try:
+                async with asyncio.timeout(remaining):
+                    devs = await BleakScanner.discover(timeout=min(2.0, remaining), return_adv=True)
+            except TimeoutError:
+                return False
             for addr, (d, adv) in devs.items():
-                if (d.name or '') == DEVICE_NAME:
-                    address = addr
-                    self.address = addr
+                name = getattr(adv, 'local_name', None) or getattr(d, 'name', None) or ''
+                if name == DEVICE_NAME:
+                    address = getattr(d, 'address', None) or addr
+                    self.address = address
+                    target_dev = d
+                    self._ble_device = d
+                    from_scan = True
                     break
         if address is None:
             return False
-        try:
-            self._client = BleakClient(address, timeout=10)
-            await self._client.connect()
-        except Exception as e:
-            print(f'[ble] connect 异常: {e}')
-            return False
-        if not self._client.is_connected:
-            return False
+        if target_dev is None:
+            target_dev = ble_direct_target(address)
 
-        def _on_rx(ch, data: bytearray):
+        attempts = [
+            (target_dev, 10.0, {'use_cached_services': False}),
+        ]
+        if not from_scan and isinstance(target_dev, BLEDevice):
+            attempts.append((
+                target_dev,
+                6.0,
+                {'use_cached_services': False, 'address_type': 'public'},
+            ))
+            if isinstance(address, str):
+                attempts.append((
+                    address,
+                    6.0,
+                    {'use_cached_services': False},
+                ))
+
+        def on_rx(_characteristic, data: bytearray):
             if not self._closed:
                 self._rx.put(bytes(data))
                 if self.verbose:
                     print(f'[ble RX] {bytes(data).hex(" ")}')
 
-        await self._client.start_notify(UUID_NOTIFY, _on_rx)
+        last_err = None
+        ready = False
+        for cand, max_step, winrt_opts in attempts:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0 or self._closed:
+                break
+            step_timeout = min(max_step, remaining)
+            try:
+                client = self._client = BleakClient(cand, timeout=step_timeout, winrt=winrt_opts)
+                try:
+                    async with asyncio.timeout(step_timeout):
+                        await client.connect()
+                except (BleakDeviceNotFoundError, TimeoutError) as error:
+                    last_err = error
+                else:
+                    if client.is_connected:
+                        remaining = deadline - time.monotonic()
+                        if self._closed or remaining <= 0.0:
+                            return False
+                        async with asyncio.timeout(min(5.0, remaining)):
+                            await client.start_notify(UUID_NOTIFY, on_rx)
+                        if self._closed or time.monotonic() >= deadline or not client.is_connected:
+                            return False
+                        ready = True
+                        break
+            except Exception as error:
+                print(f'[ble] 建链或订阅异常: {error!r}')
+                return False
+            finally:
+                if not ready:
+                    await self._release_client()
+            if self._client is not None:
+                return False
+        if not ready:
+            if last_err is not None:
+                print(f'[ble] connect 异常: {last_err!r}')
+            return False
         # 记录协商后的 MTU (2026-10-21): 官方 WinRT 栈不做显式 MTU 协商, 靠系统默认;
         # 若这里 <29 则 0x07(26B) 会发不出去, 诊断包里有这个值就能直接判。
         try:
@@ -133,7 +243,8 @@ class TransportBLE:
     @property
     def is_connected(self) -> bool:
         try:
-            return self._client is not None and self._client.is_connected
+            return (not self._closed and self._ready.is_set()
+                    and self._client is not None and self._client.is_connected)
         except Exception:
             return False
 
@@ -195,32 +306,37 @@ class TransportBLE:
         return self.read(timeout_ms)
 
     # ---- 关闭 ----
+    async def _close_in_loop(self):
+        try:
+            # Cancelling the connect waiter does not finish its coroutine. Let
+            # its finally block close the attempt before stopping this loop.
+            task = self._connect_task
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+            await self._release_client()
+        finally:
+            self._loop.stop()
+
     def close(self):
-        if self._closed:                     # 重复 close 防御
-            return
-        self._closed = True
-        try:
-            if self._client and self._client.is_connected:
-                self._sched(self._client.disconnect(), timeout=5)
-        except Exception:
-            pass
-        self._ready.clear()
-        # 停掉事件循环线程并回收: 否则每次连接失败泄漏一个 loop 线程 (审计 G14)
-        try:
-            self._loop.call_soon_threadsafe(self._loop.stop)
-        except Exception:
-            pass
-        try:
-            self._thread.join(timeout=2)
-        except Exception:
-            pass
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._ready.clear()
+            if self._loop.is_closed():
+                return
+            self._loop.call_soon_threadsafe(lambda: asyncio.create_task(self._close_in_loop()))
+        # A native Windows close can block its loop. The loop still owns cleanup
+        # after the caller's bounded wait expires.
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=2 * self._DISCONNECT_TIMEOUT + 0.5)
 
 
 async def scan_for_cooler(timeout: float = 8.0) -> Optional[str]:
     """扫描广播中的散热器, 返回地址或 None"""
     devs = await BleakScanner.discover(timeout=timeout, return_adv=True)
     for addr, (d, adv) in devs.items():
-        if (d.name or '') == DEVICE_NAME:
+        if (getattr(adv, 'local_name', None) or getattr(d, 'name', None) or '') == DEVICE_NAME:
             return addr
     return None
 

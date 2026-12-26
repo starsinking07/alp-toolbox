@@ -77,7 +77,7 @@ Section "Install"
   File "..\scripts\Alp-Protocol-Capture.cmd"
   File "..\scripts\Alp-Protocol-Capture.ps1"
   File "..\scripts\通信采集-使用说明.txt"
-  File /oname=RELEASE-NOTES.md "..\docs\releases\RELEASE-NOTES-v${APP_VERSION}.md"
+  File /oname=RELEASE-NOTES.md "..\RELEASE-NOTES-v${APP_VERSION}.md"
   ; PawnIO (CPU 温度驱动): 服务已存在则跳过
   ClearErrors
   ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\PawnIO" "DisplayName"

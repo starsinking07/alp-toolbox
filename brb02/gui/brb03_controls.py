@@ -3,11 +3,13 @@ import time
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
     QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from PySide6.QtCore import QSignalBlocker, Qt
-from .widgets import Toggle, make_card
+from PySide6.QtCore import QObject, QSignalBlocker, QTimer, Qt
+from . import motion
+from .widgets import CopyButton, Toggle, make_card
+from .light_preview import Brb03LightPreviewWidget
 from .gear_slider import GEAR_COLORS, GearSlider
 from .brb03_curve import Brb03Curve, Brb03CurvePlanDialog
 from brb02 import diagnostics
@@ -201,6 +203,8 @@ class Brb03Controls(QWidget):
         self.light_refresh.clicked.connect(lambda: self.submit('refresh'))
         light_head.addWidget(self.light_refresh)
         lights.addLayout(light_head)
+        self.light_preview = Brb03LightPreviewWidget()
+        lights.addWidget(self.light_preview)
 
         master_card, _, master_lay = make_card(
             '灯光总控',
@@ -285,7 +289,10 @@ class Brb03Controls(QWidget):
                 ))
                 sph.addWidget(self.rgb_speed, 1)
                 sph.addWidget(self.rgb_speed_label)
-                self.rgb_speed_row = _setting_row('动画周期', '数值越小越快；「响应(0x16)」调至 300 可显著提速', '⏱️', speed_wrap, expand_widget=True)
+                self.rgb_speed_row = _setting_row(
+                    '动画周期', '「响应(0x16)」需等单波跑完才解锁下一波，调至 300 ms 连点最跟手',
+                    '⏱️', speed_wrap, expand_widget=True,
+                )
                 section.addWidget(self.rgb_speed_row)
             elif key == 'decorative':
                 self.logo_group = QComboBox()
@@ -414,6 +421,12 @@ class Brb03Controls(QWidget):
             section.addLayout(act_row)
             lights.addWidget(card)
 
+        for combo in (self.preset, self.audio_sens, self.rgb_color_mode, self.logo_group,
+                      self.logo_slot, self.logo_mode, self.slot):
+            combo.currentIndexChanged.connect(self._update_light_preview)
+        for slider in (self.rgb_speed, self.logo_speed, self.gear_cycle_speed, *self.brightness.values()):
+            slider.valueChanged.connect(self._update_light_preview)
+
         self.light_status = QLabel('')
         self.light_status.setObjectName('CardHint')
         self.light_status.setWordWrap(True)
@@ -475,7 +488,10 @@ class Brb03Controls(QWidget):
 
         prow_tools = QHBoxLayout()
         prow_tools.setSpacing(8)
-        self.btn_share_code = QPushButton('分享码')
+        dark = bool(getattr(worker.config, 'dark', False))
+        accent = getattr(worker.config, 'appearance_accent', None)
+        self.btn_share_code = CopyButton('分享码')
+        self.btn_share_code.set_dark(dark, accent)
         self.btn_share_code.setToolTip('将当前四点曲线编码为 ALP1 分享码并复制到剪贴板')
         self.btn_share_code.clicked.connect(self.copy_share_code)
         self.btn_import_code = QPushButton('导入码')
@@ -510,21 +526,28 @@ class Brb03Controls(QWidget):
         self.gear_quick_btns = []
         self.gear_quick_group = QButtonGroup(self)
         self.gear_quick_group.setExclusive(False)
-        for idx, (name, color) in enumerate(zip(GEAR_NAMES, _GEAR_BTN_COLORS)):
+        for idx, name in enumerate(GEAR_NAMES):
             sub = '温控曲线' if idx == 3 else f'{resolve_brb03_fixed_rpm(worker.config, idx + 1)} RPM'
             btn = QPushButton(f'{name}\n{sub}')
             btn.setObjectName('GearBtn')
             btn.setCheckable(True)
             btn.setMinimumHeight(64)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet(f'QPushButton#GearBtn:checked {{ border-color:{color}; }}')
+            btn.setStyleSheet('QPushButton#GearBtn:checked { border: 1px solid transparent; }')
             btn.clicked.connect(lambda _checked=False, g_idx=idx: self.gear.setCurrentIndex(g_idx))
             self.gear_quick_group.addButton(btn, idx)
             quick_gear_row.addWidget(btn, 1)
             self.gear_quick_btns.append(btn)
         gear_lay.addLayout(quick_gear_row)
+        self.gear_quick_slide = motion.attach_selection_slide(
+            gear_card, self.gear_quick_group,
+            color_fn=lambda button: _GEAR_BTN_COLORS[self.gear_quick_group.id(button)], radius=16,
+            border_width=1.6, fill_alpha=(15, 24),
+        )
+        self.gear_quick_slide.set_dark(dark, accent)
 
         self.manual_panel = self._make_manual_panel()
+        self.speed_slider.set_dark(dark, accent)
         gear_lay.addWidget(self.manual_panel)
         fan.addWidget(gear_card)
 
@@ -741,6 +764,7 @@ class Brb03Controls(QWidget):
         self.speed_slider = GearSlider(step_suffix='级')
         self.speed_slider.setAccessibleName('手动转速级别')
         self.speed_slider.setFocusPolicy(Qt.StrongFocus)
+        self.speed_slider.gestureStarted = self._capture_manual_speed
         self.speed_slider.levelPreviewed = lambda level: self.choose_manual_speed(MANUAL_RPMS[level])
         layout.addWidget(self.speed_slider)
         self.manual_actions = QHBoxLayout()
@@ -752,9 +776,15 @@ class Brb03Controls(QWidget):
     def load_fixed_preset(self, gear, rpm):
         self._fixed_preset_gear = None
         if gear in (1, 2, 3) and type(rpm) is int and (rpm == 0 or MIN_RPM <= rpm <= MAX_RPM):
+            # A new readback supersedes the draft, even within the same slider step.
+            self.speed_slider.set_level(self.speed_slider.level)
             self._fixed_preset_gear = gear
             # 0 can be read back while stopped. The editor only writes valid running RPM.
             self.rpm.setValue(max(MIN_RPM, rpm))
+
+    def _capture_manual_speed(self):
+        rpm = self.rpm.value()
+        return lambda: self.choose_manual_speed(rpm)
 
     def choose_manual_speed(self, rpm):
         self.rpm.setValue(rpm)
@@ -848,10 +878,25 @@ class Brb03Controls(QWidget):
             return
         btn.setText(QColor(*rgb).name().upper())
         btn.setIcon(_color_swatch_icon(rgb))
+        if len(self.colors) == 3:
+            self._update_light_preview()
+
+    def _update_light_preview(self):
+        self.light_preview.set_zones(
+            preset=self.preset.currentData() or 1, speed=self.rgb_speed.value(),
+            brightness=self.brightness['rgb_effect'].value(), color=self.colors['rgb_effect'],
+            color_mode=self.rgb_color_mode.currentData(), audio_sens=self.audio_sens.currentData(),
+            rgb_on=self._rgb_confirmed is None or bool(self.rgb_on.isChecked()),
+            logo_mode=self.logo_mode.currentData(), logo_speed=self.logo_speed.value(),
+            logo_brightness=self.brightness['decorative'].value(), logo_color=self.colors['decorative'],
+            slot=self.slot.currentData() or 0, gear_cycle_speed=self.gear_cycle_speed.value(),
+            gear_brightness=self.brightness['gear_light'].value(), gear_color=self.colors['gear_light'],
+        )
 
     def _toggle_rgb(self, on):
         if self._rgb_confirmed is None or not self.submit('rgb_switch', on=on):
             self.rgb_on.setChecked(bool(self._rgb_confirmed))
+        self._update_light_preview()
 
     def _toggle_fan_switch(self, on):
         if not self.loaded or not self.enable.isChecked() or not self.submit('fan_switch', on=bool(on)):
@@ -900,11 +945,7 @@ class Brb03Controls(QWidget):
             mode_val = self.logo_mode.currentData()
             data.update(group=self.logo_group.currentData(),slot=self.logo_slot.currentIndex(),mode=mode_val)
             lspec = logo_spec(0 if mode_val is None else mode_val)
-            if lspec['period_range'] is not None and hasattr(self, 'logo_speed') and (
-                getattr(self, '_logo_speed_dirty', False)
-                or (isinstance(getattr(self, '_observed_logo_speed', None), int) and self._observed_logo_speed > 0)
-                or (mode_val == 4 and self._observed_logo_speed == 0)
-            ):
+            if lspec['period_range'] is not None:
                 data['speed'] = self.logo_speed.value()
             key='logo_profile'
         self.submit(key,**data)
@@ -1190,6 +1231,7 @@ class Brb03Controls(QWidget):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(code)
+            self.btn_share_code.trigger_copied()
         self.lbl_curve_tool_hint.setText(f'已复制「{name}」分享码（4 点，可与 Pro 互通）')
         return code
 
@@ -1345,12 +1387,13 @@ class Brb03Controls(QWidget):
     def refresh_graph(self):
         gear = self.gear.currentData()
         cooling = getattr(getattr(self.worker, 'device', None), 'last_cooling', None)
-        for idx, btn in enumerate(getattr(self, 'gear_quick_btns', ())):
-            sub = '温控曲线' if idx == 3 else f'{resolve_brb03_fixed_rpm(self.worker.config, idx + 1, cooling)} RPM'
-            btn.blockSignals(True)
-            btn.setText(f'{GEAR_NAMES[idx]}\n{sub}')
-            btn.setChecked(self.gear.currentIndex() == idx)
-            btn.blockSignals(False)
+        with QSignalBlocker(self.gear_quick_group):
+            for idx, btn in enumerate(self.gear_quick_btns):
+                sub = '温控曲线' if idx == 3 else f'{resolve_brb03_fixed_rpm(self.worker.config, idx + 1, cooling)} RPM'
+                with QSignalBlocker(btn):
+                    btn.setText(f'{GEAR_NAMES[idx]}\n{sub}')
+                    btn.setChecked(self.gear.currentIndex() == idx)
+        self.gear_quick_slide.refresh_selection()
         curve = gear == 4
         fixed = gear in (1, 2, 3)
         self.curve_box.setVisible(curve)
@@ -1446,11 +1489,17 @@ class Brb03Controls(QWidget):
                 self.fan_status.setText('设备处于运行状态机待机/停机态（0x06 status=0）；实时转速为 0 RPM')
 
     def _update_telemetry(self, cooling, status):
+        from .pages import _gpu_read_disabled, _gpu_source_hint
         cpu, gpu = self.worker.temps.snapshot()
         rpm = status.get('rpm') if self.connected and not status.get('stale') else None
         gpu_source = getattr(self.worker.temps, 'gpu_temp_source', None)
+        cfg = getattr(self.worker, 'config', None)
+        disabled = _gpu_read_disabled(gpu_source, cfg)
+        self.live_temperatures.setToolTip(_gpu_source_hint(gpu_source, cfg) if disabled else '')
         cpu_text=f'{cpu:.0f}' if isinstance(cpu,(int,float)) and cpu>0 else '--'
-        if isinstance(gpu,(int,float)) and gpu>0:
+        if disabled:
+            gpu_text = '已关闭'
+        elif isinstance(gpu,(int,float)) and gpu>0:
             gpu_text = f'{gpu:.0f} °C'
         elif gpu_source == GPU_STATE_NOT_POLLED:
             gpu_text = '休眠中'
@@ -1466,7 +1515,7 @@ class Brb03Controls(QWidget):
             source_text = f'设备回读温源：{source or "未知"}'
             extra = ''
             if source == 'GPU' and gpu_source == GPU_STATE_NOT_POLLED:
-                extra = '（独显休眠保护中，GPU 唤醒后自动恢复或在「关于」页切始终读取）'
+                extra = _gpu_source_hint(gpu_source, cfg) if disabled else '（独显休眠保护中，GPU 唤醒后自动恢复或在「关于」页切始终读取）'
             self.curve_estimate.setText(
                 f'{source_text} · 曲线估算：CPU {cpu_rpm if cpu_rpm is not None else "—"} RPM'
                 f' / GPU {gpu_rpm if gpu_rpm is not None else "—"} RPM{extra}')
@@ -1500,8 +1549,43 @@ class Brb03Controls(QWidget):
             self.worker.set_brb03_controls(True)
         self.enable.blockSignals(True);self.enable.setChecked(getattr(self.worker.device,'allow_controls',False) is True);self.enable.blockSignals(False);self.sync()
 
+    @staticmethod
+    def _restore_scroll_position(bar, value):
+        bar.setValue(value)
+        user_scrolled = False
+
+        def on_scroll_action(_action):
+            nonlocal user_scrolled
+            user_scrolled = True
+
+        def restore_after_layout():
+            QObject.disconnect(connection)
+            if not user_scrolled and not bar.isSliderDown():
+                bar.setValue(value)
+
+        connection = bar.actionTriggered.connect(on_scroll_action)
+        # Bind the callback to the scrollbar's lifetime, including page teardown.
+        QTimer.singleShot(0, bar, restore_after_layout)
+
     def sync(self):
         ready=self.connected and not self.busy
+        scroll_positions = {}
+        focus = QApplication.focusWidget()
+        for section in (self.light_section, self.fan_section):
+            parent = section.parentWidget()
+            while parent is not None and not isinstance(parent, QScrollArea):
+                parent = parent.parentWidget()
+            if parent is not None:
+                bar = parent.verticalScrollBar()
+                scroll_positions[bar] = bar.value()
+        if focus is not None:
+            in_controls = self.isAncestorOf(focus) or any(
+                section.isAncestorOf(focus) for section in (self.light_section, self.fan_section)
+            )
+            if (not ready and in_controls) or (
+                focus in self.buttons and (not self.loaded or not self.enable.isChecked())
+            ):
+                focus.clearFocus()
         self.refresh.setEnabled(ready);self.enable.setEnabled(ready);self.temperature_feed.setEnabled(ready)
         if hasattr(self, 'btn_ext_status'):
             self.btn_ext_status.setEnabled(ready)
@@ -1549,12 +1633,15 @@ class Brb03Controls(QWidget):
             self.brightness['decorative'].setEnabled(False)
             self.color_buttons['decorative'].setEnabled(False)
         self.rgb_on.setEnabled(ready and self.loaded and self.enable.isChecked() and self._rgb_confirmed is not None)
+        self._update_light_preview()
         self.light_refresh.setEnabled(ready)
         self.rpm.setEnabled(fixed_ready)
         self.curve_source.setEnabled(ready and self.loaded and self._curve_loaded)
         for pair in self.curve_spins:
             for widget in pair:widget.setEnabled(ready and self.loaded and self._curve_loaded)
         self.fan_graph.set_editable(self.buttons[0].isEnabled())
+        for bar, value in scroll_positions.items():
+            self._restore_scroll_position(bar, value)
 
     def curve_valid(self):
         source = self.curve_source.currentData()
@@ -1619,7 +1706,7 @@ class Brb03Controls(QWidget):
                     self.worker.config.save()
         self.refresh_graph()
         gear_light=data.get('gear_light')
-        if gear_light:
+        if gear_light and (action != 'gear_light' or result.get('ok')):
             self.slot.blockSignals(True);self.slot.setCurrentIndex(gear_light['slot']);self.slot.blockSignals(False)
             self.brightness['gear_light'].setValue(gear_light['brightness']);self.colors['gear_light']=tuple(gear_light['rgb']);self._apply_color_button('gear_light')
             if hasattr(self, 'gear_cycle_speed') and isinstance(gear_light.get('speed'), int):
@@ -1652,7 +1739,7 @@ class Brb03Controls(QWidget):
             self.rgb_on.setChecked(False)
 
         for key in ('rgb_effect','decorative'):
-            if key in data:
+            if data.get(key) and (action not in ('rgb_effect', 'logo_profile', 'decorative') or result.get('ok')):
                 self.brightness[key].setValue(data[key]['brightness']);self.colors[key]=tuple(data[key]['rgb'])
                 self._apply_color_button(key)
                 if key=='decorative':

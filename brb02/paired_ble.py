@@ -1,4 +1,4 @@
-"""Windows paired/connected BRB03 discovery without requiring advertisements.
+"""Windows paired/connected cooler discovery without requiring advertisements.
 
 Only OS identity/status is read. No pairing, unpairing, GATT read or write.
 The resulting BLEDevice bypasses Bleak 3.0.2's address-only implicit scan.
@@ -6,6 +6,8 @@ The resulting BLEDevice bypasses Bleak 3.0.2's address-only implicit scan.
 import asyncio
 import sys
 from bleak.backends.device import BLEDevice
+
+from .device_models import MODELS
 
 
 async def paired_ble_candidates(*, observations=None, cancel_event=None, timeout=4,
@@ -26,13 +28,15 @@ async def paired_ble_candidates(*, observations=None, cancel_event=None, timeout
         resolver = BluetoothLEDevice.from_id_async
 
     async def collect():
+        name_to_model = {m.ble_name: m.id for m in MODELS.values()}
         infos = await enumerator()
         found, records = [], []
         for info in infos:
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError('已配对设备查询已取消')
-            # Never open unrelated peripherals, Pro devices or renamed entries.
-            if info.name != 'BS BRB03 Cooler' or not info.pairing.is_paired:
+            expected_model = name_to_model.get(info.name)
+            # Never open unrelated peripherals or renamed entries.
+            if expected_model is None or not info.pairing.is_paired:
                 continue
             native = None
             try:
@@ -42,14 +46,14 @@ async def paired_ble_candidates(*, observations=None, cancel_event=None, timeout
                 paired = bool(native.device_information.pairing.is_paired)
                 connected = int(native.connection_status) == 1
                 number = int(native.bluetooth_address)
-                if native.name != 'BS BRB03 Cooler' or not paired or not 0 < number < 2**48:
+                if native.name != info.name or not paired or not 0 < number < 2**48:
                     continue
                 address = ':'.join(f'{number:012X}'[i:i+2] for i in range(0,12,2))
-                records.append({'model':'BRB03', 'name':native.name, 'address':address,
+                records.append({'model':expected_model, 'name':native.name, 'address':address,
                                 'paired':paired, 'connected':connected})
                 # A stale, disconnected bond alone is not evidence of availability.
                 if connected:
-                    found.append(('BRB03', BLEDevice(address,native.name,
+                    found.append((expected_model, BLEDevice(address,native.name,
                         {'alp_source':'windows_paired','paired':True,'connected':True})))
             finally:
                 if native is not None:
