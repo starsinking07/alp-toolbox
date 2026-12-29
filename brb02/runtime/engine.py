@@ -901,6 +901,7 @@ class AlpEngine(QObject):
             return
         if (model_id != 'BRB02'
                 or cfg.button_follow_enabled or cfg.tec_auto_enabled
+                or cfg.brb02_onboard_curve_enabled
                 or getattr(self.worker, '_paused', False)
                 or getattr(self.worker, '_uploading', False)):
             return
@@ -1012,7 +1013,9 @@ class AlpEngine(QObject):
             'tec' if cfg.tec_auto_enabled else
             'follow' if cfg.button_follow_enabled else None
         )
-        if current is None and mode == 'curve' and cfg.brb02_smart_engine == 'onboard':
+        if mode == 'curve' and (
+                current == 'onboard'
+                or (current != 'curve' and cfg.brb02_smart_engine == 'onboard')):
             mode = 'onboard'
         self.set_exclusive_mode('manual' if current == mode else mode)
 

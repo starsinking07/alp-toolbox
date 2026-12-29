@@ -25,11 +25,13 @@ from PySide6.QtWidgets import (
 )
 
 from .appearance import AppearanceSettings, load_theme_image
+from .button_page import ButtonPage
 from .curve_editor import CurveEditor, TEMPS, DEFAULT_PCT
 from .curve_source_bar import CurveSourceBar, sync_gpu_guard
 from .extensions_ui import ExtensionCard, ExtensionsPanel, make_extension_subcard
 from .gear_slider import GEAR_COLORS, GearSlider
 from .glass import GlassFrame
+from .history_chart import HistoryChart, MiniHistory, SeriesPill
 from .brb03_page import Brb03Page
 from .brb02_onboard_curve import OnboardEditor, apply_profile, estimate, fit_four
 from .brb03_curve import Brb03Curve, cooling_points
@@ -1011,203 +1013,6 @@ class StatusPage(QWidget):
 
 
 # ================= 曲线页 =================
-class SeriesPill(QPushButton):
-    def __init__(self, label: str, color: str):
-        super().__init__(f'● {label}')
-        self.setObjectName('SeriesPill')
-        self.color = color
-        self.setCheckable(True)
-        self.setCursor(Qt.PointingHandCursor)
-        self._apply()
-        self.toggled.connect(lambda _on: self._apply())
-
-    def _apply(self):
-        on = self.isChecked()
-        red, green, blue, _alpha = QColor(self.color).getRgb()
-        rgb = f'{red},{green},{blue}'
-        bg = f'rgba({rgb},0.14)' if on else 'transparent'
-        self.setStyleSheet(
-            f'QPushButton {{ border:none; border-radius:13px; padding:5px 14px; font-size:12px;'
-            f' color:{self.color if on else "#98a2b3"};'
-            f' background:{bg}; }}')
-
-    def set_color(self, color):
-        if color != self.color:
-            self.color = color
-            self._apply()
-
-
-class HistoryChart(QWidget):
-    """趋势图 + 系列胶囊 + 摘要瓦片 (功能 #3)。"""
-
-    def __init__(self, ctx, parent=None):
-        super().__init__(parent)
-        self.ctx = ctx
-        self.dark = False
-        self.show = {'cpu': True, 'gpu': True, 'fan': True}
-        self.setMinimumHeight(260)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-    def set_dark(self, dark):
-        self.dark = dark
-
-    def paintEvent(self, ev):
-        hist = list(self.ctx['worker'].history)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
-        from PySide6.QtCore import QPointF, QRectF
-        import datetime as _dt
-        grid = QColor(chart_color('grid', self.dark))
-        tick = QColor(chart_color('tick', self.dark))
-        pad_l, pad_r, pad_t, pad_b = 56, 52, 12, 26
-        plot_w, plot_h = w - pad_l - pad_r, h - pad_t - pad_b
-
-        if len(hist) >= 2:
-            t_end = hist[-1][0]
-            window = min(1800.0, max(t_end - hist[0][0], 60.0))
-            t_start = t_end - window
-        else:
-            t_end, t_start, window = time.time(), time.time() - 1800.0, 1800.0
-
-        def x_of(t):
-            return pad_l + plot_w * (t - t_start) / window
-
-        def y_rpm(r):
-            return pad_t + plot_h * (1 - max(0.0, min(1.0, r / MAX_RPM)))
-
-        def y_temp(v):
-            return pad_t + plot_h * (1 - max(0.0, min(1.0, (v - 20) / 90.0)))
-
-        f = QFont(); f.setPointSize(8); p.setFont(f)
-        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-            y = pad_t + plot_h * frac
-            p.setPen(QPen(grid, 1))
-            p.drawLine(int(pad_l), int(y), int(w - pad_r), int(y))
-        # RPM 纵轴: 数据映射 y_rpm 高转速在顶部, 标签必须 4800(顶) → 0(底) (v3.56 修正颠倒)
-        for frac, lbl in ((0.0, '4800'), (0.25, '3600'), (0.5, '2400'), (0.75, '1200'), (1.0, '0')):
-            y = pad_t + plot_h * frac
-            p.setPen(tick)
-            p.drawText(QRectF(0, y - 8, pad_l - 8, 16), Qt.AlignRight | Qt.AlignVCenter, lbl + 'RPM')
-        for frac, lbl in ((0.0, '110'), (0.25, '88'), (0.5, '65'), (0.75, '43'), (1.0, '20')):
-            y = pad_t + plot_h * frac
-            p.setPen(tick)
-            p.drawText(QRectF(w - pad_r + 6, y - 8, pad_r - 8, 16), Qt.AlignLeft | Qt.AlignVCenter, lbl + '°C')
-        for i in range(5):
-            t = t_start + window * i / 4
-            x = x_of(t)
-            p.setPen(QPen(grid, 1))
-            p.drawLine(int(x), int(pad_t), int(x), int(pad_t + plot_h))
-            p.setPen(tick)
-            lbl = _dt.datetime.fromtimestamp(t).strftime('%H:%M')
-            p.drawText(QRectF(x - 26, pad_t + plot_h + 5, 52, 14), Qt.AlignCenter, lbl)
-
-        if len(hist) < 2:
-            p.setPen(tick)
-            p.drawText(self.rect(), Qt.AlignCenter, '等待更多样本…')
-            return
-
-        series = [('cpu', 1, chart_color('cpu', self.dark)),
-                  ('gpu', 2, chart_color('gpu', self.dark)),
-                  ('fan', 3, chart_color('fan', self.dark))]
-        GAP = 5.0
-        for key, idx, color in series:
-            if not self.show[key]:
-                continue
-            pts = []
-            for (t, c, g, r, _cp, _gp) in hist:
-                if t < t_start - 5:
-                    continue
-                v = {1: c, 2: g, 3: r}[idx]
-                if v is None:
-                    continue
-                y = y_rpm(v) if key == 'fan' else y_temp(v)
-                pts.append((t, x_of(t), y))
-            if len(pts) < 2:
-                continue
-            p.setPen(QPen(QColor(color), 2.4))
-            prev = None
-            for (t, x, y) in pts:
-                if prev is None or t - prev[0] > GAP:
-                    prev = (t, x, y)
-                    continue
-                p.drawLine(QPointF(prev[1], prev[2]), QPointF(x, y))
-                prev = (t, x, y)
-
-class MiniHistory(QWidget):
-    """状态页迷你历史图 (对齐原版 温度与风扇历史 卡)。"""
-
-    def __init__(self, ctx, parent=None):
-        super().__init__(parent)
-        self.ctx = ctx
-        self.dark = False
-        self.setMinimumHeight(210)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-    def set_dark(self, dark):
-        self.dark = dark
-
-    def paintEvent(self, ev):
-        hist = list(self.ctx['worker'].history)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
-        from PySide6.QtCore import QPointF, QRectF
-        import datetime as _dt
-        grid = QColor(chart_color('grid', self.dark))
-        tick = QColor(chart_color('tick', self.dark))
-        pad_l, pad_r, pad_t, pad_b = 10, 10, 8, 8
-        plot_w, plot_h = w - pad_l - pad_r, h - pad_t - pad_b
-        p.setPen(QPen(grid, 1))
-        p.drawRoundedRect(QRectF(pad_l, pad_t, plot_w, plot_h), 10, 10)
-        if len(hist) < 2:
-            p.setPen(tick)
-            p.drawText(self.rect(), Qt.AlignCenter, '等待数据…')
-            return
-        t_end = hist[-1][0]
-        window = min(1800.0, max(t_end - hist[0][0], 60.0))
-        t_start = t_end - window
-
-        def x_of(t):
-            return pad_l + plot_w * (t - t_start) / window
-
-        def y_of(frac):
-            return pad_t + plot_h * (1 - frac)
-
-        f = QFont(); f.setPointSize(8); p.setFont(f)
-        for key, idx, ck in (('cpu', 1, 'cpu'), ('gpu', 2, 'gpu'),
-                             ('fan', 3, 'fan'), ('total', 4, 'cpu')):
-            color = chart_color(ck, self.dark)
-            pts = []
-            for (t, c, g, r, _cp, _gp) in hist:
-                if key == 'total':
-                    v = (c or 0) + (g or 0)      # 温度和 (示意)
-                    frac = max(0.0, min(1.0, (v - 40) / 100))
-                else:
-                    v = {1: c, 2: g, 3: r}[idx]
-                    if not v:
-                        continue
-                    frac = (max(0.0, min(1.0, v / MAX_RPM)) if key == 'fan'
-                            else max(0.0, min(1.0, (v - 25) / 70)))
-                pts.append((t, x_of(t), y_of(frac)))
-            if len(pts) >= 2:
-                p.setPen(QPen(QColor(color), 1.6))
-                prev = None
-                for (t, x, y) in pts:
-                    if prev is None or t - prev[0] > 5:
-                        prev = (t, x, y)
-                        continue
-                    p.drawLine(QPointF(prev[1], prev[2]), QPointF(x, y))
-                    prev = (t, x, y)
-        p.setPen(tick)
-        for i in (0, 1):
-            t = t_start + window * i
-            x = x_of(t)
-            lbl = _dt.datetime.fromtimestamp(t).strftime('%H:%M')
-            p.drawText(QRectF(min(x, w - 60), pad_t + plot_h - 18, 60, 14),
-                       Qt.AlignLeft, lbl)
-
-
 class CurvePage(QWidget):
     def __init__(self, ctx, parent=None):
         super().__init__(parent)
@@ -1896,407 +1701,6 @@ class CurvePage(QWidget):
 
 
 # ================= 设置页 (控制页) =================
-class ButtonPage(QWidget):
-    """物理按键控制页 (0.1.10): 档位归散热器物理按键, 工具箱「跟随」; LV1-LV4 各档独立配置。
-
-    与旧版 (塞在曲线页底部) 的三点改进:
-    1. **不卡**: 转速输入走 500ms debounce, 只在停止输入后写配置; 设备写入交给 worker 线程
-       (GUI 线程直接写 4 档要 ~1.5s); 单行同步不再重建整卡。
-    2. **转速输入**: 后缀不再被选中; 每行带常用预设 (静音/标准/强劲/超频/极限)。
-    3. **预设曲线**: 一键套用设备四档出厂曲线或静音曲线, 套完仍可拖圆点微调。
-    """
-
-    RPM_PRESETS = (('静音 1100', 1100), ('标准 1600', 1600), ('强劲 2100', 2100),
-                   ('超频 4000', 4000), ('极限 4800', 4800))
-    # 前四条 = 设备四档出厂曲线 (2026-10-11 真机 0x26 form=1 读回, 逐档递增)
-    CURVE_PRESETS = (
-        ('设备 LV1 低噪', [(20, 1200), (40, 1512), (60, 2134), (80, 2756)]),
-        ('设备 LV2 平衡', [(20, 1512), (40, 2134), (60, 2756), (80, 3378)]),
-        ('设备 LV3 强效', [(20, 1823), (40, 2445), (60, 3378), (80, 4000)]),
-        ('设备 LV4 超频', [(20, 2134), (40, 3067), (60, 4000), (80, 4000)]),
-        ('静音 (低转速)', [(20, 800), (40, 1000), (60, 1400), (80, 1800)]),
-    )
-
-    def __init__(self, ctx, parent=None):
-        super().__init__(parent)
-        self.ctx = ctx
-        self.cfg = ctx['cfg']
-        self.dark = ctx.get('dark', False)
-        self._edit_idx = 0
-        v = QVBoxLayout(self)
-        v.setContentsMargins(6, 4, 6, 6)
-        v.setSpacing(16)
-        head = QLabel('物理按键控制')
-        head.setObjectName('PageTitle')
-        v.addWidget(head)
-
-        # 转速输入的 debounce: 停止输入 500ms 后才落盘/写设备 (旧版每敲一键都写, 卡)
-        self._save_timer = QTimer(self)
-        self._save_timer.setSingleShot(True)
-        self._save_timer.setInterval(500)
-        self._save_timer.timeout.connect(self._commit)
-        self._pending = None          # 待提交的档位下标
-
-        card, _, cv = _card(
-            '跟随物理按键',
-            '档位由机身按键决定。板载曲线由设备按每秒同步的温度调速，主机曲线由工具箱计算。'
-            '同步全部档位会写入固定和板载档，跳过主机曲线档。')
-        self.tgl_follow = Toggle(bool(getattr(self.cfg, 'button_follow_enabled', False)))
-        self.tgl_follow.toggled = self._follow_toggled
-        cv.addWidget(_setting_row('跟随物理按键', '开启后 TEC 自动档位停用（档位只由设备决定）',
-                                  '🎛️', self.tgl_follow))
-
-        self.lbl_level = QLabel('当前设备档位：—')
-        self.lbl_level.setObjectName('CardHint')
-        cv.addWidget(self.lbl_level)
-
-        self.btn_read = QPushButton('从设备读取 4 档曲线（建议先点一次）')
-        self.btn_read.setToolTip(
-            '设备出厂时四档曲线各不相同（LV1 低噪 → LV4 超频），而默认值是四档都固定 1200\n'
-            '—— 直接开启会把出厂差异压平。先点这里把设备四档曲线读回来作为初始配置，\n'
-            '各档即等于设备原生行为，再逐档微调。')
-        self.btn_read.clicked.connect(self._read_from_device)
-        cv.addWidget(self.btn_read)
-        self.btn_sync = QPushButton('同步全部档位到设备')
-        self.btn_sync.clicked.connect(self._sync_all_slots)
-        cv.addWidget(self.btn_sync)
-        self._slot_drafts = {}
-
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(8)
-        for c, h in enumerate(('档位', '该档行为', '固定转速', '常用转速', '智能变频曲线')):
-            lab = QLabel(h)
-            lab.setObjectName('CardHint')
-            grid.addWidget(lab, 0, c)
-        self.cmb_mode, self.spin_rpm, self.cmb_preset, self.btn_edit = [], [], [], []
-        for i in range(4):
-            lab = QLabel(f'LV{i + 1}')
-            lab.setObjectName('StatVal')
-            grid.addWidget(lab, i + 1, 0)
-            cmb = QComboBox()
-            cmb.addItem('固定转速', 'fixed')
-            cmb.addItem('板载四点曲线', 'onboard_curve')
-            cmb.addItem('主机 19 点曲线', 'curve')
-            cmb.setMinimumWidth(112)
-            cmb.currentIndexChanged.connect(lambda _x, k=i: self._preview_mode(k))
-            grid.addWidget(cmb, i + 1, 1)
-            self.cmb_mode.append(cmb)
-            sp = QSpinBox()
-            sp.setRange(0, MAX_RPM)
-            sp.setSingleStep(100)
-            sp.setSuffix(' RPM')
-            sp.setMinimumWidth(108)
-            sp.setKeyboardTracking(False)      # ← 关键: 打字过程不触发 valueChanged (防中途值落盘)
-            sp.valueChanged.connect(lambda _x, k=i: self._row_changed(k))
-            grid.addWidget(sp, i + 1, 2)
-            self.spin_rpm.append(sp)
-            pc = QComboBox()
-            pc.addItem('预设…', None)
-            for name, val in self.RPM_PRESETS:
-                pc.addItem(name, val)
-            pc.setMinimumWidth(104)
-            pc.currentIndexChanged.connect(lambda _x, k=i: self._preset_picked(k))
-            grid.addWidget(pc, i + 1, 3)
-            self.cmb_preset.append(pc)
-            eb = QPushButton('编辑曲线')
-            eb.clicked.connect(lambda _c=False, k=i: self._show_curve(k))
-            grid.addWidget(eb, i + 1, 4)
-            self.btn_edit.append(eb)
-        cv.addLayout(grid)
-
-        crow = QHBoxLayout()
-        crow.setSpacing(10)
-        crow.addWidget(QLabel('套用预设曲线'))
-        self.cmb_curve_preset = QComboBox()
-        self.cmb_curve_preset.addItem('选择一条预设…', None)
-        for name, pts in self.CURVE_PRESETS:
-            self.cmb_curve_preset.addItem(name, pts)
-        self.cmb_curve_preset.setMinimumWidth(240)
-        self.cmb_curve_preset.currentIndexChanged.connect(self._curve_preset_picked)
-        crow.addWidget(self.cmb_curve_preset)
-        crow.addStretch(1)
-        cv.addLayout(crow)
-
-        self.curve = CurveEditor(self.dark)
-        self.curve.changed = self._curve_changed
-        self.curve.setMinimumHeight(180)
-        cv.addWidget(self.curve)
-        self.onboard = OnboardEditor(ctx, write_slot=self._write_slot)
-        cv.addWidget(self.onboard)
-        self.lbl_editing = QLabel('')
-        self.lbl_editing.setObjectName('CardHint')
-        cv.addWidget(self.lbl_editing)
-        v.addWidget(card)
-        v.addStretch(1)
-        # 物理按键换档 → 立即刷新"当前设备档位"显示 (信号跨线程, 连绑定方法以保证排队到 GUI 线程)
-        try:
-            self.ctx['worker'].deviceGearChanged.connect(self._on_gear_changed)
-        except Exception:
-            pass
-        self._load_ui()
-
-    def tick_ui(self):
-        """主窗口心跳调用 (每 3s): 跟随模式下刷新当前档位显示 (兜底, 防漏信号)。"""
-        if getattr(self, 'tgl_follow', None) is not None and self.tgl_follow.isChecked():
-            self._update_level()
-
-    def sync_mode_state(self):
-        """控制方式互斥: 本页是模式持有者, 按配置**回填总开关** + 刷新启用态。
-
-        ⚠️ 2026-10-11: 旧版只调 `_sync_enabled()` (只管置灰), **没回填开关本身** ⇒
-        从托盘改了配置后, 页面开关仍停在原位 (用户反馈"状态栏开启了物理按钮切换,
-        工具箱没同步")。互斥同步必须**双向**: 配置 → 控件。
-        """
-        self.tgl_follow.blockSignals(True)
-        self.tgl_follow.setChecked(bool(getattr(self.cfg, 'button_follow_enabled', False)))
-        self.tgl_follow.blockSignals(False)
-        self._sync_enabled()
-
-    def _on_gear_changed(self, lvl, rpm):
-        """worker 报来物理按键换档 → 立即刷新档位显示。"""
-        if getattr(self, 'tgl_follow', None) is not None and self.tgl_follow.isChecked():
-            self._update_level()
-
-    # ---- 配置读写 ----
-    def _profiles(self):
-        return getattr(self.cfg, 'button_profiles', None) or []
-
-    def _profile(self, i):
-        ps = self._profiles()
-        p = ps[i] if i < len(ps) and isinstance(ps[i], dict) else {}
-        return p
-
-    def _load_ui(self, only=0):
-        """回填配置。单档回滚保留其他档位的未提交草稿。"""
-        for i in ([only - 1] if only else range(4)):
-            p = self._profile(i)
-            cmb, sp, pc = self.cmb_mode[i], self.spin_rpm[i], self.cmb_preset[i]
-            cmb.blockSignals(True)
-            sp.blockSignals(True)
-            pc.blockSignals(True)
-            cmb.setCurrentIndex(max(0, cmb.findData(p.get('mode', 'fixed'))))
-            sp.setValue(int(p.get('rpm') or 0))
-            pc.setCurrentIndex(0)
-            cmb.blockSignals(False)
-            sp.blockSignals(False)
-            pc.blockSignals(False)
-        if only:
-            if not self.onboard.isHidden() and self._edit_idx != only - 1:
-                self._slot_drafts[self._edit_idx] = self.onboard.draft()
-            self._slot_drafts.pop(only - 1, None)
-        else:
-            self._slot_drafts.clear()
-        if not only or self._edit_idx == only - 1:
-            self.onboard.hide()
-            self._show_curve(self._edit_idx)
-        self._sync_enabled()
-
-    def _sync_enabled(self):
-        """整卡随总开关启用/禁用; 每行再按该档模式细化。"""
-        on = self.tgl_follow.isChecked()
-        for w in (self.lbl_level, self.curve, self.lbl_editing, self.btn_sync,
-                  self.onboard, self.cmb_curve_preset):
-            w.setEnabled(on)
-        self.cmb_curve_preset.setEnabled(on and self.onboard.isHidden())
-        for i in range(4):
-            is_curve = self.cmb_mode[i].currentData() != 'fixed'
-            self.cmb_mode[i].setEnabled(on)
-            self.spin_rpm[i].setEnabled(on and not is_curve)
-            self.cmb_preset[i].setEnabled(on and not is_curve)
-            self.btn_edit[i].setEnabled(on and is_curve)
-        if not on:
-            self.lbl_level.setText('当前设备档位：—（未开启跟随）')
-        else:
-            self._update_level()
-
-    def _update_level(self):
-        lvl = getattr(self.ctx['worker'], '_last_dev_level', None)
-        lvl = int(lvl) if isinstance(lvl, int) and 1 <= lvl <= 4 else 1
-        p = self._profile(lvl - 1)
-        desc = (f'固定 {p.get("rpm")} RPM' if p.get('mode') != 'curve'
-                else '智能变频（该档曲线）')
-        if p.get('mode') == 'onboard_curve':
-            desc = '板载四点曲线'
-        self.lbl_level.setText(f'当前设备档位：LV{lvl} → {desc}')
-
-    def _show_curve(self, idx):
-        if not self.onboard.isHidden():
-            self._slot_drafts[self._edit_idx] = self.onboard.draft()
-        self._edit_idx = idx
-        onboard = self.cmb_mode[idx].currentData() == 'onboard_curve'
-        self.onboard.setVisible(onboard)
-        self.curve.setVisible(not onboard)
-        self.cmb_curve_preset.setEnabled(not onboard and self.tgl_follow.isChecked())
-        if onboard:
-            self.onboard.load_slot(idx)
-            draft = self._slot_drafts.get(idx)
-            if draft:
-                self.onboard.source.setCurrentIndex(int(draft['source'] == 'gpu'))
-                self.onboard.load(draft['points'])
-            self.lbl_editing.setText(f'LV{idx+1} 板载草稿 · 点击写入或同步全部档位后生效')
-            return
-        p = self._profile(idx)
-        self.curve.blockSignals(True)
-        self.curve.set_curve(p.get('curve') or [])
-        self.curve.blockSignals(False)
-        self.lbl_editing.setText(
-            f'正在编辑 LV{idx + 1} 的曲线 —— 拖圆点即改, 停止拖动后自动保存')
-
-    def _write_slot(self, draft):
-        self._slot_drafts[draft['level'] - 1] = draft
-        self._apply_slots(draft['level'])
-
-    def _sync_all_slots(self):
-        if not self.onboard.isHidden():
-            self._slot_drafts[self._edit_idx] = self.onboard.draft()
-        self._apply_slots(0)
-
-    def _apply_slots(self, only):
-        self._save_timer.stop()
-        if only and self._pending is not None and self._pending != only - 1:
-            self._commit()
-        self._pending = None
-        profiles = copy.deepcopy(self.cfg.button_profiles)
-        for i in ([only - 1] if only else range(4)):
-            p = profiles[i]
-            p.update(mode=self.cmb_mode[i].currentData(), rpm=self.spin_rpm[i].value())
-            if p['mode'] == 'onboard_curve' and i in self._slot_drafts:
-                draft = self._slot_drafts[i]
-                p.update(onboard_curve=draft['points'], onboard_source=draft['source'])
-        self.setEnabled(False)
-        try:
-            try:
-                result = self.ctx['worker'].apply_button_profiles(profiles, only=only)
-            except Exception as exc:
-                result = dict(ok=False, button_profiles=self.cfg.button_profiles,
-                              message=f'写入结果未确认 · {exc or type(exc).__name__}')
-            self.cfg.button_profiles = result['button_profiles']
-            if not result['ok']:
-                self._load_ui(only)
-            self.lbl_editing.setText(result['message'])
-            self.onboard.note.setText(result['message'])
-            self._update_level()
-        finally:
-            self.setEnabled(True)
-
-    # ---- 交互 (全部走 debounce, 不即时写盘/写设备) ----
-    def _schedule(self, idx):
-        if self._pending is not None and self._pending != idx:
-            self._commit()
-        self._pending = idx
-        self._save_timer.start()          # 重复触发自动重置计时 (只保留最后一次)
-
-    def _commit(self):
-        """debounce 到期: 离线落盘 / 在线固定档走可回滚写槽核验，失败自动恢复配置与界面。"""
-        i = self._pending
-        self._pending = None
-        if i is None:
-            return
-        cfg = self.cfg
-        ps = cfg.button_profiles
-        mode = self.cmb_mode[i].currentData()
-        if mode == 'onboard_curve':
-            return  # 预览不能激活跟随后台写入。
-        if (mode == 'fixed' and cfg.button_follow_enabled
-                and getattr(self.ctx['worker'].device, 'connected', False)
-                and hasattr(self.ctx['worker'], 'apply_button_profiles')):
-            self._apply_slots(i + 1)
-            return
-        ps[i]['mode'] = mode
-        ps[i]['rpm'] = int(self.spin_rpm[i].value())
-        cfg.save()
-        is_curve = ps[i]['mode'] == 'curve'
-        self.spin_rpm[i].setEnabled(not is_curve)
-        self.cmb_preset[i].setEnabled(not is_curve)
-        self.btn_edit[i].setEnabled(is_curve)
-        if not is_curve and cfg.button_follow_enabled:
-            self.ctx['worker'].request_button_push(i + 1)
-
-    def _preview_mode(self, idx):
-        # 切下拉只预览，不能把之前的定时提交套用到新的模式。
-        if self._pending == idx:
-            self._save_timer.stop()
-            self._pending = None
-        self._sync_enabled()
-        if self.cmb_mode[idx].currentData() != 'fixed' or idx == self._edit_idx:
-            self._show_curve(idx)
-
-        if self.cmb_mode[idx].currentData() != self._profile(idx).get('mode'):
-            self.lbl_editing.setText(f'LV{idx+1} 模式预览 · 点击「同步全部档位到设备」确认')
-
-    def _row_changed(self, idx):
-        self._schedule(idx)
-
-    def _preset_picked(self, idx):
-        pc = self.cmb_preset[idx]
-        val = pc.currentData()
-        if val is None:
-            return
-        self.spin_rpm[idx].setValue(int(val))
-        pc.blockSignals(True)
-        pc.setCurrentIndex(0)
-        pc.blockSignals(False)
-        self._schedule(idx)
-
-    def _curve_changed(self, pct_list):
-        cfg = self.cfg
-        i = getattr(self, '_edit_idx', 0)
-        cfg.button_profiles[i]['curve'] = [
-            [t, int(p / 100 * MAX_RPM)] for t, p in zip(TEMPS, pct_list)]
-        cfg.save()
-
-    def _curve_preset_picked(self, _x):
-        pts = self.cmb_curve_preset.currentData()
-        if not pts:
-            return
-        i = getattr(self, '_edit_idx', 0)
-        self.cfg.button_profiles[i]['curve'] = [list(p) for p in pts]
-        self.cfg.button_profiles[i]['mode'] = 'curve'
-        self.cfg.save()
-        self.cmb_mode[i].blockSignals(True)
-        self.cmb_mode[i].setCurrentIndex(max(0, self.cmb_mode[i].findData('curve')))
-        self.cmb_mode[i].blockSignals(False)
-        self._show_curve(i)
-        self._sync_enabled()
-        self.cmb_curve_preset.blockSignals(True)
-        self.cmb_curve_preset.setCurrentIndex(0)
-        self.cmb_curve_preset.blockSignals(False)
-        self.lbl_editing.setText(
-            f'已把预设曲线套用到 LV{i + 1}（模式同步改为智能变频，可继续拖圆点微调）')
-
-    def _read_from_device(self):
-        self._save_timer.stop()
-        self._pending = None
-        n = self.ctx['worker'].read_device_button_profiles()
-        if n:
-            self._load_ui()
-        self.lbl_editing.setText(
-            f'已从设备读回 {n}/4 档曲线作为初始配置（= 设备出厂行为，可逐档微调）'
-            if n else '读取失败：设备未连接？详见「关于」页日志')
-
-    def _follow_toggled(self, on):
-        cfg = self.cfg
-        main = self.ctx.get('main')
-        if on:
-            # 互斥 (2026-10-11 用户要求): 开启按键控制会自动关掉"智能变频/档位自动切换"并置灰
-            if main is not None and hasattr(main, 'set_exclusive_mode'):
-                main.set_exclusive_mode('follow')
-            else:                                     # 无主窗口 (自检环境) 时退化为直接改配置
-                cfg.button_follow_enabled = True
-                cfg.curve_enabled = False
-                cfg.tec_auto_enabled = False
-                cfg.save()
-        else:
-            cfg.button_follow_enabled = False
-            cfg.save()
-            if main is not None and hasattr(main, 'sync_mode_exclusivity'):
-                main.sync_mode_exclusivity()
-        self._sync_enabled()
-        # ⚠️ 开关切换**不写设备**: 默认配置是 4 档都 1200 RPM, 一开就写会覆盖设备出厂的
-        # 四档转速。只有用户主动改某一档时才写那一档 (见 _commit)。
-
-
 class _SettingsStack(QStackedLayout):
     """Measure only the current tab so hidden wide tabs never stretch the active tab."""
 
@@ -3753,52 +3157,161 @@ class ControlPage(QWidget):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         return subprocess.list2cmdline([sys.executable, os.path.join(root, 'main.py')])
 
-    def _get_autostart(self, force: bool = False) -> bool | None:
-        """Read effective startup state. None means the OS state could not be read."""
-        if self.ctx.get('simulated'):
-            return False
-        if not force and hasattr(self, '_autostart_cache'):
-            return self._autostart_cache
-        legacy = False
-        try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                                r'Software\Microsoft\Windows\CurrentVersion\Run') as key:
-                command, _kind = winreg.QueryValueEx(key, 'Brb02Toolbox')
-            legacy = isinstance(command, str) and bool(command.strip())
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            legacy = None
-            LOGBUF.write(f'[自启动] 旧启动项查询失败: {error!r}')
+    def _autostart_parts(self, minimized: bool = False) -> tuple[str, str, str]:
+        """返回结构化自启目标 (executable, arguments, expected_script)。"""
+        from brb02.autostart import split_task_command
 
-        if legacy is True:
-            self._autostart_cache = True
-            return True
+        raw_exe_fn = getattr(self, '_autostart_exe', None)
+        bound_func = getattr(raw_exe_fn, '__func__', None)
+        if bound_func is ControlPage._autostart_exe:
+            if getattr(sys, 'frozen', False):
+                from brb02.runtime import main_executable
+                return main_executable(), ('--tray' if minimized else ''), ''
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            script = os.path.join(root, 'main.py')
+            arg_list = [script, '--tray'] if minimized else [script]
+            return sys.executable, subprocess.list2cmdline(arg_list), script
+        cmdline = raw_exe_fn() + (' --tray' if minimized else '')
+        cmd, args = split_task_command(cmdline)
+        return cmd, args, ''
 
-        from brb02.autostart import decode_task_output, logon_task_enabled, task_missing
-        try:
-            result = subprocess.run(['schtasks', '/Query', '/TN', self._AUTOSTART_TASK, '/XML', '/HRESULT'],
-                                    capture_output=True, creationflags=0x08000000, timeout=8)
-            if result.returncode == 0:
-                enabled = logon_task_enabled(result.stdout)
-            elif task_missing(result.returncode):
-                enabled = False
-            else:
-                detail = decode_task_output(result.stderr or result.stdout).strip()
-                raise RuntimeError(f'HRESULT=0x{result.returncode & 0xffffffff:08X} {detail}')
-            self._autostart_cache = True if enabled else legacy
-        except Exception as error:
+    def _checked_autostart_parts(self, minimized: bool = False) -> tuple[str, str, str] | None:
+        from brb02.autostart import _has_untrusted_path_syntax, allowed_alp_commands
+
+        exp_cmd, args, exp_script = ControlPage._autostart_parts(self, minimized)
+        allowed, _ = allowed_alp_commands(exp_cmd, exp_script)
+        if not allowed or (args and _has_untrusted_path_syntax(args)):
             self._autostart_cache = None
-            LOGBUF.write(f'[自启动] 查询失败: {error!r}')
-        return self._autostart_cache
+            self._autostart_message = '本程序的自启动路径无效，请检查路径中是否包含未解析的环境变量或上级目录。'
+            LOGBUF.write(f'[自启动] {self._autostart_message}')
+            return None
+        return exp_cmd, args, exp_script
 
-    def _autostart_legacy_run_clear(self):
+    def _inspect_legacy_run(self, exp_cmd: str, exp_script: str) -> str:
+        """Inspect HKCU Run\\Brb02Toolbox and return missing/owned/foreign/error."""
+        from brb02.autostart import legacy_run_command_owned
         try:
             import winreg
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                                 r'Software\Microsoft\Windows\CurrentVersion\Run',
-                                0, winreg.KEY_SET_VALUE) as key:
+                                0, winreg.KEY_QUERY_VALUE) as key:
+                command, kind = winreg.QueryValueEx(key, 'Brb02Toolbox')
+        except FileNotFoundError:
+            return 'missing'
+        except OSError as error:
+            LOGBUF.write(f'[自启动] 旧启动项查询失败: {error!r}')
+            return 'error'
+        if (kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ)
+                and isinstance(command, str)
+                and bool(command.strip(' \t\r\n'))
+                and legacy_run_command_owned(
+                    command, expected_command=exp_cmd, expected_script=exp_script)):
+            return 'owned'
+        LOGBUF.write('[自启动] 检测到旧启动项 Brb02Toolbox 不属于本程序或格式异常，已保留以防误删')
+        return 'foreign'
+
+    def _get_autostart(self, force: bool = False) -> bool | None:
+        """Read effective startup state. None means the OS state could not be read."""
+        if self.ctx.get('simulated'):
+            return False
+        from brb02.autostart import (
+            current_user_sid, logon_task_enabled, query_logon_task, task_snapshot_matches,
+        )
+
+        pending = getattr(self, '_autostart_pending_restore', None)
+        user_sid = str(current_user_sid() or '').strip()
+        if not user_sid:
+            self._autostart_cache = None
+            self._autostart_message = ('无法获取当前用户身份，未能确认或恢复原任务，已锁定开关。' if pending
+                                       else '无法获取当前用户身份，已锁定自启动开关以防误删或覆盖。')
+            LOGBUF.write('[自启动] 无法获取当前用户 SID，已锁定自启动状态以防误删或覆盖')
+            return self._autostart_cache
+        parts = ControlPage._checked_autostart_parts(self)
+        if parts is None:
+            return None
+        if not force and hasattr(self, '_autostart_cache'):
+            return self._autostart_cache
+
+        exp_cmd, _args, exp_script = parts
+        legacy_status = ControlPage._inspect_legacy_run(self, exp_cmd, exp_script)
+        try:
+            status, payload = query_logon_task(
+                self._AUTOSTART_TASK, runner=subprocess.run,
+                expected_command=exp_cmd, expected_script=exp_script,
+                expected_user_id=user_sid, timeout=8,
+            )
+            # 失败后的重新读取必须核对原定义，不能仅凭任务启用或旧 Run 存在就解锁。
+            if pending and status != 'foreign':
+                if pending[0] != user_sid or not task_snapshot_matches(status, payload, pending[1]):
+                    raise RuntimeError(f'原任务尚未恢复: {status}')
+                self._autostart_pending_restore = None
+                self._autostart_message = ''
+            if status == 'foreign':
+                self._autostart_cache = None
+                self._autostart_message = ('检测到同名陌生计划任务 AlpToolbox，未能确认或恢复原任务，已锁定开关。'
+                                           if pending else '检测到同名陌生计划任务 AlpToolbox，已锁定开关以防误删或覆盖。')
+                LOGBUF.write('[自启动] 检测到同名计划任务 AlpToolbox 指向非本程序、非登录用途或其它用户，已跳过修改以防误伤')
+            elif legacy_status == 'foreign':
+                self._autostart_cache = None
+                self._autostart_message = '检测到旧启动项 Brb02Toolbox 不属于本程序或格式异常，已锁定开关以防误删。'
+            elif status == 'owned':
+                enabled = logon_task_enabled(payload)
+                if enabled or legacy_status == 'owned':
+                    self._autostart_cache = True
+                elif legacy_status == 'missing':
+                    self._autostart_cache = False
+                else:
+                    self._autostart_cache = None
+            elif status == 'missing':
+                self._autostart_cache = (
+                    True if legacy_status == 'owned'
+                    else (False if legacy_status == 'missing' else None)
+                )
+            elif legacy_status == 'owned':
+                self._autostart_cache = True
+            else:
+                raise RuntimeError(payload)
+        except Exception as error:
+            self._autostart_cache = True if not pending and legacy_status == 'owned' else None
+            if pending:
+                self._autostart_message = '未能确认或恢复原任务，请检查同名任务及用户身份后重新读取。'
+            elif legacy_status == 'foreign':
+                self._autostart_message = '检测到旧启动项 Brb02Toolbox 不属于本程序或格式异常，已锁定开关以防误删。'
+            LOGBUF.write(f'[自启动] 查询失败: {error!r}')
+        return self._autostart_cache
+
+    def _autostart_legacy_run_clear(self):
+        from brb02.autostart import current_user_sid, legacy_run_command_owned
+
+        if not str(current_user_sid() or '').strip():
+            self._autostart_cache = None
+            self._autostart_message = '无法获取当前用户身份，已锁定自启动开关以防误删或覆盖。'
+            LOGBUF.write('[自启动] 无法获取当前用户 SID，已跳过旧 Run 键清理')
+            return False
+        try:
+            parts = ControlPage._checked_autostart_parts(self)
+            if parts is None:
+                return False
+            exp_cmd, _args, exp_script = parts
+            status = ControlPage._inspect_legacy_run(self, exp_cmd, exp_script)
+            if status != 'owned':
+                return status == 'missing'
+            # 只为本程序的旧值申请写权限，换句柄后须重新核对归属。
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r'Software\Microsoft\Windows\CurrentVersion\Run',
+                                0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+                try:
+                    command, kind = winreg.QueryValueEx(key, 'Brb02Toolbox')
+                except FileNotFoundError:
+                    return True
+                if not (kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ)
+                        and isinstance(command, str)
+                        and bool(command.strip(' \t\r\n'))
+                        and legacy_run_command_owned(
+                            command, expected_command=exp_cmd, expected_script=exp_script)):
+                    LOGBUF.write('[自启动] 旧启动项 Brb02Toolbox 不属于本程序或格式异常，已跳过清理')
+                    return False
                 try:
                     winreg.DeleteValue(key, 'Brb02Toolbox')
                 except FileNotFoundError:
@@ -3810,42 +3323,157 @@ class ControlPage(QWidget):
             LOGBUF.write(f'[自启动] 清理旧 Run 键失败: {e!r}')
             return False
 
+    def _confirm_autostart(self, query, user_sid, parts, original_xml) -> bool:
+        """注册已成功。只有任务符合预期且旧入口清理成功，才允许保存偏好。"""
+        from brb02.autostart import logon_task_enabled, logon_task_matches, restore_logon_task
+
+        command, arguments, script = parts
+        post_status = None
+        cleanup_started = False
+        try:
+            post_status, post_xml = query()
+            if post_status != 'owned' or not logon_task_matches(
+                post_xml, command=command, arguments=arguments, user_id=user_sid,
+            ):
+                raise RuntimeError(f'注册后回读核验未通过: {post_status}')
+            cleanup_started = True
+            if not self._autostart_legacy_run_clear():
+                raise RuntimeError('旧启动项 Brb02Toolbox 清理失败或存在冲突')
+        except Exception as error:
+            LOGBUF.write(f'[自启动] 注册后核验或清理失败: {error!r}')
+        else:
+            self._autostart_cache = True
+            LOGBUF.write('[自启动] 已开启 (任务计划: 登录时管理员身份静默运行)')
+            return True
+
+        self._autostart_cache = None
+        self._autostart_pending_restore = (user_sid, original_xml)
+        if post_status == 'foreign':
+            self._autostart_message = '检测到同名陌生计划任务，未能确认或恢复原任务，已锁定开关以防误删或覆盖。'
+            return False
+        if self._autostart_message:
+            # 清理阶段已失去身份或路径依据，不能沿用先前的归属判断。
+            self._autostart_message += '未能确认或恢复原任务，请检查计划任务和旧启动项。'
+            return False
+
+        reason = '旧启动项清理失败或存在冲突' if cleanup_started else '注册后回读核验失败'
+        try:
+            task_enabled = original_xml is not None and logon_task_enabled(original_xml)
+            restore_logon_task(self._AUTOSTART_TASK, original_xml, user_id=user_sid,
+                               query=query, runner=subprocess.run)
+        except Exception as error:
+            LOGBUF.write(f'[自启动] {reason}，恢复失败: {error!r}')
+            self._autostart_message = f'{reason}，未能确认或恢复原任务，请检查计划任务和旧启动项后重新读取。'
+            return False
+
+        self._autostart_pending_restore = None
+        outcome = '已恢复原任务' if original_xml else '已清除新建任务'
+        self._autostart_message = f'{reason}，{outcome}。'
+        legacy = ControlPage._inspect_legacy_run(self, command, script)
+        if legacy in ('owned', 'missing'):
+            enabled = legacy == 'owned' or task_enabled
+            if cleanup_started:
+                self._autostart_cache = enabled
+            else:
+                # 注册后读回异常时回弹主开关，仍需用户重新读取才能解锁。
+                self.tgl_autostart.setChecked(enabled)
+        return False
+
     def _autostart_toggled(self, on, *, minimized: bool | None = None) -> bool:
-        if self.ctx.get('simulated'):
+        if self.ctx.get('simulated') or getattr(self, '_autostart_pending_restore', None):
             self._sync_autostart_min_dim()
             return False
-        from brb02.autostart import decode_task_output, task_missing
+        from brb02.autostart import (
+            current_user_sid, decode_task_output, query_logon_task,
+            register_logon_task, task_missing,
+        )
 
         self._autostart_message = ''
         try:
+            if minimized is None:
+                minimized = self.ctx['cfg'].autostart_minimized
+            user_sid = str(current_user_sid() or '').strip()
+            if not user_sid:
+                self._autostart_cache = None
+                self._autostart_message = '无法获取当前用户身份，已锁定自启动开关以防误删或覆盖。'
+                LOGBUF.write('[自启动] 无法获取当前用户 SID，已取消自启动变更操作')
+                self._sync_autostart_min_dim()
+                return False
+
+            parts = ControlPage._checked_autostart_parts(self, bool(minimized))
+            if parts is None:
+                self._sync_autostart_min_dim()
+                return False
+            exec_cmd, exec_args, exp_script = parts
+            legacy_status = ControlPage._inspect_legacy_run(self, exec_cmd, exp_script)
+            if legacy_status == 'foreign':
+                self._autostart_cache = None
+                self._autostart_message = '检测到旧启动项 Brb02Toolbox 不属于本程序或格式异常，已取消操作以防误删。'
+                self._sync_autostart_min_dim()
+                return False
+            if legacy_status == 'error':
+                self._get_autostart(force=True)
+                self._autostart_message = '自启动设置更新失败，详情见运行日志。'
+                self._sync_autostart_min_dim()
+                return False
+
+            def query():
+                return query_logon_task(
+                    self._AUTOSTART_TASK, runner=subprocess.run,
+                    expected_command=exec_cmd, expected_script=exp_script,
+                    expected_user_id=user_sid, timeout=8,
+                )
+
+            pre_status, pre_detail = query()
+            if pre_status == 'foreign':
+                self._autostart_cache = None
+                self._autostart_message = '检测到同名陌生计划任务 AlpToolbox，已取消操作以防误删或覆盖。'
+                LOGBUF.write('[自启动] 同名计划任务 AlpToolbox 不属于本程序、非登录用途或当前用户，已拒绝覆盖或删除')
+                self._sync_autostart_min_dim()
+                return False
+            if pre_status not in ('owned', 'missing'):
+                LOGBUF.write(f'[自启动] 操作前归属核验失败: {pre_detail}')
+                self._get_autostart(force=True)
+                self._autostart_message = '自启动设置更新失败，详情见运行日志。'
+                self._sync_autostart_min_dim()
+                return False
+
             if on:
-                if minimized is None:
-                    minimized = self.ctx['cfg'].autostart_minimized
-                target = self._autostart_exe() + (' --tray' if minimized else '')
-                # /TR contains a quoted command line as one subprocess argument.
-                cmd = ['schtasks', '/Create', '/F', '/TN', self._AUTOSTART_TASK,
-                       '/SC', 'ONLOGON', '/RL', 'HIGHEST', '/TR', target]
+                result = register_logon_task(
+                    self._AUTOSTART_TASK, command=exec_cmd, arguments=exec_args,
+                    runner=subprocess.run, user_id=user_sid, timeout=10,
+                )
             else:
                 legacy_cleared = self._autostart_legacy_run_clear()
+                if not legacy_cleared:
+                    if not self._autostart_message:
+                        self._get_autostart(force=True)
+                    if not self._autostart_message:
+                        self._autostart_message = '旧启动项清理失败或已被外部修改，已取消删除计划任务。'
+                    self._sync_autostart_min_dim()
+                    return False
+                if pre_status == 'missing':
+                    self._autostart_cache = False
+                    LOGBUF.write('[自启动] 已关闭（任务计划及旧启动入口均未启用）')
+                    self._sync_autostart_min_dim()
+                    return True
                 cmd = ['schtasks', '/Delete', '/F', '/TN', self._AUTOSTART_TASK, '/HRESULT']
-
-            result = subprocess.run(cmd, capture_output=True, creationflags=0x08000000, timeout=10)
+                result = subprocess.run(cmd, capture_output=True, creationflags=0x08000000, timeout=10)
+        except Exception as error:
+            LOGBUF.write(f'[自启动] 操作异常: {error!r}')
+        else:
             if on and result.returncode == 0:
-                self._autostart_cache = True
-                self._autostart_legacy_run_clear()
-                LOGBUF.write('[自启动] 已开启 (任务计划: 登录时管理员身份静默运行)')
+                original_xml = pre_detail if pre_status == 'owned' else None
+                confirmed = ControlPage._confirm_autostart(self, query, user_sid, parts, original_xml)
                 self._sync_autostart_min_dim()
-                return True
-            if not on and legacy_cleared and (result.returncode == 0 or task_missing(result.returncode)):
+                return confirmed
+            if not on and (result.returncode == 0 or task_missing(result.returncode)):
                 self._autostart_cache = False
                 LOGBUF.write('[自启动] 已关闭（任务计划及旧启动入口均未启用）')
                 self._sync_autostart_min_dim()
                 return True
-
             detail = decode_task_output(result.stderr or result.stdout).strip()
             LOGBUF.write(f'[自启动] 更新失败: {detail or f"exit={result.returncode}"}')
-        except Exception as error:
-            LOGBUF.write(f'[自启动] 操作异常: {error!r}')
 
         self._get_autostart(force=True)
         self._autostart_message = '自启动设置更新失败，详情见运行日志。'
@@ -3854,11 +3482,14 @@ class ControlPage(QWidget):
 
     def _autostart_min_toggled(self, on):
         cfg = self.ctx['cfg']
-        if self._get_autostart() is True and self._autostart_toggled(True, minimized=on):
+        state = self._get_autostart()
+        if state is True and self._autostart_toggled(True, minimized=on):
             cfg.autostart_minimized = bool(on)
             cfg.save()
         else:
             self.tgl_autostart_min.setChecked(cfg.autostart_minimized)
+            if state is None:
+                self._sync_autostart_min_dim()
 
     def _refresh_autostart(self):
         self._autostart_message = ''
@@ -3872,7 +3503,7 @@ class ControlPage(QWidget):
         simulated = self.ctx.get('simulated', False)
         self.tgl_autostart.setEnabled(state is not None and not simulated)
         message = '开发者模式不操作系统启动项。' if simulated else getattr(self, '_autostart_message', '')
-        if state is None:
+        if state is None and not message:
             message = '暂时无法读取开机自启动状态，请重新读取。'
         self.lbl_autostart_status.setText(message)
         self.btn_autostart_refresh.setVisible(state is None)

@@ -399,6 +399,8 @@ class AiSettingsStore:
             if not ok:
                 raise OSError(err)
             return
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
+            raise ValueError('API Key 不能包含换行或控制字符')
         if sys.platform != 'win32':
             raise OSError('需要 Windows DPAPI 才能加密保存密钥')
         scope = credential_scope(settings or self.load_settings())

@@ -929,7 +929,14 @@ class MainWindow(QMainWindow):
             self._hotkey_join()
 
     def _on_hotkey(self, hk_id: int):
+        model_id = model_info(getattr(getattr(self, 'worker', None), 'device', None))['model']
         if hk_id == HK_CYCLE_GEAR:
+            if (model_id != 'BRB02'
+                    or self.cfg.button_follow_enabled or self.cfg.tec_auto_enabled
+                    or self.cfg.brb02_onboard_curve_enabled
+                    or getattr(self.worker, '_paused', False)
+                    or getattr(self.worker, '_uploading', False)):
+                return
             self._gear_idx = (self._gear_idx + 1) % 5
             presets = ['低噪', '平衡', '强效', '超频', '极限']
             rpm = self.cfg.presets.get(presets[self._gear_idx], 1600)
@@ -951,8 +958,13 @@ class MainWindow(QMainWindow):
             self.tray.showMessage('挡位切换', f'{presets[self._gear_idx]} · {rpm} RPM',
                                   QSystemTrayIcon.Information, 1500)
         elif hk_id == HK_TOGGLE_SMART:
-            # 快捷键切智能变频也走互斥入口 (会自动关掉按键控制/档位自动切换)
-            self.set_exclusive_mode('manual' if self.cfg.curve_enabled else 'curve')
+            if model_id == 'BRB03':
+                cooling = getattr(getattr(self.worker, 'device', None), 'last_cooling', None) or {}
+                self.set_exclusive_mode('manual' if cooling.get('mode') == 'curve' else 'curve')
+            elif self.cfg.brb02_onboard_curve_enabled or self.cfg.curve_enabled:
+                self.set_exclusive_mode('manual')
+            else:
+                self.set_exclusive_mode('onboard' if self.cfg.brb02_smart_engine == 'onboard' else 'curve')
         elif hk_id == HK_TOGGLE_OVERLAY:
             self.toggle_overlay(not bool(self.cfg.overlay_enabled))
         elif hk_id == HK_PROBE_FULLSCREEN and self.overlay is not None:

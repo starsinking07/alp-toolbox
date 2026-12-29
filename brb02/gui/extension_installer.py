@@ -6,7 +6,7 @@ from ctypes import wintypes
 import subprocess
 import sys
 
-from PySide6.QtCore import QBuffer, QIODevice, QObject, QUrl, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QImage, QImageReader
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
@@ -17,10 +17,18 @@ from brb02.overlay_extension import (
     parse_plugin_catalog,
     parse_theme_catalog,
 )
+from brb02.update_check import _retire_reply
 
 from .theme_store import MAX_ZIP_BYTES
 
 USER_AGENT = 'Alp-Toolbox-Extensions'
+
+
+def _connect_finished(reply, slot) -> None:
+    if isinstance(reply, QNetworkReply):
+        reply.finished.connect(slot, Qt.ConnectionType.QueuedConnection)
+    else:
+        reply.finished.connect(slot)
 _SEE_MASK_NOCLOSEPROCESS = 0x00000040
 _WAIT_TIMEOUT = 0x00000102
 _STILL_ACTIVE = 259
@@ -181,7 +189,7 @@ class PluginCatalogFetcher(QObject):
         reply, self._reply = self._reply, None
         if reply is not None:
             reply.abort()
-            reply.deleteLater()
+            _retire_reply(reply)
 
     def fetch(self, *, mirror: str = 'direct', mirror_custom: str = '') -> None:
         self.abort()
@@ -198,17 +206,17 @@ class PluginCatalogFetcher(QObject):
         req = _build_https_request(url, accept_json=True)
         reply = self._nam.get(req)
         self._reply = reply
-        reply.finished.connect(lambda s=seq, r=reply: self._on_finished(s, r))
+        _connect_finished(reply, lambda s=seq, r=reply: self._on_finished(s, r))
 
     def _on_finished(self, seq: int, reply: QNetworkReply) -> None:
         if seq != self._seq:
-            reply.deleteLater()
+            _retire_reply(reply)
             return
         self._reply = None
         err = reply.error()
         err_text = reply.errorString()
         body = bytes(reply.readAll()) if err == QNetworkReply.NoError else b''
-        reply.deleteLater()
+        _retire_reply(reply)
         if err != QNetworkReply.NoError:
             if self._fallbacks:
                 next_url = self._fallbacks.pop(0)
@@ -280,14 +288,20 @@ class ThemePreviewFetcher(QObject):
         self._active[reply] = (url, sources, generation, bytearray())
         reply.setReadBufferSize(MAX_PREVIEW_BYTES + 1)
         reply.readyRead.connect(self._read)
-        reply.finished.connect(self._finish)
+        _connect_finished(reply, self._finish)
 
     def _release(self, reply, *, cancel=False):
-        reply.readyRead.disconnect(self._read)
-        reply.finished.disconnect(self._finish)
+        try:
+            reply.readyRead.disconnect(self._read)
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            reply.finished.disconnect(self._finish)
+        except (RuntimeError, TypeError):
+            pass
         if cancel:
             reply.abort()
-        reply.deleteLater()
+        _retire_reply(reply)
 
     def _read(self):
         reply = self.sender()
@@ -385,7 +399,7 @@ class ThemeArchiveDownloader(QObject):
         self._reply = reply
         reply.setReadBufferSize(64 * 1024)
         reply.readyRead.connect(lambda: self._read(reply))
-        reply.finished.connect(lambda: self._finish(reply))
+        _connect_finished(reply, lambda r=reply: self._finish(r))
 
     def _read(self, reply: QNetworkReply) -> None:
         if reply is not self._reply:
@@ -433,4 +447,4 @@ class ThemeArchiveDownloader(QObject):
         if reply is not None:
             if not reply.isFinished():
                 reply.abort()
-            reply.deleteLater()
+            _retire_reply(reply)

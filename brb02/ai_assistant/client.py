@@ -7,10 +7,11 @@ import json
 import re
 from typing import Callable
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from brb02.logbuf import LOGBUF
+from brb02.update_check import _retire_reply
 
 from .storage import (
     AiSettings, AiSettingsStore,
@@ -181,6 +182,7 @@ class AiClient(QObject):
         self._mock_transport = mock_transport
         self._nam = QNetworkAccessManager(self)
         self._reply: QNetworkReply | None = None
+        self._mock_busy = False
         self._seq = 0
         self._active_secret = ''
 
@@ -191,18 +193,19 @@ class AiClient(QObject):
         self._mock_transport = transport
 
     def is_busy(self) -> bool:
-        return self._reply is not None
+        return self._reply is not None or self._mock_busy
 
     def abort(self) -> None:
         self._seq += 1
         self._active_secret = ''
+        self._mock_busy = False
         reply, self._reply = self._reply, None
         if reply is not None:
             try:
                 reply.abort()
             except Exception:
                 pass
-            reply.deleteLater()
+            _retire_reply(reply)
 
     def _validate_request(self, settings: AiSettings, api_key: str) -> str:
         ok, err = validate_base_url(settings.base_url)
@@ -210,7 +213,10 @@ class AiClient(QObject):
             return err
         if not str(settings.model or '').strip():
             return '请先填写模型名称（例如 deepseek-chat / gpt-4o-mini）'
-        if not str(api_key or '').strip() and not is_local_base_url(settings.base_url):
+        raw_key = str(api_key or '').strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_key):
+            return 'API Key 包含换行或非法控制字符，请检查后重新粘贴'
+        if not raw_key and not is_local_base_url(settings.base_url):
             return '请先填写并保存 API Key（本地回环模型除外）'
         return ''
 
@@ -262,10 +268,12 @@ class AiClient(QObject):
 
         if self._mock_transport is not None:
             transport = self._mock_transport
+            self._mock_busy = True
 
             def _run_mock():
                 if seq != self._seq:
                     return
+                self._mock_busy = False
                 try:
                     ok, status, body = transport(url, dict(headers), dict(payload))
                 except Exception as exc:
@@ -302,7 +310,10 @@ class AiClient(QObject):
         raw_body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         reply = self._nam.post(req, raw_body)
         self._reply = reply
-        reply.finished.connect(lambda s=seq, r=reply, t=is_test, sec=secret: self._on_reply(s, r, t, sec))
+        reply.finished.connect(
+            lambda s=seq, r=reply, t=is_test, sec=secret: self._on_reply(s, r, t, sec),
+            Qt.QueuedConnection,
+        )
 
     def _emit_error(self, is_test: bool, message: str) -> None:
         if is_test:
@@ -330,14 +341,14 @@ class AiClient(QObject):
 
     def _on_reply(self, seq: int, reply: QNetworkReply, is_test: bool, secret: str) -> None:
         if seq != self._seq:
-            reply.deleteLater()
+            _retire_reply(reply)
             return
         self._reply = None
         err = reply.error()
         status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
         err_text = reply.errorString()
         body = bytes(reply.readAll())
-        reply.deleteLater()
+        _retire_reply(reply)
 
         if err != QNetworkReply.NoError or (isinstance(status, int) and status >= 300):
             detail = _extract_error_detail(body, err_text or '网络请求失败')

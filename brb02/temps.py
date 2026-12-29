@@ -346,6 +346,7 @@ class TempReader:
         self.vram_used_gb: float | None = None
         self.vram_total_gb: float | None = None
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._stop = threading.Event()
         self._t: Optional[threading.Thread] = None
         self._lhm_dir = lhm_dir or _default_lhm_dir()
@@ -374,15 +375,36 @@ class TempReader:
             if not flag:
                 self._clear_gpu_fields_locked()
 
-    def start(self):
-        # 幂等: 重复 start 会起两个 LHM 读者 (双倍 CPU 占用 + 双份驱动句柄)
-        if getattr(self, '_t', None) is not None and self._t.is_alive():
-            return
-        self._t = threading.Thread(target=self._run, daemon=True)
-        self._t.start()
+    def start(self, *, restart: bool = False):
+        # 幂等: 重复 start 会起两个 LHM 读者; 未显式 restart 时不得覆盖已成立的 stop()
+        with self._lifecycle_lock:
+            if getattr(self, '_t', None) is not None and self._t.is_alive(): return
+            if self._stop.is_set():
+                if not restart: return
+                self._stop.clear()
+            self._t = threading.Thread(target=self._run, daemon=True)
+            self._t.start()
 
-    def stop(self):
+    def stop(self, timeout: float = 2.0) -> bool:
+        wait_s = max(0.0, float(timeout))
+        deadline = time.monotonic() + wait_s
         self._stop.set()
+        if not self._lifecycle_lock.acquire(timeout=wait_s):
+            self._stop_timed_out = True
+            return False
+        try:
+            self._stop.set()
+            t = getattr(self, '_t', None)
+        finally:
+            self._lifecycle_lock.release()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try: t.join(timeout=max(0.0, deadline - time.monotonic()))
+            except RuntimeError: pass
+            if t.is_alive():
+                self._stop_timed_out = True
+                return False
+        self._stop_timed_out = False
+        return True
 
     def snapshot(self) -> tuple[float, float]:
         with self._lock:
@@ -425,6 +447,8 @@ class TempReader:
                 self._loop()
                 return                       # _loop 仅在 _stop 置位后正常返回
             except Exception as e:
+                if self._stop.is_set():
+                    return
                 import traceback
                 from contextlib import suppress
                 from .runtime_health import describe_load_failure
@@ -477,6 +501,7 @@ class TempReader:
             computer.IsStorageEnabled = True
         except Exception:
             pass
+        if self._stop.is_set(): return
         t_open = time.time()
         computer.Open()
         # 启动耗时可见化 (2026-10-23): 用户看到"--°C"时, 到底慢在 CLR 冷启动还是
@@ -518,68 +543,65 @@ class TempReader:
         try:
             cpu_hits = {}
             for hw in computer.Hardware:
+                if self._stop.is_set(): return
                 ht = str(hw.HardwareType)
                 if 'Gpu' in ht and not poll_gpu:
                     continue
+                if self._stop.is_set(): return
                 hw.Update()
+                if self._stop.is_set(): return
                 hw_name = str(hw.Name)
                 if 'Cpu' in ht:
-                    if not cpu_name:
-                        cpu_name = hw_name
+                    if not cpu_name: cpu_name = hw_name
                     self._scan_cpu(hw, cpu_hits)
                 if 'Gpu' in ht:
                     g_temp, g_hs, g_power = self._scan_gpu(hw)
                     gpus.append((hw_name, g_temp, g_hs, g_power, hw))
+                if self._stop.is_set(): return
             # CPU (Package 优先; 不再把所有传感器混起来取 max, 见 _pick_cpu)
             cpu = self._pick_cpu(cpu_hits)
             # GPU 选择: NVIDIA 优先, 其次 AMD, 再 Intel; 同厂商取温度高的
             def _prio(name: str) -> int:
                 n = name.lower()
-                if 'nvidia' in n or 'geforce' in n or 'rtx' in n or 'gtx' in n:
-                    return 0
-                if 'radeon' in n or 'amd' in n:
-                    return 1
-                return 2
+                if 'nvidia' in n or 'geforce' in n or 'rtx' in n or 'gtx' in n: return 0
+                return 1 if ('radeon' in n or 'amd' in n) else 2
+            if self._stop.is_set(): return
             if poll_gpu and gpus:
                 gpus.sort(key=lambda x: (_prio(x[0]), -(x[1] or -1)))
-                sel = gpus[0]
-                gpu_name, gpu_temp, gpu_hs, gpu_p, selected = sel
+                gpu_name, gpu_temp, gpu_hs, gpu_p, selected = gpus[0]
                 if gpu_temp is not None:
                     gpu_temp_source, gpu_temp_reason = 'lhm', None
                 elif str(selected.HardwareType) == 'GpuIntel':
+                    ident = str(selected.Identifier)
+                    if self._stop.is_set(): return
                     from .intel_gpu_temperature import read_temperature
-                    gpu_temp, result = read_temperature(str(selected.Identifier))
-                    if gpu_temp is not None:
-                        gpu_temp_source, gpu_temp_reason = 'wddm', None
-                    else:
-                        gpu_temp_reason = result
+                    gpu_temp, result = read_temperature(ident)
+                    gpu_temp_source, gpu_temp_reason = ('wddm', None) if gpu_temp is not None else (gpu_temp_source, result)
                 else:
                     gpu_temp_reason = 'no_lhm_temperature'
                 gpu = gpu_temp or 0.0
-            # CPU 功耗单独扫
+            if self._stop.is_set(): return
             cpu_p = self._scan_cpu_power(computer)
-            # 负载体扫描 (0.1.8): CPU/GPU 负载 + 内存 + 磁盘
+            if self._stop.is_set(): return
             cpu_l, gpu_l, ram_u, disk_a = self._scan_extra(computer, include_gpu=poll_gpu)
         except Exception:
+            if self._stop.is_set(): return
             import traceback
             traceback.print_exc()
+        if self._stop.is_set(): return
+        cpu_ok = cpu > 0
+        cpu_reason = REASON_OK if cpu_ok else self._cpu_fail_reason()
+        if self._stop.is_set(): return
         with self._lock:
-            self.cpu = cpu
-            self.cpu_ok = cpu > 0
-            self.cpu_reason = REASON_OK if self.cpu_ok else self._cpu_fail_reason()
-            if cpu_name:
-                self.cpu_name = cpu_name
+            self.cpu, self.cpu_ok, self.cpu_reason = cpu, cpu_ok, cpu_reason
+            if cpu_name: self.cpu_name = cpu_name
             self.cpu_load, self.ram_used, self.disk_active = cpu_l, ram_u, disk_a
             self.cpu_power = cpu_p
             if poll_gpu and self._poll_gpu:
-                self.gpu = gpu
-                self.gpu_hotspot = gpu_hs
-                self.gpu_temp_source = gpu_temp_source
-                self.gpu_temp_reason = gpu_temp_reason
-                if gpu_name:
-                    self.gpu_name = gpu_name
-                self.gpu_load = gpu_l
-                self.gpu_power = gpu_p
+                self.gpu, self.gpu_hotspot = gpu, gpu_hs
+                self.gpu_temp_source, self.gpu_temp_reason = gpu_temp_source, gpu_temp_reason
+                if gpu_name: self.gpu_name = gpu_name
+                self.gpu_load, self.gpu_power = gpu_l, gpu_p
             else:
                 self._clear_gpu_fields_locked()
 
@@ -593,6 +615,7 @@ class TempReader:
         旧版把所有匹配项 (Package / Tctl/Tdie / Core #N (SMU)) 混在一个列表里取 **max**,
         而 AMD 的 SMU 单核读数与 Tctl 可能带偏移 ⇒ 最大值比真实封装温度高 10°C+。
         """
+        if self._stop.is_set(): return
         for s in hw.Sensors:
             if 'Temperature' not in str(s.SensorType) or not self._valid(s.Value):
                 continue
@@ -607,11 +630,10 @@ class TempReader:
             elif 'Core' in n:
                 cpu_out.setdefault('core', []).append(v)
         for sub in hw.SubHardware:
-            try:
-                sub.Update()
-            except Exception:
-                pass
-            self._scan_cpu(sub, cpu_out)
+            if self._stop.is_set(): return
+            try: sub.Update()
+            except Exception: pass
+            if not self._stop.is_set(): self._scan_cpu(sub, cpu_out)
 
     @staticmethod
     def _pick_cpu(out: dict) -> float:
@@ -631,9 +653,8 @@ class TempReader:
 
     def _scan_gpu(self, hw) -> tuple[float | None, float | None, float | None]:
         """返回 (温度, 热点温度, 功耗W)"""
-        temp = None
-        hotspot = None
-        power = None
+        temp = hotspot = power = None
+        if self._stop.is_set(): return temp, hotspot, power
         for s in hw.Sensors:
             st = str(s.SensorType)
             if st == 'Temperature' and self._valid(s.Value):
@@ -650,17 +671,14 @@ class TempReader:
                 except (TypeError, ValueError):
                     pass
         for sub in hw.SubHardware:
-            try:
-                sub.Update()
-            except Exception:
-                pass
+            if self._stop.is_set(): break
+            try: sub.Update()
+            except Exception: pass
+            if self._stop.is_set(): break
             t2, h2, p2 = self._scan_gpu(sub)
-            if temp is None:
-                temp = t2
-            if hotspot is None:
-                hotspot = h2
-            if power is None:
-                power = p2
+            if temp is None: temp = t2
+            if hotspot is None: hotspot = h2
+            if power is None: power = p2
         return temp, hotspot, power
 
     def _scan_extra(self, computer, *, include_gpu: bool = True):
@@ -669,6 +687,7 @@ class TempReader:
         cpu_l = gpu_l = ram_u = disk_a = None
         vram_cands = []   # (prio, total_mb, used_mb)
         for hw in computer.Hardware:
+            if self._stop.is_set(): return cpu_l, gpu_l, ram_u, disk_a
             ht = str(hw.HardwareType)
             if 'Cpu' in ht:
                 for s in hw.Sensors:
@@ -791,22 +810,20 @@ class TempReader:
 
     def _scan_cpu_power(self, computer) -> float | None:
         for hw in computer.Hardware:
+            if self._stop.is_set(): return None
             if 'Cpu' not in str(hw.HardwareType):
                 continue
             # 主循环已对顶层硬件做过 Update(), 此处不再重复 (审计 G9)
             for s in hw.Sensors:
-                if str(s.SensorType) == 'Power' and s.Value is not None:
-                    n = str(s.Name).lower()
-                    if 'package' in n:
-                        return float(s.Value)
+                if str(s.SensorType) == 'Power' and s.Value is not None and 'package' in str(s.Name).lower():
+                    return float(s.Value)
             for sub in hw.SubHardware:
-                try:
-                    sub.Update()
-                except Exception:
-                    pass
+                if self._stop.is_set(): return None
+                try: sub.Update()
+                except Exception: pass
+                if self._stop.is_set(): return None
                 for s in sub.Sensors:
-                    if str(s.SensorType) == 'Power' and s.Value is not None:
-                        return float(s.Value)
+                    if str(s.SensorType) == 'Power' and s.Value is not None: return float(s.Value)
         return None
 
 

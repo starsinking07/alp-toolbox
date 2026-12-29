@@ -19,13 +19,13 @@ def is_preview_version(version: str) -> bool:
     return version.endswith('-Preview')
 
 
-APP_VERSION = '0.2.3-beta-1226'
+APP_VERSION = '0.2.3-beta-1229'
 IS_PREVIEW_BUILD = is_preview_version(APP_VERSION)
-BUILD_ID = '20261226-v0.2.3-beta-1226-ai-assistant-and-clean-layout'
+BUILD_ID = '20261229-v0.2.3-beta-1229-autostart-hardening-and-temps-stop'
 # Only the dedicated BRB03 candidate overrides these two build flags.
 BRB03_LOGO_WRITES_ENABLED = True
 BRB03_RETEST_ENABLED = False
-BUILD_LABEL = 'v0.2.3-beta-1226 测试版'
+BUILD_LABEL = 'v0.2.3-beta-1229 测试版'
 
 # On Windows, platform.win32_ver() can fall back to a registry read.
 _OS_INFO = {

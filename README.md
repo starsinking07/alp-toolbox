@@ -10,11 +10,11 @@ Alp 是黑鲨风神 Pro（BRB02）和黑鲨风神（BRB03）的第三方 Windows
 > - **Release（正式版）不一定是最稳定的**：正式版仅代表阶段性打包快照，发布频率较低，未必包含最新问题修复；
 > - **Beta（预发布测试版）更新最频繁，包含更多新功能与最新修复**：推荐愿意尝鲜或需要最新修复的用户下载使用。软件内「关于 → 更新通道」切换为 **预发布** 即可自动检查 Beta 更新。
 
-### Beta 预发布版 · `v0.2.3-beta-1226`（更新最频繁 · 更多新功能）
+### Beta 预发布版 · `v0.2.3-beta-1229`（更新最频繁 · 更多新功能）
 
-- [下载安装包（推荐）](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.3-beta-1226/Alp-toolbox-setup-v0.2.3-beta-1226.exe)
-- [下载便携版](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.3-beta-1226/Alp-toolbox-portable-v0.2.3-beta-1226.zip)
-- [发行说明与 SHA-256](https://github.com/starsinking07/alp-toolbox/releases/tag/v0.2.3-beta-1226) · [本地归档说明](docs/releases/RELEASE-NOTES-v0.2.3-beta-1226.md)
+- [下载安装包（推荐）](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.3-beta-1229/Alp-toolbox-setup-v0.2.3-beta-1229.exe)
+- [下载便携版](https://github.com/starsinking07/alp-toolbox/releases/download/v0.2.3-beta-1229/Alp-toolbox-portable-v0.2.3-beta-1229.zip)
+- [发行说明与 SHA-256](https://github.com/starsinking07/alp-toolbox/releases/tag/v0.2.3-beta-1229) · [本地归档说明](docs/releases/RELEASE-NOTES-v0.2.3-beta-1229.md)
 
 ### Release 正式版 · `v0.2.2`（阶段性快照 · 不一定最新/最稳）
 

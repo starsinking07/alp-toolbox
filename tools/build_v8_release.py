@@ -305,6 +305,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--reuse-frozen', action='store_true')
+    parser.add_argument('--keep-unpacked', action='store_true',
+                        help='Keep pyinstaller-work, Alp Toolbox, and verified-payload in output-dir')
     args = parser.parse_args()
     dest = args.output_dir.resolve()
     dest.mkdir(parents=True, exist_ok=True)
@@ -315,6 +317,8 @@ def main():
     for output in (setup, extension_setup, portable_zip):
         if output.exists():
             raise FileExistsError(f'Refusing to overwrite {output}')
+    if args.reuse_frozen and not bundle.is_dir():
+        raise FileNotFoundError(f'Missing frozen bundle for --reuse-frozen: {bundle}')
     if digest(ROOT / 'assets' / OVERLAY_FILES[0]) != PRESENTMON_SHA256:
         raise RuntimeError('PresentMon differs from the supported extension version')
 
@@ -324,74 +328,81 @@ def main():
     def run(*command, cwd=ROOT, timeout=420):
         subprocess.run([str(x) for x in command], cwd=cwd, env=env, check=True, timeout=timeout)
 
-    work = dest / 'pyinstaller-work'
-    work.mkdir(parents=True, exist_ok=True)
-    if not args.reuse_frozen:
-        recipe = _generate_recipe(work, APP_VERSION)
-        run(sys.executable, '-B', '-m', 'PyInstaller', '--noconfirm', '--distpath', dest,
-            '--workpath', work, recipe)
+    temp_ctx = None if args.keep_unpacked else tempfile.TemporaryDirectory(prefix='alp-v8-build-')
+    try:
+        work = (dest / 'pyinstaller-work') if temp_ctx is None else (Path(temp_ctx.name) / 'pyinstaller-work')
+        work.mkdir(parents=True, exist_ok=True)
+        if not args.reuse_frozen:
+            recipe = _generate_recipe(work, APP_VERSION)
+            run(sys.executable, '-B', '-m', 'PyInstaller', '--noconfirm', '--distpath', dest,
+                '--workpath', work, recipe)
 
-    verify_bundle(bundle, dest / 'bundle-check.json', APP_VERSION)
-    exe = bundle / EXE_NAME
-    startup = dest / 'startup-check.json'
-    run(exe, '--startup-check', '--check-managed-runtime', '--startup-report', startup, timeout=60)
-    res = json.loads(startup.read_text(encoding='utf-8'))
-    if not res.get('ok') or res.get('device_modules_loaded') or not res.get('managed_runtime', {}).get('ok'):
-        raise RuntimeError(f'Startup check failed: {res}')
-    verify_restart(exe, dest / 'restart-check.json')
+        verify_bundle(bundle, dest / 'bundle-check.json', APP_VERSION)
+        exe = bundle / EXE_NAME
+        startup = dest / 'startup-check.json'
+        run(exe, '--startup-check', '--check-managed-runtime', '--startup-report', startup, timeout=60)
+        res = json.loads(startup.read_text(encoding='utf-8'))
+        if not res.get('ok') or res.get('device_modules_loaded') or not res.get('managed_runtime', {}).get('ok'):
+            raise RuntimeError(f'Startup check failed: {res}')
+        verify_restart(exe, dest / 'restart-check.json')
 
-    compiler = ROOT / 'installer/nsis/nsis-3.10/makensis.exe'
-    run(compiler, '/INPUTCHARSET', 'UTF8', f'/DAPP_VERSION={APP_VERSION}',
-        f'/DDEVELOPER_PREVIEW={1 if IS_PREVIEW_BUILD else 0}',
-        f'/DAPP_BUNDLE_DIR={bundle}', f'/DSETUP_OUT={setup}', 'Alp-v8-setup.nsi',
-        cwd=ROOT / 'installer')
+        compiler = ROOT / 'installer/nsis/nsis-3.10/makensis.exe'
+        run(compiler, '/INPUTCHARSET', 'UTF8', f'/DAPP_VERSION={APP_VERSION}',
+            f'/DDEVELOPER_PREVIEW={1 if IS_PREVIEW_BUILD else 0}',
+            f'/DAPP_BUNDLE_DIR={bundle}', f'/DSETUP_OUT={setup}', 'Alp-v8-setup.nsi',
+            cwd=ROOT / 'installer')
 
-    run(compiler, '/INPUTCHARSET', 'UTF8', f'/DSETUP_OUT={extension_setup}',
-        'Alp-performance-overlay.nsi', cwd=ROOT / 'installer')
+        run(compiler, '/INPUTCHARSET', 'UTF8', f'/DSETUP_OUT={extension_setup}',
+            'Alp-performance-overlay.nsi', cwd=ROOT / 'installer')
 
-    seven = shutil.which('7z') or Path(os.environ['ProgramFiles']) / '7-Zip/7z.exe'
-    with tempfile.TemporaryDirectory(prefix='alp-extension-payload-') as extension_extract:
-        run(seven, 't', extension_setup, timeout=30)
-        run(seven, 'x', '-y', f'-o{extension_extract}', extension_setup, timeout=30)
-        for name in OVERLAY_FILES:
-            matches = list(Path(extension_extract).rglob(name))
-            if len(matches) != 1 or digest(matches[0]) != digest(ROOT / 'assets' / name):
-                raise RuntimeError(f'Extension payload mismatch for {name}')
-    extract = dest / 'verified-payload'
-    if extract.exists():
-        shutil.rmtree(extract)
-    run(seven, 't', setup, timeout=120)
-    run(seven, 'x', '-y', f'-o{extract}', setup, timeout=120)
-    role_files = [bundle / name for name in ROLE_DESCRIPTIONS]
-    for file in role_files:
-        matches = list(extract.rglob(file.name))
-        if len(matches) != 1 or digest(file) != digest(matches[0]):
-            raise RuntimeError(f'Setup payload mismatch for {file.name}')
+        seven = shutil.which('7z') or Path(os.environ['ProgramFiles']) / '7-Zip/7z.exe'
+        with tempfile.TemporaryDirectory(prefix='alp-extension-payload-') as extension_extract:
+            run(seven, 't', extension_setup, timeout=30)
+            run(seven, 'x', '-y', f'-o{extension_extract}', extension_setup, timeout=30)
+            for name in OVERLAY_FILES:
+                matches = list(Path(extension_extract).rglob(name))
+                if len(matches) != 1 or digest(matches[0]) != digest(ROOT / 'assets' / name):
+                    raise RuntimeError(f'Extension payload mismatch for {name}')
+        extract = (dest / 'verified-payload') if temp_ctx is None else (Path(temp_ctx.name) / 'verified-payload')
+        if extract.exists():
+            shutil.rmtree(extract)
+        run(seven, 't', setup, timeout=120)
+        run(seven, 'x', '-y', f'-o{extract}', setup, timeout=120)
+        role_files = [bundle / name for name in ROLE_DESCRIPTIONS]
+        for file in role_files:
+            matches = list(extract.rglob(file.name))
+            if len(matches) != 1 or digest(file) != digest(matches[0]):
+                raise RuntimeError(f'Setup payload mismatch for {file.name}')
 
-    portable_root = f'Alp-toolbox-portable-v{APP_VERSION}'
-    doc_inputs = [
-        (ROOT / 'docs' / '便携版使用说明.txt', '便携版使用说明.txt'),
-        (ROOT / 'README.md', 'README.md'),
-        (ROOT / 'PRIVACY.md', 'PRIVACY.md'),
-        (ROOT / 'LICENSE', 'LICENSE'),
-        (ROOT / f'RELEASE-NOTES-v{APP_VERSION}.md', 'RELEASE-NOTES.md'),
-    ]
-    with zipfile.ZipFile(portable_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for file_path in sorted(bundle.rglob('*')):
-            if file_path.is_file():
-                arcname = f'{portable_root}/{file_path.relative_to(bundle).as_posix()}'
-                zf.write(file_path, arcname)
-        for src_path, arc_rel in doc_inputs:
-            if not src_path.is_file():
-                raise FileNotFoundError(src_path)
-            zf.write(src_path, f'{portable_root}/{arc_rel}')
-    run(seven, 't', portable_zip, timeout=120)
+        portable_root = f'Alp-toolbox-portable-v{APP_VERSION}'
+        doc_inputs = [
+            (ROOT / 'docs' / '便携版使用说明.txt', '便携版使用说明.txt'),
+            (ROOT / 'README.md', 'README.md'),
+            (ROOT / 'PRIVACY.md', 'PRIVACY.md'),
+            (ROOT / 'LICENSE', 'LICENSE'),
+            (ROOT / f'RELEASE-NOTES-v{APP_VERSION}.md', 'RELEASE-NOTES.md'),
+        ]
+        with zipfile.ZipFile(portable_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for file_path in sorted(bundle.rglob('*')):
+                if file_path.is_file():
+                    arcname = f'{portable_root}/{file_path.relative_to(bundle).as_posix()}'
+                    zf.write(file_path, arcname)
+            for src_path, arc_rel in doc_inputs:
+                if not src_path.is_file():
+                    raise FileNotFoundError(src_path)
+                zf.write(src_path, f'{portable_root}/{arc_rel}')
+        run(seven, 't', portable_zip, timeout=120)
 
-    (dest / 'SHA256SUMS.txt').write_text(
-        ''.join(f'{digest(p)}  {p.name}\n' for p in [setup, extension_setup, portable_zip, *role_files]),
-        encoding='utf-8',
-    )
-    print(f'{APP_VERSION} Setup 与便携包构建核验通过：{setup} / {portable_zip}', flush=True)
+        (dest / 'SHA256SUMS.txt').write_text(
+            ''.join(f'{digest(p)}  {p.name}\n' for p in [setup, extension_setup, portable_zip, *role_files]),
+            encoding='utf-8',
+        )
+        if not args.keep_unpacked and not args.reuse_frozen and bundle.exists():
+            shutil.rmtree(bundle)
+        print(f'{APP_VERSION} Setup 与便携包构建核验通过：{setup} / {portable_zip}', flush=True)
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
 
 
 if __name__ == '__main__':

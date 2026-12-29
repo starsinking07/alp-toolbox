@@ -250,6 +250,10 @@ def _commit(cfg, worker, main, proposal, snap, undo, final_step=None):
         projected = lambda k: new['values'].get(k, getattr(cfg, k, None))
         if (set(new['values']) & set(MUTEX_MODE_KEYS)) and sum(bool(projected(k)) for k in MUTEX_MODE_KEYS) > 1:
             raise ValueError('控制模式已变更，继续操作会导致互斥模式同时开启，拒绝覆盖')
+        if ('brb02_smart_engine' in new['values']
+                and ((projected('curve_enabled') and projected('brb02_smart_engine') != 'host')
+                     or (projected('brb02_onboard_curve_enabled') and projected('brb02_smart_engine') != 'onboard'))):
+            raise ValueError('智能曲线状态已变更，继续操作会导致底层引擎与运行模式不一致，拒绝覆盖')
         if ({'start_stop_off_below', 'start_stop_on_above'} & set(new['values'])
                 and projected('start_stop_on_above') < projected('start_stop_off_below') + 2):
             raise ValueError('启停阈值已变更，继续操作会违反滞回区间约束，拒绝覆盖')
